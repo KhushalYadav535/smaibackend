@@ -14,6 +14,8 @@ const IntentAnalysisSchema = z.object({
     'CONTENT_PLAN',
     'POST_GENERATION',
     'CREATIVE',
+    'PUBLISH_PREP',
+    'ENGAGEMENT',
     'PERFORMANCE_ANALYSIS',
     'AD_SIMULATION',
     'ACTIVITY_STATUS',
@@ -182,6 +184,26 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
         topic: messageText,
         platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
       },
+    };
+  }
+
+  if (lower.includes('publish') || lower.includes('export package') || lower.includes('ready to post') || lower.includes('go live') || lower.includes('schedule post')) {
+    return {
+      intent: 'PUBLISH_PREP',
+      riskClass: 'EXTERNAL_ACTION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  if (lower.includes('reply') || lower.includes('comment') || lower.includes('inbox') || /\bdm\b/.test(lower) || lower.includes('engagement')) {
+    return {
+      intent: 'ENGAGEMENT',
+      riskClass: 'INTERNAL_DRAFT',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
     };
   }
 
@@ -598,6 +620,28 @@ RULES (Progressive Discovery v2.0 Section 4.3):
         objective: `Generate visual brand concept for: ${effectiveObjective}`,
         contextPackage: boundedContext,
         dependencies: ['content_creator'],
+      },
+    ];
+  } else if (effectiveIntent === 'PUBLISH_PREP') {
+    workflowTitle = `Publishing Readiness Check: ${ctx.brand.name}`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'publishing_assistant',
+        skillCode: 'publishing_readiness',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+    ];
+  } else if (effectiveIntent === 'ENGAGEMENT') {
+    workflowTitle = `Community Engagement Review: ${ctx.brand.name}`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'engagement_agent',
+        skillCode: 'response_classification_drafting',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
       },
     ];
   } else if (effectiveIntent === 'PERFORMANCE_ANALYSIS') {

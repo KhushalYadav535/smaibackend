@@ -96,6 +96,16 @@ router.patch('/interactions/:interactionId', requireRole('OWNER', 'ADMIN', 'OPER
   res.json({ interaction: updated });
 });
 
+router.delete('/interactions/:interactionId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.socialInteraction.findFirst({
+    where: { id: req.params.interactionId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Interaction not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await prisma.socialInteraction.delete({ where: { id: existing.id } });
+  res.json({ deleted: true });
+});
+
 // ============================================================
 // PERFORMANCE & AD SIMULATION
 // ============================================================
@@ -159,6 +169,16 @@ router.post('/brands/:brandId/performance/insights', requireRole('OWNER', 'ADMIN
     correlationId: req.correlationId,
   });
   res.status(201).json({ insight });
+});
+
+router.delete('/performance/metrics/:metricId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.performanceMetric.findFirst({
+    where: { id: req.params.metricId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Performance metric not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await prisma.performanceMetric.delete({ where: { id: existing.id } });
+  res.json({ deleted: true });
 });
 
 router.get('/benchmarks', async (_req, res) => {
@@ -227,6 +247,16 @@ router.get('/ad-simulations/:simulationId', async (req, res) => {
   if (!simulation) throw new NotFoundError('Ad simulation not found.');
   await assertBrandScope(req.auth.tenantId, simulation.brandId, req.auth.userId);
   res.json({ simulation });
+});
+
+router.delete('/ad-simulations/:simulationId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.adSimulation.findFirst({
+    where: { id: req.params.simulationId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Ad simulation not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await prisma.adSimulation.delete({ where: { id: existing.id } });
+  res.json({ deleted: true });
 });
 
 // ============================================================

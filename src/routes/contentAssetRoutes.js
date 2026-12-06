@@ -99,6 +99,16 @@ router.post('/brands/:brandId/content-plans', requireRole('OWNER', 'ADMIN', 'OPE
   res.status(201).json({ contentPlan });
 });
 
+router.delete('/content-plans/:planId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.contentPlan.findFirst({
+    where: { id: req.params.planId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content plan not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await prisma.contentPlan.delete({ where: { id: existing.id } });
+  res.json({ deleted: true });
+});
+
 router.get('/brands/:brandId/content', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const items = await prisma.contentItem.findMany({
@@ -283,6 +293,23 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
   });
 
   res.json({ contentItem: { ...updated, assets: updated.assets.map(serializeAsset) } });
+});
+
+router.delete('/content/:contentId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  await prisma.$transaction([
+    prisma.approval.updateMany({
+      where: { tenantId: req.auth.tenantId, objectType: 'CONTENT', objectId: existing.id, status: 'PENDING' },
+      data: { status: 'WITHDRAWN' },
+    }),
+    prisma.contentItem.delete({ where: { id: existing.id } }),
+  ]);
+  res.json({ deleted: true });
 });
 
 router.post('/content/:contentId/submit', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -483,6 +510,16 @@ router.post('/assets/:assetId/confirm-metadata', requireRole('OWNER', 'ADMIN', '
   });
 
   res.json({ asset: serializeAsset(updated) });
+});
+
+router.delete('/assets/:assetId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const asset = await prisma.creativeAsset.findFirst({
+    where: { id: req.params.assetId, tenantId: req.auth.tenantId },
+  });
+  if (!asset) throw new NotFoundError('Asset not found.');
+  await assertBrandScope(req.auth.tenantId, asset.brandId, req.auth.userId);
+  await prisma.creativeAsset.delete({ where: { id: asset.id } });
+  res.json({ deleted: true });
 });
 
 export default router;

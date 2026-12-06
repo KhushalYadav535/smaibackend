@@ -162,6 +162,23 @@ router.post('/strategies/:strategyId/activate', requireRole('OWNER', 'ADMIN', 'A
   res.json({ strategy });
 });
 
+router.delete('/strategies/:strategyId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.marketingStrategy.findFirst({
+    where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Marketing strategy not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  await prisma.$transaction([
+    prisma.approval.updateMany({
+      where: { tenantId: req.auth.tenantId, objectType: 'STRATEGY', objectId: existing.id, status: 'PENDING' },
+      data: { status: 'WITHDRAWN' },
+    }),
+    prisma.marketingStrategy.delete({ where: { id: existing.id } }),
+  ]);
+  res.json({ deleted: true });
+});
+
 // ============================================================
 // CAMPAIGN ROUTES
 // ============================================================
@@ -218,7 +235,14 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
           assignedCapability: 'campaign_planner',
           skillCode: 'campaign_brief_generation',
           objective: input.objective,
-          contextPackage: { ...ctx, platforms: input.channels || brand.preferredChannels },
+          contextPackage: {
+            ...ctx,
+            requestedName: input.name || '',
+            audience: input.audience || '',
+            offerCta: input.offerCta || '',
+            optionalBudget: input.optionalBudget ?? null,
+            platforms: input.channels || brand.preferredChannels,
+          },
         },
         {
           weight: 40,
@@ -295,6 +319,23 @@ router.post('/campaigns/:campaignId/submit', requireRole('OWNER', 'ADMIN', 'OPER
     correlationId: req.correlationId,
   });
   res.json(result);
+});
+
+router.delete('/campaigns/:campaignId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.campaign.findFirst({
+    where: { id: req.params.campaignId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Campaign not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  await prisma.$transaction([
+    prisma.approval.updateMany({
+      where: { tenantId: req.auth.tenantId, objectType: 'CAMPAIGN', objectId: existing.id, status: 'PENDING' },
+      data: { status: 'WITHDRAWN' },
+    }),
+    prisma.campaign.delete({ where: { id: existing.id } }),
+  ]);
+  res.json({ deleted: true });
 });
 
 export default router;

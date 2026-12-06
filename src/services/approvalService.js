@@ -16,6 +16,18 @@ export async function createApprovalRequest({
   policy = 'HUMAN_APPROVAL_REQUIRED',
   correlationId = null,
 }) {
+  // Automatically withdraw stale PENDING approvals for older versions of the same object
+  await prisma.approval.updateMany({
+    where: {
+      tenantId,
+      objectType,
+      objectId,
+      status: 'PENDING',
+      objectVersion: { not: objectVersion },
+    },
+    data: { status: 'WITHDRAWN' },
+  });
+
   // Avoid duplicate pending approvals for the exact same version
   const existing = await prisma.approval.findFirst({
     where: {

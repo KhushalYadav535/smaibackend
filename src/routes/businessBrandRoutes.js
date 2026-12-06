@@ -204,6 +204,35 @@ router.patch('/brands/:brandId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), asyn
   res.json({ brand });
 });
 
+router.delete('/brands/:brandId', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const totalBrands = await prisma.brand.count({ where: { tenantId: req.auth.tenantId } });
+  if (totalBrands <= 1) {
+    throw new ValidationError('Cannot delete the only active brand in your workspace.');
+  }
+
+  await prisma.$transaction([
+    prisma.approval.updateMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'PENDING' },
+      data: { status: 'WITHDRAWN' },
+    }),
+    prisma.brand.delete({ where: { id: brand.id } }),
+  ]);
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    actorId: req.auth.userId,
+    action: 'BRAND_DELETED',
+    objectType: 'BRAND',
+    objectId: brand.id,
+    details: { name: brand.name },
+    correlationId: req.correlationId,
+  });
+
+  res.json({ deleted: true, brandId: brand.id });
+});
+
 router.get('/brands/:brandId/social-accounts', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const accounts = await prisma.socialAccount.findMany({

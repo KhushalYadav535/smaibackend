@@ -165,6 +165,19 @@ router.post('/approvals/:approvalId/decision', async (req, res) => {
   res.json({ approval });
 });
 
+router.delete('/approvals/:approvalId', requireRole('OWNER', 'ADMIN', 'APPROVER', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.approval.findFirst({
+    where: { id: req.params.approvalId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Approval request not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  const updated = await prisma.approval.update({
+    where: { id: existing.id },
+    data: { status: 'WITHDRAWN' },
+  });
+  res.json({ approval: updated, withdrawn: true });
+});
+
 router.get('/notifications', async (req, res) => {
   const notifications = await prisma.notification.findMany({
     where: { tenantId: req.auth.tenantId },

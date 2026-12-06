@@ -373,6 +373,11 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
         imagePrompt: c.imagePrompt,
         altText: c.altText,
         headline: safeHeadline,
+        subtext: safeSubtext,
+        brandName: brand.name,
+        accentColor: accent,
+        ctaText: safeCta,
+        svgContent,
         confirmed: false,
       },
       uploadedById: userId,
@@ -410,9 +415,46 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
 export async function readAssetFile({ assetId, tenantId }) {
   const asset = await prisma.creativeAsset.findFirst({
     where: { id: assetId, tenantId },
+    include: { brand: { select: { name: true, visualGuidelines: true } } },
   });
   if (!asset) throw new NotFoundError('Asset not found.');
   const fullPath = path.join(env.storageDir, asset.storageKey);
-  const buffer = await fs.readFile(fullPath);
-  return { asset, buffer };
+
+  try {
+    const buffer = await fs.readFile(fullPath);
+    return { asset, buffer };
+  } catch (err) {
+    // Recover AI-generated SVG cards seamlessly if ephemeral container storage restarted or ran on another node
+    if (err?.code === 'ENOENT' && asset.mimeType === 'image/svg+xml') {
+      const meta = asset.aiMetadata || {};
+      let svgText = typeof meta.svgContent === 'string' ? meta.svgContent : '';
+      if (!svgText) {
+        const esc = (s) => String(s || '').replace(/[<>&"]/g, '');
+        const brandLabel = esc(meta.brandName || asset.brand?.name || 'Brand').slice(0, 22);
+        const head = esc(meta.headline || asset.originalFilename).slice(0, 76);
+        const sub = esc(meta.subtext || meta.visualDirection || 'AI Creative Concept').slice(0, 120);
+        const accent = meta.accentColor || asset.brand?.visualGuidelines?.primaryColor || '#4F46E5';
+        const cta = esc(meta.ctaText || 'Learn More').slice(0, 20);
+        svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
+  <defs><linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#EEF2FF"/></linearGradient></defs>
+  <rect width="1200" height="675" fill="url(#bg)"/>
+  <rect x="56" y="56" width="1088" height="563" rx="28" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
+  <rect x="96" y="100" width="180" height="36" rx="18" fill="${accent}" opacity="0.14"/>
+  <text x="186" y="124" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${brandLabel}</text>
+  <text x="96" y="250" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${head.slice(0, 38)}</text>
+  <text x="96" y="312" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${head.slice(38, 76)}</text>
+  <text x="96" y="405" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${sub.slice(0, 62)}</text>
+  <text x="96" y="442" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${sub.slice(62, 120)}</text>
+  <rect x="96" y="510" width="220" height="52" rx="12" fill="${accent}"/>
+  <text x="206" y="543" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${cta}</text>
+  <text x="1088" y="543" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
+</svg>`;
+      }
+      const buffer = Buffer.from(svgText, 'utf8');
+      await fs.mkdir(path.dirname(fullPath), { recursive: true }).catch(() => {});
+      await fs.writeFile(fullPath, buffer).catch(() => {});
+      return { asset, buffer };
+    }
+    throw err;
+  }
 }

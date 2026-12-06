@@ -14,9 +14,13 @@ function isTransientError(err) {
   return msg.includes('timeout') || msg.includes('network') || msg.includes('429') || msg.includes('503') || msg.includes('econnreset');
 }
 
-export async function recoverStalledWorkflows() {
+export async function recoverStalledWorkflows({ minStaleMs = 180_000 } = {}) {
+  const cutoff = new Date(Date.now() - minStaleMs);
   const stalled = await prisma.workflow.findMany({
-    where: { status: 'RUNNING' },
+    where: {
+      status: 'RUNNING',
+      ...(minStaleMs > 0 ? { updatedAt: { lt: cutoff } } : {}),
+    },
     select: { id: true, tenantId: true, businessId: true, brandId: true, title: true },
   });
   if (stalled.length === 0) return { recovered: 0 };
@@ -267,8 +271,9 @@ export async function runWorkflow(workflowId, correlationId = null) {
     });
     if (!wf || ['CANCELLED', 'COMPLETED'].includes(wf.status)) return wf;
 
+    // Atomically claim ONLY READY workflows so concurrent pollers/containers never duplicate a RUNNING workflow
     const claimed = await prisma.workflow.updateMany({
-      where: { id: wf.id, status: { in: ['READY', 'RUNNING'] } },
+      where: { id: wf.id, status: 'READY' },
       data: { status: 'RUNNING' },
     });
     if (claimed.count === 0) return wf;
@@ -327,10 +332,21 @@ export async function runWorkflow(workflowId, correlationId = null) {
         continue;
       }
 
-      await prisma.workflowTask.update({
-        where: { id: task.id },
+      const taskClaimed = await prisma.workflowTask.updateMany({
+        where: { id: task.id, status: { in: ['PENDING', 'QUEUED', 'RETRYING'] } },
         data: { status: 'RUNNING', startedAt: new Date() },
       });
+      if (taskClaimed.count === 0) {
+        const freshTask = await prisma.workflowTask.findUnique({ where: { id: task.id } });
+        if (freshTask?.status === 'SUCCEEDED' && freshTask.outputEnvelope) {
+          completedOutputs.push(freshTask.outputEnvelope);
+          continue;
+        }
+        return prisma.workflow.findUnique({
+          where: { id: wf.id },
+          include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+        });
+      }
       await prisma.workflowStep.updateMany({
         where: { workflowId: wf.id, stepNumber: task.stepOrder },
         data: { status: 'RUNNING', startedAt: new Date() },

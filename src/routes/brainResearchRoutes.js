@@ -142,6 +142,21 @@ router.patch('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), 
   res.json({ fact: updated });
 });
 
+router.delete('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const fact = await prisma.brainFact.findFirst({
+    where: { id: req.params.factId, tenantId: req.auth.tenantId },
+  });
+  if (!fact) throw new NotFoundError('Brain fact not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: fact.businessId,
+    brandId: fact.brandId,
+  });
+  await prisma.brainFact.delete({ where: { id: fact.id } });
+  res.json({ deleted: true });
+});
+
 router.get('/brain/facts/:factId/versions', async (req, res) => {
   const fact = await prisma.brainFact.findFirst({
     where: { id: req.params.factId, tenantId: req.auth.tenantId },
@@ -247,6 +262,21 @@ router.get('/knowledge/documents/:documentId', async (req, res) => {
   res.json({ document: doc });
 });
 
+router.delete('/knowledge/documents/:documentId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const doc = await prisma.knowledgeDocument.findFirst({
+    where: { id: req.params.documentId, tenantId: req.auth.tenantId },
+  });
+  if (!doc) throw new NotFoundError('Knowledge document not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: doc.businessId,
+    brandId: doc.brandId,
+  });
+  await prisma.knowledgeDocument.delete({ where: { id: doc.id } });
+  res.json({ deleted: true });
+});
+
 router.post('/knowledge/documents/:documentId/confirm-extraction', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
   const existingDoc = await prisma.knowledgeDocument.findFirst({
     where: { id: req.params.documentId, tenantId: req.auth.tenantId },
@@ -345,6 +375,16 @@ router.post('/brands/:brandId/research-jobs', requireRole('OWNER', 'ADMIN', 'OPE
   });
 
   res.status(result.allowed ? 201 : 200).json(result);
+});
+
+router.delete('/research-jobs/:jobId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const job = await prisma.researchJob.findFirst({
+    where: { id: req.params.jobId, tenantId: req.auth.tenantId },
+  });
+  if (!job) throw new NotFoundError('Research job not found.');
+  await assertBrandScope(req.auth.tenantId, job.brandId, req.auth.userId);
+  await prisma.researchJob.delete({ where: { id: job.id } });
+  res.json({ deleted: true });
 });
 
 export default router;

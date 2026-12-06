@@ -173,7 +173,26 @@ export async function generatePerformanceInsights({ tenantId, businessId, brandI
   ]);
 
   if (metrics.length === 0) {
-    throw new ValidationError('Import at least one metric record before generating performance insights.');
+    const emptyInsight = await prisma.performanceInsight.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        summary: `No marketing performance metrics have been imported yet for ${ctx.brand.name}. Import CSV or manual post/campaign metrics in the Performance workspace to unlock CTR, CPC, CPL trends and grounded insights.`,
+        observedFacts: [
+          `0 imported metric rows found for ${ctx.brand.name}.`,
+        ],
+        trends: ['Baseline period has not been recorded yet.'],
+        hypotheses: ['Connect social performance exports or manual weekly KPI rows to begin identifying high-performing formats and pillars.'],
+        experiments: ['Import at least 5–10 recent posts (Impressions, Engagements, Clicks, Leads, Spend) as a 30-day baseline before scaling ad spend.'],
+        recommendations: [
+          'Go to Performance → Import Metrics / CSV to log your recent LinkedIn, Instagram, Facebook, or X post stats.',
+          'Run an Ad Simulation in Performance → Advertising Cost Simulation if you need pre-spend estimates before live campaign data arrives.',
+        ],
+        limitations: ['No fabricated metrics: KPIs, CTR, and CPL cannot be calculated until at least one real metric record is imported.'],
+      },
+    });
+    return { ...emptyInsight, metricsCount: 0 };
   }
 
   const totals = metrics.reduce(

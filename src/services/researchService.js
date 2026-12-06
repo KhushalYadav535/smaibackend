@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
-import { generateStructured } from './llmGateway.js';
+import { generateStructured, searchWebWithOpenRouter } from './llmGateway.js';
 import { recordAudit } from './auditService.js';
 import { validateSafePublicUrl } from '../utils/crypto.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
@@ -135,48 +135,21 @@ function decodeDuckDuckGoHref(rawHref) {
 
 async function searchPermittedWeb({ query, allowedDomains = [], specifiedWebsitesOnly = false }) {
   if (process.env.LLM_OFFLINE_MODE === 'true') return [];
-  const cleanQuery = String(query || '').trim().slice(0, 180);
+  const cleanQuery = String(query || '').trim().slice(0, 200);
   if (!cleanQuery) return [];
 
-  const siteFilter =
-    specifiedWebsitesOnly && allowedDomains.length > 0
-      ? ` (${allowedDomains.slice(0, 3).map((d) => `site:${d}`).join(' OR ')})`
-      : '';
-  const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${cleanQuery}${siteFilter}`)}`;
-
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(searchUrl, {
-      signal: controller.signal,
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SMManagementResearchBot/1.0)' },
-    });
-    clearTimeout(timer);
-    if (!res.ok) return [];
-    const html = await res.text();
-    const links = [];
-    const linkRegex = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"/gi;
-    let m;
-    while ((m = linkRegex.exec(html)) !== null && links.length < 5) {
-      const targetUrl = decodeDuckDuckGoHref(m[1]);
-      if (!targetUrl) continue;
-      if (specifiedWebsitesOnly && allowedDomains.length > 0) {
-        const host = new URL(targetUrl).hostname.toLowerCase();
-        const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
-        if (!permitted) continue;
-      }
-      if (!links.includes(targetUrl)) links.push(targetUrl);
-    }
-
-    const fetched = [];
-    for (const url of links.slice(0, 2)) {
-      const snippet = await fetchPublicSnippet(url);
-      if (snippet) fetched.push(snippet);
-    }
-    return fetched;
-  } catch {
-    return [];
+  // Primary live web search via OpenRouter native web search plugin (avoids cloud IP scraping CAPTCHAs)
+  const aiWebSources = await searchWebWithOpenRouter({
+    query: cleanQuery,
+    allowedDomains,
+    specifiedWebsitesOnly,
+    maxResults: 4,
+  });
+  if (aiWebSources.length > 0) {
+    return aiWebSources;
   }
+
+  return [];
 }
 
 /**
@@ -306,10 +279,12 @@ export async function executePermittedResearch({
     brandId,
   });
 
-  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context and fetched web excerpts.
+  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context and fetchedWebExcerpts.
 STRICT INTEGRITY RULE:
 - NEVER invent URLs, publishers, or statistics.
-- If live web excerpts are empty, use "internal://brain-and-domain-synthesis" as source_url, "Agency Domain Synthesis (No live web fetch)" as publisher, set confidence to "LOW", and state in limitations that primary external verification is required.
+- When fetchedWebExcerpts is non-empty, cite the EXACT "url" string from fetchedWebExcerpts as source_url, its title as source_title, its hostname/site as publisher, and confidence "HIGH" or "MEDIUM".
+- Only if fetchedWebExcerpts is completely empty, use "internal://brain-and-domain-synthesis" as source_url, "Agency Domain Synthesis (No live web fetch)" as publisher, and confidence "LOW".
+- Return JSON matching EXACTLY: { "findings": [{ "claim": string, "summary": string, "source_url": string, "source_title": string, "publisher": string, "confidence": "HIGH" | "MEDIUM" | "LOW", "limitations": string[] }], "gaps": string[], "recommendations": string[] }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
   const userPrompt = JSON.stringify({

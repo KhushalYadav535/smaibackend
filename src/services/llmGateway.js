@@ -233,3 +233,89 @@ export async function generateText({
 
   throw new Error('AI text generation failed across configured models.');
 }
+
+/**
+ * Uses OpenRouter's native web search plugin (`plugins: [{ id: 'web' }]`) to retrieve live cited
+ * public URLs and excerpts without brittle HTML scraping or anti-bot challenges.
+ */
+export async function searchWebWithOpenRouter({
+  query,
+  allowedDomains = [],
+  specifiedWebsitesOnly = false,
+  maxResults = 4,
+}) {
+  if (process.env.LLM_OFFLINE_MODE === 'true' || !env.openrouter.apiKey) {
+    return [];
+  }
+
+  const cleanQuery = String(query || '').trim().slice(0, 220);
+  if (!cleanQuery) return [];
+
+  const domainHint =
+    specifiedWebsitesOnly && allowedDomains.length > 0
+      ? ` Restrict results to domains: ${allowedDomains.join(', ')}.`
+      : '';
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(env.openrouter.timeoutMs || 30000, 35000));
+
+  try {
+    const response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.openrouter.apiKey}`,
+        'Content-Type': 'application/json',
+        'HTTP-Referer': env.frontendUrl,
+        'X-Title': 'SM Management Research Gateway',
+      },
+      body: JSON.stringify({
+        model: env.openrouter.defaultModel || 'openai/gpt-4o-mini',
+        plugins: [{ id: 'web', max_results: maxResults }],
+        messages: [
+          {
+            role: 'user',
+            content: `Search recent authoritative web sources for: ${cleanQuery}.${domainHint} Summarize the factual key points with accurate citations.`,
+          },
+        ],
+        max_tokens: 800,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!response.ok) return [];
+    const data = await response.json().catch(() => ({}));
+    const annotations = data?.choices?.[0]?.message?.annotations || [];
+    const seen = new Set();
+    const sources = [];
+
+    for (const ann of annotations) {
+      if (ann?.type !== 'url_citation' || !ann?.url_citation?.url) continue;
+      const rawUrl = String(ann.url_citation.url);
+      if (seen.has(rawUrl)) continue;
+      try {
+        const parsed = new URL(rawUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) continue;
+        const host = parsed.hostname.toLowerCase();
+        if (specifiedWebsitesOnly && allowedDomains.length > 0) {
+          const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
+          if (!permitted) continue;
+        }
+        seen.add(rawUrl);
+        sources.push({
+          url: rawUrl,
+          hostname: host,
+          title: String(ann.url_citation.title || host),
+          excerpt: String(ann.url_citation.content || data?.choices?.[0]?.message?.content || '').slice(0, 2200),
+        });
+      } catch {
+        // Ignore malformed annotation URL
+      }
+    }
+
+    return sources.slice(0, maxResults);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}

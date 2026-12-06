@@ -68,11 +68,16 @@ async function ensureTenantRoles(tx, tenantId) {
         isSystem: true,
       },
     });
-    for (const p of tpl.permissions) {
-      await tx.permission.upsert({
-        where: { roleId_resource_action: { roleId: role.id, resource: p.resource, action: p.action } },
-        update: {},
-        create: { tenantId, roleId: role.id, resource: p.resource, action: p.action, allowed: true },
+    if (tpl.permissions.length > 0) {
+      await tx.permission.createMany({
+        data: tpl.permissions.map((p) => ({
+          tenantId,
+          roleId: role.id,
+          resource: p.resource,
+          action: p.action,
+          allowed: true,
+        })),
+        skipDuplicates: true,
       });
     }
   }
@@ -170,7 +175,7 @@ router.post('/auth/register', async (req, res) => {
     });
 
     return { tenant, user, business, brand };
-  });
+  }, { maxWait: 10000, timeout: 30000 });
 
   const token = signAuthToken({ userId: created.user.id, tenantId: created.tenant.id });
 

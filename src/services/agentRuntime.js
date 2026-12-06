@@ -296,8 +296,14 @@ Create a structured campaign brief aligned with the brand profile and active str
 Return JSON matching: { name, objective, audience, coreMessage, offerCta, channels (["LINKEDIN"|"FACEBOOK"|"INSTAGRAM"|"X"]), contentRequirements (string[]), milestones ([{week, milestone}]), successMetrics (string[]), dependencies (string[]), assumptions (string[]), risks (string[]), rationale }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
+    const defaultAudience = (brand.targetAudience || []).join(', ') || `${brand.name} primary target customers`;
+    const defaultOffer = (brand.offersPricing || [])[0] || `Explore ${brand.name} solutions / Book a consultation`;
+
     const userPrompt = JSON.stringify({
+      requestedCampaignName: ctx.requestedName || '',
       requestObjective: task.objective,
+      requestedAudience: ctx.audience || defaultAudience,
+      requestedOfferCta: ctx.offerCta || defaultOffer,
       brandName: brand.name,
       toneOfVoice: brand.toneOfVoice,
       offersPricing: brand.offersPricing,
@@ -312,11 +318,11 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       schema: CampaignOutputSchema,
       temperature: 0.35,
       offlineFallback: () => ({
-        name: `${brand.name} — ${task.objective.slice(0, 48)}`,
+        name: ctx.requestedName || `${brand.name} — ${task.objective.slice(0, 48)}`,
         objective: task.objective,
-        audience: (brand.targetAudience || ['Core target buyers']).join(', '),
+        audience: ctx.audience || defaultAudience,
         coreMessage: brand.positioning || `Discover how ${brand.name} solves key customer challenges.`,
-        offerCta: (brand.offersPricing || ['Book a guided demo / Claim starter offer'])[0],
+        offerCta: ctx.offerCta || defaultOffer,
         channels: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
           ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
         ),
@@ -336,6 +342,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       }),
     });
 
+    const finalCampaignData = {
+      ...aiRes.data,
+      name: ctx.requestedName || aiRes.data.name,
+      audience: (aiRes.data.audience || '').trim() || ctx.audience || defaultAudience,
+      offerCta: (aiRes.data.offerCta || '').trim() || ctx.offerCta || defaultOffer,
+      optionalBudget: ctx.optionalBudget ?? undefined,
+    };
+
     const qualityChecks = [
       { check: 'strategy_alignment', status: activeStrat ? 'PASS' : 'WARN', detail: activeStrat ? `Linked to strategy "${activeStrat.title}".` : 'No active strategy linked yet; brief uses brand profile.' },
       { check: 'approval_gate', status: 'PASS', detail: 'Campaign submitted IN_REVIEW; READY does not trigger auto-publishing.' },
@@ -346,10 +360,10 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       businessId: workflow.businessId,
       brandId: workflow.brandId,
       strategyId: activeStrat?.id || null,
-      name: aiRes.data.name,
+      name: finalCampaignData.name,
       sourceWorkflowId: workflow.id,
       userId: workflow.createdById,
-      versionPayload: { ...aiRes.data, qualityChecks },
+      versionPayload: { ...finalCampaignData, qualityChecks },
       submitForApproval: true,
       correlationId,
     });
@@ -360,8 +374,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       status: 'SUCCEEDED',
       deliverableType: 'CAMPAIGN_BRIEF',
       deliverable: { campaignId: campaign.id, name: campaign.name, version: campaign.currentVersion, status: campaign.status },
-      rationale: aiRes.data.rationale,
-      assumptions: aiRes.data.assumptions,
+      rationale: finalCampaignData.rationale,
+      assumptions: finalCampaignData.assumptions,
       limitations: ['Requires human approval before moving to IN_PREPARATION / READY.'],
       qualityChecks,
       downstreamHandoff: ['content_creator', 'creative_agent'],
@@ -489,6 +503,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       brandId: workflow.brandId,
       objective: task.objective,
       cadencePerWeek: Number(ctx.cadencePerWeek || 3),
+      horizonWeeks: Number(ctx.horizonWeeks || 2),
       platforms,
       sourceWorkflowId: workflow.id,
       userId: workflow.createdById,
@@ -518,12 +533,15 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   }
 
   if (task.assignedCapability === 'publishing_assistant') {
-    const [approvedItems, connectedAccounts] = await Promise.all([
+    const [approvedItems, unapprovedItems, connectedAccounts] = await Promise.all([
       prisma.contentItem.findMany({
         where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: { in: ['APPROVED', 'READY'] } },
         include: { versions: { orderBy: { version: 'desc' }, take: 1 }, assets: true },
         orderBy: { updatedAt: 'desc' },
         take: 10,
+      }),
+      prisma.contentItem.count({
+        where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: { in: ['DRAFT', 'IN_REVIEW'] } },
       }),
       prisma.socialAccount.findMany({
         where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: 'CONNECTED' },
@@ -537,12 +555,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       return {
         contentItemId: item.id,
         topic: item.topic,
+        version: item.currentVersion,
         status: item.status,
         platforms: item.platforms,
         hasCreativeAsset: item.assets.length > 0,
         hasPlatformCopy: Boolean(latest?.platformVariants),
         missingConnectedChannels: missingChannels,
         readyForManualExport: Boolean(latest?.platformVariants),
+        exportEndpoint: `/api/v1/content/${item.id}/export`,
       };
     });
 
@@ -552,14 +572,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       status: 'SUCCEEDED',
       deliverableType: 'PUBLISHING_READINESS_REPORT',
       deliverable: {
+        mode: 'ASSIST_MODE_NO_AUTO_PUBLISH',
         approvedCount: approvedItems.length,
+        pendingApprovalOrDraftCount: unapprovedItems,
         connectedPlatforms: Array.from(connectedPlatforms),
         checklist,
       },
-      rationale: `Audited ${approvedItems.length} approved content item(s) for formatting, creative attachments, and export readiness.`,
-      assumptions: ['MVP Assist Mode prepares verified export packages; users perform external posting manually unless live publishing is later enabled.'],
+      rationale:
+        approvedItems.length > 0
+          ? `Prepared ${approvedItems.length} approved/READY content item(s) for manual export from Content Studio. Automated social publishing is disabled in MVP Assist Mode${unapprovedItems > 0 ? ` (${unapprovedItems} item(s) still awaiting approval)` : ''}.`
+          : `No APPROVED or READY content items are eligible for export yet (${unapprovedItems} draft/in-review item(s) must be human-approved first).`,
+      assumptions: ['MVP Assist Mode: open Content Studio -> Export Ready Package to download formatted copy & assets for manual publishing.'],
       qualityChecks: [
-        { check: 'approval_before_publish', status: 'PASS', detail: 'Only human-approved or READY content included.' },
+        { check: 'approval_before_publish', status: 'PASS', detail: 'Verified strict approval gate — only APPROVED/READY versions are exportable; zero unapproved posts published.' },
       ],
       downstreamHandoff: [],
     });

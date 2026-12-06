@@ -1,13 +1,24 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { prisma } from '../src/config/db.js';
+import { env } from '../src/config/env.js';
 import { createApp } from '../src/app.js';
 import { getBrandContextPackage, upsertBrainFact, resolveFactConflict } from '../src/services/brainService.js';
 import { calculateChannelScenario } from '../src/services/adSimulationService.js';
 import { resolveActiveSkillInstructions } from '../src/services/skillRuntimeService.js';
 import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEngine.js';
 import { executeSpecialistTask } from '../src/services/agentRuntime.js';
+import { handleAgencyConversationMessage } from '../src/services/agencyManagerService.js';
+import {
+  createContentRecord,
+  updateContentRecord,
+  submitContentForApproval,
+  createContentPlanWithAI,
+} from '../src/services/contentService.js';
+import { generateBrandVisualCardAsset, readAssetFile } from '../src/services/assetService.js';
 import { validateFileSignature, signAssetUrl, verifyAssetSignature } from '../src/utils/crypto.js';
 
 let server;
@@ -712,6 +723,7 @@ test('8. Workflow durability recovery, DAG dependency gating, ContentPlan & Perf
       objective: 'Run ad simulation',
       intent: 'AD_SIMULATION',
       status: 'RUNNING',
+      updatedAt: new Date(Date.now() - 240_000),
       createdById: reg.data.user.id,
       tasks: {
         create: {
@@ -742,4 +754,188 @@ test('8. Workflow durability recovery, DAG dependency gating, ContentPlan & Perf
     brandId,
   });
   assert.ok(resolvedBrand?.instructions);
+});
+
+test('13. S1-S9 regressions: concurrent workflow claim idempotency, variant auto-sync, SVG recovery, empty-metrics guidance, publish intent routing, and deletes', async () => {
+  const uniq = Date.now() + 99;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Regression Owner',
+      email: `reg_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Reg Tenant ${uniq}`,
+      businessName: 'Reg Biz',
+      brandName: 'Reg Brand 1',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+
+  // Create a second brand so brand delete endpoint works cleanly without deleting the last brand
+  const b2Res = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Reg Brand 2' },
+  });
+  assert.equal(b2Res.status, 201);
+  const deletableBrandId = b2Res.data.brand.id;
+
+  // S1: Concurrent runWorkflow calls claim READY once without duplicating workflow outputs
+  const raceWf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'S1 Race Test Workflow',
+      objective: 'Draft single product announcement post',
+      intent: 'POST_GENERATION',
+      status: 'READY',
+      createdById: userId,
+      tasks: {
+        create: {
+          tenantId,
+          stepOrder: 1,
+          weight: 100,
+          assignedCapability: 'content_creator',
+          objective: 'Create one announcement post',
+          contextPackage: {
+            topic: 'S1 Concurrent Claim Post',
+            objective: 'Single creation guarantee',
+            platforms: ['LINKEDIN'],
+          },
+          expectedOutputSchema: 'OutputEnvelopeV1',
+          status: 'PENDING',
+        },
+      },
+    },
+  });
+  await Promise.all([runWorkflow(raceWf.id), runWorkflow(raceWf.id)]);
+  const matchingContent = await prisma.contentItem.findMany({
+    where: { tenantId, brandId, sourceWorkflowId: raceWf.id },
+  });
+  assert.equal(matchingContent.length, 1);
+
+  // S3 & S8: Editing coreCopy updates platformVariants when syncVariantsFromCore=true & auto-withdraws older pending approvals
+  const cItem = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'S3 Variant Sync Item',
+    objective: 'Launch clarity',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    userId,
+    versionPayload: {
+      coreCopy: 'Original v1 launch copy headline.',
+      cta: 'Old CTA',
+      hashtags: ['#launch'],
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Original v1 launch copy headline.', cta: 'Old CTA', hashtags: ['#launch'] },
+        { platform: 'INSTAGRAM', copy: 'Original v1 launch copy headline.', cta: 'Old CTA', hashtags: ['#launch'] },
+      ],
+    },
+  });
+  const sub1 = await submitContentForApproval({ tenantId, contentId: cItem.id, userId });
+  assert.equal(sub1.approval.status, 'PENDING');
+
+  // Force approved -> edit to v2 -> verify platformVariants synced and submit v2 -> verify older pending approval withdrawn
+  await prisma.contentItem.update({ where: { id: cItem.id }, data: { status: 'APPROVED' } });
+  await prisma.approval.update({ where: { id: sub1.approval.id }, data: { status: 'PENDING' } });
+  const updatedV2 = await updateContentRecord({
+    tenantId,
+    contentId: cItem.id,
+    userId,
+    expectedVersion: 1,
+    versionPayload: {
+      coreCopy: 'Updated S3 Launch Copy Dec6.',
+      cta: 'Updated S3 CTA',
+      syncVariantsFromCore: true,
+    },
+  });
+  assert.equal(updatedV2.currentVersion, 2);
+  const v2Obj = updatedV2.versions.find((v) => v.version === 2);
+  assert.ok(v2Obj.platformVariants.every((pv) => pv.copy.includes('Updated S3 Launch Copy Dec6.')));
+
+  const sub2 = await submitContentForApproval({ tenantId, contentId: cItem.id, userId });
+  assert.equal(sub2.approval.objectVersion, 2);
+  const oldApprovalAfter = await prisma.approval.findUnique({ where: { id: sub1.approval.id } });
+  assert.equal(oldApprovalAfter.status, 'WITHDRAWN');
+
+  // S4: Publish prompt routes to PUBLISH_PREP (publishing_assistant), never creating duplicate content batches
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Publish Routing Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const msgResult = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: convRes.data.conversation.id,
+    userId,
+    messageText: 'Publish the approved TEST content now',
+    skipClarification: true,
+  });
+  assert.equal(msgResult.workflow.intent, 'PUBLISH_PREP');
+  assert.equal(msgResult.workflow.tasks[0].assignedCapability, 'publishing_assistant');
+  await runWorkflow(msgResult.workflow.id);
+
+  // S5: Performance Analyst guides user cleanly when metrics count is 0
+  const emptyPerf = await executeSpecialistTask({
+    task: {
+      id: 'perf-empty-test',
+      assignedCapability: 'performance_analyst',
+      objective: 'What is our latest CTR?',
+      contextPackage: {},
+    },
+    workflow: { id: 'wf-empty-perf', tenantId, businessId, brandId, createdById: userId },
+  });
+  assert.equal(emptyPerf.deliverable_type, 'PERFORMANCE_INSIGHT');
+  assert.equal(emptyPerf.deliverable.metricsCount, 0);
+
+  // S7: Ephemeral SVG loss recovery on readAssetFile
+  const svgAsset = await generateBrandVisualCardAsset({
+    tenantId,
+    businessId,
+    brandId,
+    contentItemId: cItem.id,
+    headline: 'S7 SVG Persistence Check',
+    subtext: 'Reconstructed cleanly if disk resets',
+    userId,
+  });
+  await fs.unlink(path.join(env.storageDir, svgAsset.storageKey)).catch(() => {});
+  const recoveredSvg = await readAssetFile({ assetId: svgAsset.id, tenantId });
+  assert.ok(recoveredSvg.buffer.toString('utf8').includes('<svg'));
+
+  // S9: 2-week content plan spans both Week 1 and Week 2 with requested cadencePerWeek * horizonWeeks slots
+  const plan = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    objective: 'Build multi-week B2B authority plan',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    cadencePerWeek: 3,
+    horizonWeeks: 2,
+    userId,
+  });
+  assert.ok(Array.isArray(plan.calendarItems));
+  assert.ok(plan.calendarItems.length >= 6);
+  assert.ok(plan.calendarItems.some((s) => String(s.dayLabel).startsWith('Week 2')));
+
+  // S6: DELETE endpoints remove plan, asset, content, pending approval withdrawal, and non-last brand cleanly
+  const delSub2 = await api(`/approvals/${sub2.approval.id}`, { method: 'DELETE', token });
+  assert.equal(delSub2.status, 200);
+  const delPlan = await api(`/content-plans/${plan.id}`, { method: 'DELETE', token });
+  assert.equal(delPlan.status, 200);
+  const delAsset = await api(`/assets/${svgAsset.id}`, { method: 'DELETE', token });
+  assert.equal(delAsset.status, 200);
+  const delContent = await api(`/content/${cItem.id}`, { method: 'DELETE', token });
+  assert.equal(delContent.status, 200);
+  const delBrand = await api(`/brands/${deletableBrandId}`, { method: 'DELETE', token });
+  assert.equal(delBrand.status, 200);
 });
