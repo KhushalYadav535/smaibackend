@@ -1,0 +1,317 @@
+import { prisma } from '../config/db.js';
+import { createNotification, recordAudit } from './auditService.js';
+import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
+
+export async function createApprovalRequest({
+  tenantId,
+  businessId,
+  brandId,
+  objectType,
+  objectId,
+  objectVersion,
+  title,
+  summary,
+  workflowId = null,
+  requestedById = null,
+  policy = 'HUMAN_APPROVAL_REQUIRED',
+  correlationId = null,
+}) {
+  // Avoid duplicate pending approvals for the exact same version
+  const existing = await prisma.approval.findFirst({
+    where: {
+      tenantId,
+      objectType,
+      objectId,
+      objectVersion,
+      status: 'PENDING',
+    },
+  });
+  if (existing) return existing;
+
+  const approval = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType,
+      objectId,
+      objectVersion,
+      title,
+      summary,
+      workflowId,
+      requestedById,
+      status: 'PENDING',
+      policy,
+    },
+  });
+
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId,
+    type: 'APPROVAL_REQUIRED',
+    title: `Approval needed: ${title}`,
+    message: `${objectType} v${objectVersion} is awaiting your review and decision.`,
+    linkPath: '/activities?tab=approvals',
+    metadata: { approvalId: approval.id, objectType, objectId, objectVersion },
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: requestedById,
+    actorType: requestedById ? 'USER' : 'SYSTEM',
+    action: 'APPROVAL_REQUESTED',
+    objectType,
+    objectId,
+    objectVersion,
+    details: { approvalId: approval.id },
+    correlationId,
+  });
+
+  return approval;
+}
+
+export async function decideApproval({
+  tenantId,
+  approvalId,
+  userId,
+  userRole,
+  decision,
+  comments = '',
+  activateStrategy = true,
+  correlationId = null,
+}) {
+  if (!['OWNER', 'ADMIN', 'APPROVER'].includes(userRole)) {
+    throw new ForbiddenError('Only Owner, Admin, or Approver roles can decide approvals.');
+  }
+
+  const approval = await prisma.approval.findFirst({
+    where: { id: approvalId, tenantId },
+  });
+  if (!approval) throw new NotFoundError('Approval request not found.');
+  if (approval.status !== 'PENDING') {
+    throw new ConflictError(`Approval is already ${approval.status} and cannot be decided again.`);
+  }
+  if (['REJECTED', 'CHANGES_REQUESTED'].includes(decision) && !comments?.trim()) {
+    throw new ValidationError('Comments are required when rejecting or requesting changes.');
+  }
+
+  const updatedApproval = await prisma.$transaction(async (tx) => {
+    await tx.approvalDecision.create({
+      data: {
+        tenantId,
+        approvalId: approval.id,
+        decidedById: userId,
+        decision,
+        comments: comments || null,
+      },
+    });
+
+    const nextApproval = await tx.approval.update({
+      where: { id: approval.id },
+      data: { status: decision },
+      include: { decisions: true },
+    });
+
+    // Bind decision strictly to exact objectType and objectVersion
+    if (approval.objectType === 'STRATEGY') {
+      const strategy = await tx.marketingStrategy.findFirst({
+        where: { id: approval.objectId, tenantId },
+      });
+      if (!strategy || strategy.currentVersion !== approval.objectVersion) {
+        throw new ConflictError('Strategy version changed before approval could complete.');
+      }
+
+      const nextStatus =
+        decision === 'APPROVED'
+          ? activateStrategy
+            ? 'ACTIVE'
+            : 'APPROVED'
+          : decision === 'CHANGES_REQUESTED'
+          ? 'CHANGES_REQUESTED'
+          : 'DRAFT';
+
+      if (decision === 'APPROVED' && activateStrategy) {
+        // Supersede any previously active strategy for this brand
+        await tx.marketingStrategy.updateMany({
+          where: {
+            tenantId,
+            brandId: approval.brandId,
+            status: 'ACTIVE',
+            id: { not: strategy.id },
+          },
+          data: { status: 'SUPERSEDED' },
+        });
+      }
+
+      const targetVersion = await tx.strategyVersion.findFirst({
+        where: { strategyId: strategy.id, version: approval.objectVersion },
+      });
+
+      if (targetVersion) {
+        await tx.strategyVersion.update({
+          where: { id: targetVersion.id },
+          data: { status: nextStatus },
+        });
+      }
+
+      await tx.marketingStrategy.update({
+        where: { id: strategy.id },
+        data: {
+          status: nextStatus,
+          activeVersionId: decision === 'APPROVED' && targetVersion ? targetVersion.id : strategy.activeVersionId,
+        },
+      });
+    } else if (approval.objectType === 'CAMPAIGN') {
+      const campaign = await tx.campaign.findFirst({
+        where: { id: approval.objectId, tenantId },
+      });
+      if (!campaign || campaign.currentVersion !== approval.objectVersion) {
+        throw new ConflictError('Campaign version changed before approval could complete.');
+      }
+      const nextStatus =
+        decision === 'APPROVED'
+          ? 'APPROVED'
+          : decision === 'CHANGES_REQUESTED'
+          ? 'CHANGES_REQUESTED'
+          : 'CANCELLED';
+
+      await tx.campaignVersion.updateMany({
+        where: { campaignId: campaign.id, version: approval.objectVersion },
+        data: { status: nextStatus },
+      });
+      await tx.campaign.update({
+        where: { id: campaign.id },
+        data: { status: nextStatus },
+      });
+    } else if (approval.objectType === 'CONTENT') {
+      const content = await tx.contentItem.findFirst({
+        where: { id: approval.objectId, tenantId },
+      });
+      if (!content || content.currentVersion !== approval.objectVersion) {
+        throw new ConflictError('Content version changed before approval could complete.');
+      }
+      const nextStatus =
+        decision === 'APPROVED'
+          ? 'READY'
+          : decision === 'CHANGES_REQUESTED'
+          ? 'CHANGES_REQUESTED'
+          : decision === 'REJECTED'
+          ? 'REJECTED'
+          : 'DRAFT';
+
+      await tx.contentVersion.updateMany({
+        where: { contentItemId: content.id, version: approval.objectVersion },
+        data: { status: nextStatus },
+      });
+      await tx.contentItem.update({
+        where: { id: content.id },
+        data: { status: nextStatus },
+      });
+    } else if (approval.objectType === 'SKILL_ACTIVATION') {
+      const proposal = await tx.improvementProposal.findFirst({
+        where: { id: approval.objectId, tenantId },
+        include: { skill: true },
+      });
+      if (proposal) {
+        if (decision === 'APPROVED') {
+          const nextSkillVerNum = proposal.candidateVersion || proposal.skill.activeVersionNumber + 1;
+          await tx.skillVersion.updateMany({
+            where: { skillId: proposal.skillId, status: 'ACTIVE' },
+            data: { status: 'ROLLED_BACK' },
+          });
+          await tx.skillVersion.updateMany({
+            where: { skillId: proposal.skillId, version: nextSkillVerNum },
+            data: { status: 'ACTIVE', activatedById: userId, activatedAt: new Date() },
+          });
+          await tx.skillDefinition.update({
+            where: { id: proposal.skillId },
+            data: { activeVersionNumber: nextSkillVerNum },
+          });
+          await tx.improvementProposal.update({
+            where: { id: proposal.id },
+            data: { status: 'ACTIVATED', approvedById: userId },
+          });
+          await tx.activationRecord.create({
+            data: {
+              tenantId,
+              skillId: proposal.skillId,
+              fromVersion: proposal.skill.activeVersionNumber,
+              toVersion: nextSkillVerNum,
+              action: 'ACTIVATE',
+              activatedById: userId,
+              reason: comments || `Approved via approval ${approval.id}`,
+            },
+          });
+        } else {
+          await tx.improvementProposal.update({
+            where: { id: proposal.id },
+            data: { status: 'REJECTED', approvedById: userId },
+          });
+        }
+      }
+    }
+
+    if (['REJECTED', 'CHANGES_REQUESTED'].includes(decision)) {
+      await tx.learningSignal.create({
+        data: {
+          tenantId,
+          businessId: approval.businessId,
+          brandId: approval.brandId,
+          signalType: `APPROVAL_${decision}`,
+          sourceId: approval.id,
+          payload: {
+            objectType: approval.objectType,
+            objectId: approval.objectId,
+            objectVersion: approval.objectVersion,
+            comments,
+          },
+        },
+      });
+    }
+
+    // Update linked workflow & activity event if present
+    if (approval.workflowId) {
+      await tx.activityEvent.create({
+        data: {
+          tenantId,
+          businessId: approval.businessId,
+          brandId: approval.brandId,
+          workflowId: approval.workflowId,
+          eventType: 'APPROVAL_DECIDED',
+          title: `${approval.title}: ${decision}`,
+          detail: comments || `Decision recorded for version ${approval.objectVersion}.`,
+          actorType: 'USER',
+          actorId: userId,
+          correlationId,
+        },
+      });
+      if (decision === 'APPROVED') {
+        await tx.workflow.updateMany({
+          where: { id: approval.workflowId, status: 'WAITING_FOR_USER' },
+          data: { status: 'COMPLETED', progressPct: 100, completedAt: new Date(), nextAction: 'Deliverable approved and stored.' },
+        });
+      }
+    }
+
+    return nextApproval;
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId: approval.businessId,
+    brandId: approval.brandId,
+    actorId: userId,
+    action: `APPROVAL_${decision}`,
+    objectType: approval.objectType,
+    objectId: approval.objectId,
+    objectVersion: approval.objectVersion,
+    outcome: decision,
+    details: { approvalId: approval.id, comments },
+    correlationId,
+  });
+
+  return updatedApproval;
+}

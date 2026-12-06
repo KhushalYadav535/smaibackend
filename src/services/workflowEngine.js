@@ -1,0 +1,617 @@
+import { prisma } from '../config/db.js';
+import { executeSpecialistTask } from './agentRuntime.js';
+import { createNotification, recordAudit } from './auditService.js';
+
+const activeWorkflowIds = new Set();
+let workerTimer = null;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientError(err) {
+  const msg = (err?.message || '').toLowerCase();
+  return msg.includes('timeout') || msg.includes('network') || msg.includes('429') || msg.includes('503') || msg.includes('econnreset');
+}
+
+export async function recoverStalledWorkflows() {
+  const stalled = await prisma.workflow.findMany({
+    where: { status: 'RUNNING' },
+    select: { id: true, tenantId: true, businessId: true, brandId: true, title: true },
+  });
+  if (stalled.length === 0) return { recovered: 0 };
+
+  const stalledIds = stalled.map((w) => w.id);
+  await prisma.$transaction([
+    prisma.workflowTask.updateMany({
+      where: { workflowId: { in: stalledIds }, status: { in: ['RUNNING', 'RETRYING'] } },
+      data: { status: 'PENDING', errorMessage: 'Recovered after server restart' },
+    }),
+    prisma.workflowStep.updateMany({
+      where: { workflowId: { in: stalledIds }, status: { in: ['RUNNING', 'RETRYING'] } },
+      data: { status: 'PENDING' },
+    }),
+    prisma.workflow.updateMany({
+      where: { id: { in: stalledIds } },
+      data: { status: 'READY', nextAction: 'Resuming automatically after recovery' },
+    }),
+  ]);
+
+  return { recovered: stalled.length };
+}
+
+export async function processReadyWorkflows() {
+  const readyList = await prisma.workflow.findMany({
+    where: { status: 'READY' },
+    orderBy: { createdAt: 'asc' },
+    take: 5,
+    select: { id: true, correlationId: true },
+  });
+
+  for (const item of readyList) {
+    if (activeWorkflowIds.has(item.id)) continue;
+    runWorkflow(item.id, item.correlationId).catch((err) => {
+      console.error('Durable workflow worker error:', err?.message);
+    });
+  }
+}
+
+export function startDurableWorkflowWorker(intervalMs = 4000) {
+  if (workerTimer) return workerTimer;
+  workerTimer = setInterval(() => {
+    processReadyWorkflows().catch((err) => {
+      console.error('Workflow polling error:', err?.message);
+    });
+  }, intervalMs);
+  if (typeof workerTimer.unref === 'function') {
+    workerTimer.unref();
+  }
+  return workerTimer;
+}
+
+export function stopDurableWorkflowWorker() {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+}
+
+export async function emitActivityEvent({
+  tenantId,
+  businessId,
+  brandId,
+  workflowId = null,
+  taskId = null,
+  conversationId = null,
+  eventType,
+  title,
+  detail = null,
+  actorType = 'SYSTEM',
+  actorId = null,
+  metadata = {},
+  correlationId = null,
+}) {
+  return prisma.activityEvent.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      workflowId,
+      taskId,
+      conversationId,
+      eventType,
+      title,
+      detail,
+      actorType,
+      actorId,
+      metadata,
+      correlationId,
+    },
+  });
+}
+
+/**
+ * Computes deterministic workflow progress from weighted tasks (v2.0 Section 15).
+ */
+export function calculateWeightedProgress(tasks) {
+  const totalWeight = tasks.reduce((sum, t) => sum + (t.weight || 25), 0);
+  if (totalWeight === 0) return 0;
+  const completedWeight = tasks.reduce((sum, t) => {
+    if (['SUCCEEDED', 'SKIPPED'].includes(t.status)) return sum + (t.weight || 25);
+    if (t.status === 'RUNNING') return sum + Math.round((t.weight || 25) * 0.4);
+    return sum;
+  }, 0);
+  return Math.min(100, Math.round((completedWeight / totalWeight) * 100));
+}
+
+export async function createAndStartWorkflow({
+  tenantId,
+  businessId,
+  brandId,
+  conversationId = null,
+  title,
+  objective,
+  intent,
+  taskDefinitions,
+  idempotencyKey = null,
+  userId = null,
+  correlationId = null,
+}) {
+  if (idempotencyKey) {
+    const existing = await prisma.workflow.findUnique({
+      where: { idempotencyKey },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } }, events: { orderBy: { createdAt: 'desc' } } },
+    });
+    if (existing) return existing;
+  }
+
+  const workflow = await prisma.$transaction(async (tx) => {
+    const wf = await tx.workflow.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        conversationId,
+        title,
+        objective,
+        intent,
+        status: 'READY',
+        progressPct: 0,
+        currentStep: taskDefinitions[0]?.objective || 'Queued',
+        nextAction: 'Starting specialist agent workflow',
+        correlationId,
+        idempotencyKey,
+        createdById: userId,
+      },
+    });
+
+    const createdTasksByCapability = new Map();
+    for (let i = 0; i < taskDefinitions.length; i++) {
+      const def = taskDefinitions[i];
+      const createdTask = await tx.workflowTask.create({
+        data: {
+          tenantId,
+          workflowId: wf.id,
+          stepOrder: i + 1,
+          weight: def.weight || Math.round(100 / taskDefinitions.length),
+          assignedCapability: def.assignedCapability,
+          skillCode: def.skillCode || null,
+          objective: def.objective,
+          contextPackage: def.contextPackage || {},
+          dependencies: def.dependencies || [],
+          expectedOutputSchema: def.expectedOutputSchema || 'OutputEnvelopeV1',
+          validationRules: def.validationRules || ['valid_schema', 'brand_isolated'],
+          approvalPolicy: def.approvalPolicy || 'ASSIST_MODE',
+          status: 'PENDING',
+          maxRetries: def.maxRetries ?? 2,
+          idempotencyKey: idempotencyKey ? `${idempotencyKey}_step_${i + 1}` : null,
+        },
+      });
+      createdTasksByCapability.set(def.assignedCapability, createdTask.id);
+
+      await tx.workflowStep.create({
+        data: {
+          tenantId,
+          workflowId: wf.id,
+          stepNumber: i + 1,
+          name: `${def.assignedCapability}: ${String(def.objective || '').slice(0, 100)}`,
+          status: 'PENDING',
+        },
+      });
+
+      for (const depCap of def.dependencies || []) {
+        const dependsOnId = createdTasksByCapability.get(depCap);
+        if (dependsOnId) {
+          await tx.taskDependency.create({
+            data: {
+              tenantId,
+              taskId: createdTask.id,
+              dependsOnId,
+              dependencyType: 'REQUIRED',
+            },
+          });
+        }
+      }
+    }
+
+    if (conversationId) {
+      await tx.conversation.update({
+        where: { id: conversationId },
+        data: { activeWorkflowId: wf.id },
+      });
+    }
+
+    return tx.workflow.findUnique({
+      where: { id: wf.id },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+    });
+  });
+
+  await emitActivityEvent({
+    tenantId,
+    businessId,
+    brandId,
+    workflowId: workflow.id,
+    conversationId,
+    eventType: 'WORKFLOW_CREATED',
+    title: `Workflow created: ${title}`,
+    detail: `Planned ${taskDefinitions.length} specialist agent step(s).`,
+    actorType: 'AGENCY_MANAGER',
+    actorId: userId,
+    correlationId,
+  });
+
+  // Trigger durable DB worker cycle immediately (plus background polling & startup recovery)
+  setImmediate(() => {
+    processReadyWorkflows().catch((err) => {
+      console.error('Background workflow runner error:', err?.message);
+    });
+  });
+
+  return workflow;
+}
+
+export async function runWorkflow(workflowId, correlationId = null) {
+  if (activeWorkflowIds.has(workflowId)) {
+    return prisma.workflow.findUnique({
+      where: { id: workflowId },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } }, brand: true },
+    });
+  }
+
+  activeWorkflowIds.add(workflowId);
+  try {
+    const wf = await prisma.workflow.findUnique({
+      where: { id: workflowId },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } }, brand: true },
+    });
+    if (!wf || ['CANCELLED', 'COMPLETED'].includes(wf.status)) return wf;
+
+    const claimed = await prisma.workflow.updateMany({
+      where: { id: wf.id, status: { in: ['READY', 'RUNNING'] } },
+      data: { status: 'RUNNING' },
+    });
+    if (claimed.count === 0) return wf;
+
+    const depLinks = await prisma.taskDependency.findMany({
+      where: { tenantId: wf.tenantId, taskId: { in: wf.tasks.map((t) => t.id) } },
+    });
+    const statusByTaskId = new Map(wf.tasks.map((t) => [t.id, t.status]));
+    const statusByCapability = new Map(wf.tasks.map((t) => [t.assignedCapability, t.status]));
+
+    const completedOutputs = [];
+    let approvalNeeded = false;
+    let blockedReason = null;
+
+    for (const task of wf.tasks) {
+      // Re-check workflow cancellation before each step
+      const freshWf = await prisma.workflow.findUnique({ where: { id: wf.id } });
+      if (!freshWf || freshWf.status === 'CANCELLED') return freshWf;
+
+      if (task.status === 'SUCCEEDED') {
+        if (task.outputEnvelope) completedOutputs.push(task.outputEnvelope);
+        continue;
+      }
+
+      // Check DAG dependencies (via TaskDependency rows and capability array fallback)
+      const taskDeps = depLinks.filter((d) => d.taskId === task.id);
+      const blockedByIdDep = taskDeps.some((d) => ['FAILED', 'CANCELLED', 'SKIPPED'].includes(statusByTaskId.get(d.dependsOnId)));
+      const blockedByCapDep = Array.isArray(task.dependencies)
+        ? task.dependencies.some((cap) => ['FAILED', 'CANCELLED', 'SKIPPED'].includes(statusByCapability.get(cap)))
+        : false;
+
+      if (blockedByIdDep || blockedByCapDep) {
+        await prisma.workflowTask.update({
+          where: { id: task.id },
+          data: { status: 'SKIPPED', errorMessage: 'Upstream required dependency did not succeed.', completedAt: new Date() },
+        });
+        await prisma.workflowStep.updateMany({
+          where: { workflowId: wf.id, stepNumber: task.stepOrder },
+          data: { status: 'SKIPPED', finishedAt: new Date() },
+        });
+        statusByTaskId.set(task.id, 'SKIPPED');
+        statusByCapability.set(task.assignedCapability, 'SKIPPED');
+        await emitActivityEvent({
+          tenantId: wf.tenantId,
+          businessId: wf.businessId,
+          brandId: wf.brandId,
+          workflowId: wf.id,
+          taskId: task.id,
+          conversationId: wf.conversationId,
+          eventType: 'TASK_SKIPPED',
+          title: `Skipped ${task.assignedCapability.replace('_', ' ')}`,
+          detail: 'Skipped because an upstream required dependency did not succeed.',
+          actorType: 'SYSTEM',
+          correlationId,
+        });
+        continue;
+      }
+
+      await prisma.workflowTask.update({
+        where: { id: task.id },
+        data: { status: 'RUNNING', startedAt: new Date() },
+      });
+      await prisma.workflowStep.updateMany({
+        where: { workflowId: wf.id, stepNumber: task.stepOrder },
+        data: { status: 'RUNNING', startedAt: new Date() },
+      });
+
+      await prisma.workflow.update({
+        where: { id: wf.id },
+        data: {
+          currentStep: `${task.assignedCapability.replace('_', ' ')}: ${task.objective}`,
+          progressPct: calculateWeightedProgress(
+            wf.tasks.map((t) => (t.id === task.id ? { ...t, status: 'RUNNING' } : t))
+          ),
+        },
+      });
+
+      await emitActivityEvent({
+        tenantId: wf.tenantId,
+        businessId: wf.businessId,
+        brandId: wf.brandId,
+        workflowId: wf.id,
+        taskId: task.id,
+        conversationId: wf.conversationId,
+        eventType: 'TASK_STARTED',
+        title: `Started ${task.assignedCapability.replace('_', ' ')}`,
+        detail: task.objective,
+        actorType: 'AGENT',
+        actorId: task.assignedCapability,
+        correlationId,
+      });
+
+      let attempt = task.retryCount;
+      let succeeded = false;
+      let envelope = null;
+      let lastErr = null;
+
+      while (attempt <= task.maxRetries && !succeeded) {
+        const startedMs = Date.now();
+        const attemptRow = await prisma.taskAttempt.create({
+          data: {
+            tenantId: wf.tenantId,
+            taskId: task.id,
+            attemptNo: attempt + 1,
+            status: 'RUNNING',
+          },
+        });
+        try {
+          envelope = await executeSpecialistTask({
+            task,
+            workflow: wf,
+            upstreamOutputs: completedOutputs,
+            correlationId,
+          });
+          await prisma.taskAttempt.update({
+            where: { id: attemptRow.id },
+            data: { status: 'SUCCEEDED', latencyMs: Date.now() - startedMs, finishedAt: new Date() },
+          });
+          succeeded = true;
+        } catch (err) {
+          lastErr = err;
+          await prisma.taskAttempt.update({
+            where: { id: attemptRow.id },
+            data: { status: 'FAILED', errorMsg: err.message, latencyMs: Date.now() - startedMs, finishedAt: new Date() },
+          });
+          if (!isTransientError(err) || attempt >= task.maxRetries) {
+            break;
+          }
+          attempt += 1;
+          await prisma.workflowTask.update({
+            where: { id: task.id },
+            data: { status: 'RETRYING', retryCount: attempt, errorMessage: err.message },
+          });
+          await emitActivityEvent({
+            tenantId: wf.tenantId,
+            businessId: wf.businessId,
+            brandId: wf.brandId,
+            workflowId: wf.id,
+            taskId: task.id,
+            eventType: 'TASK_RETRYING',
+            title: `Retrying ${task.assignedCapability} (attempt ${attempt})`,
+            detail: err.message,
+            actorType: 'SYSTEM',
+            correlationId,
+          });
+          await sleep(Math.min(2000, 400 * 2 ** attempt));
+        }
+      }
+
+      if (!succeeded) {
+        await prisma.workflowTask.update({
+          where: { id: task.id },
+          data: { status: 'FAILED', errorMessage: lastErr?.message || 'Task failed', completedAt: new Date() },
+        });
+        await prisma.workflowStep.updateMany({
+          where: { workflowId: wf.id, stepNumber: task.stepOrder },
+          data: { status: 'FAILED', finishedAt: new Date() },
+        });
+        await prisma.workflow.update({
+          where: { id: wf.id },
+          data: {
+            status: 'FAILED',
+            nextAction: `Review failed step (${task.assignedCapability}) and retry.`,
+          },
+        });
+        await emitActivityEvent({
+          tenantId: wf.tenantId,
+          businessId: wf.businessId,
+          brandId: wf.brandId,
+          workflowId: wf.id,
+          taskId: task.id,
+          conversationId: wf.conversationId,
+          eventType: 'TASK_FAILED',
+          title: `${task.assignedCapability} failed`,
+          detail: lastErr?.message || 'Unexpected error',
+          actorType: 'SYSTEM',
+          correlationId,
+        });
+        await createNotification({
+          tenantId: wf.tenantId,
+          businessId: wf.businessId,
+          brandId: wf.brandId,
+          type: 'FAILURE',
+          title: `Workflow paused: ${wf.title}`,
+          message: `Task ${task.assignedCapability} encountered an error and needs attention.`,
+          linkPath: '/activities',
+        });
+        return prisma.workflow.findUnique({ where: { id: wf.id }, include: { tasks: true } });
+      }
+
+      // Persist validated output envelope
+      task.status = 'SUCCEEDED';
+      task.outputEnvelope = envelope;
+      statusByTaskId.set(task.id, 'SUCCEEDED');
+      statusByCapability.set(task.assignedCapability, 'SUCCEEDED');
+      completedOutputs.push(envelope);
+
+      await prisma.workflowTask.update({
+        where: { id: task.id },
+        data: {
+          status: 'SUCCEEDED',
+          outputEnvelope: envelope,
+          completedAt: new Date(),
+        },
+      });
+      await prisma.workflowStep.updateMany({
+        where: { workflowId: wf.id, stepNumber: task.stepOrder },
+        data: { status: 'SUCCEEDED', finishedAt: new Date() },
+      });
+
+      if (['MARKETING_STRATEGY', 'CAMPAIGN_BRIEF', 'CONTENT_ITEM'].includes(envelope.deliverable_type)) {
+        approvalNeeded = true;
+      }
+      if (envelope.deliverable_type === 'RESEARCH_BLOCKED') {
+        blockedReason = envelope.deliverable?.blockedReason;
+      }
+
+      await emitActivityEvent({
+        tenantId: wf.tenantId,
+        businessId: wf.businessId,
+        brandId: wf.brandId,
+        workflowId: wf.id,
+        taskId: task.id,
+        conversationId: wf.conversationId,
+        eventType: 'TASK_COMPLETED',
+        title: `Completed ${task.assignedCapability.replace('_', ' ')}`,
+        detail: envelope.rationale,
+        actorType: 'AGENT',
+        actorId: task.assignedCapability,
+        metadata: { deliverableType: envelope.deliverable_type, deliverable: envelope.deliverable },
+        correlationId,
+      });
+    }
+
+    const finalStatus = approvalNeeded ? 'WAITING_FOR_USER' : 'COMPLETED';
+    const nextAction = approvalNeeded
+      ? 'Review and approve the generated deliverable in Approvals or its dedicated workspace.'
+      : 'Review outputs in the corresponding workspace.';
+
+    const updatedWorkflow = await prisma.workflow.update({
+      where: { id: wf.id },
+      data: {
+        status: finalStatus,
+        progressPct: approvalNeeded ? 90 : 100,
+        currentStep: approvalNeeded ? 'Awaiting your review & approval' : 'Completed',
+        nextAction,
+        completedAt: finalStatus === 'COMPLETED' ? new Date() : null,
+      },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+    });
+
+    await emitActivityEvent({
+      tenantId: wf.tenantId,
+      businessId: wf.businessId,
+      brandId: wf.brandId,
+      workflowId: wf.id,
+      conversationId: wf.conversationId,
+      eventType: finalStatus === 'COMPLETED' ? 'WORKFLOW_COMPLETED' : 'WORKFLOW_WAITING_APPROVAL',
+      title: finalStatus === 'COMPLETED' ? `Completed: ${wf.title}` : `Ready for your review: ${wf.title}`,
+      detail: nextAction,
+      actorType: 'AGENCY_MANAGER',
+      correlationId,
+    });
+
+    await createNotification({
+      tenantId: wf.tenantId,
+      businessId: wf.businessId,
+      brandId: wf.brandId,
+      type: approvalNeeded ? 'DELIVERABLE_READY' : 'WORKFLOW_COMPLETED',
+      title: approvalNeeded ? `Deliverable ready: ${wf.title}` : `Completed: ${wf.title}`,
+      message: nextAction,
+      linkPath: approvalNeeded ? '/activities?tab=approvals' : '/activities',
+      metadata: { workflowId: wf.id },
+    });
+
+    // Post structured recommendation summary back into originating conversation (v2.0 Section 4.2)
+    if (wf.conversationId) {
+      const deliverableLinks = [];
+      for (const out of completedOutputs) {
+        if (out.deliverable_type === 'MARKETING_STRATEGY') {
+          deliverableLinks.push({ label: 'Open Marketing Strategy', path: '/strategy', id: out.deliverable?.strategyId });
+        } else if (out.deliverable_type === 'CAMPAIGN_BRIEF') {
+          deliverableLinks.push({ label: 'Open Campaigns', path: '/campaigns', id: out.deliverable?.campaignId });
+        } else if (out.deliverable_type === 'CONTENT_PLAN') {
+          deliverableLinks.push({ label: 'Open Content Plans', path: '/content?tab=plans', id: out.deliverable?.contentPlanId });
+        } else if (out.deliverable_type === 'CONTENT_ITEM') {
+          deliverableLinks.push({ label: 'Open Content Studio', path: '/content', id: out.deliverable?.contentItemId });
+        } else if (out.deliverable_type === 'AD_SIMULATION') {
+          deliverableLinks.push({ label: 'Open Ad Simulation', path: '/performance?tab=simulation', id: out.deliverable?.simulationId });
+        } else if (out.deliverable_type === 'PERFORMANCE_INSIGHT') {
+          deliverableLinks.push({ label: 'Open Performance Insights', path: '/performance', id: out.deliverable?.id });
+        } else if (out.deliverable_type === 'ENGAGEMENT_DRAFTS') {
+          deliverableLinks.push({ label: 'Open Response Management', path: '/performance?tab=inbox', id: wf.id });
+        }
+      }
+
+      const evidenceList = completedOutputs.flatMap((o) => o.evidence_refs || []).slice(0, 5);
+      const assumptionsList = completedOutputs.flatMap((o) => o.assumptions || []).slice(0, 4);
+      const summaryText = `Completed **${wf.title}** for **${wf.brand.name}** (${completedOutputs.length} specialist step(s)).${
+        blockedReason ? `\n\nNote: ${blockedReason}` : ''
+      }`;
+
+      await prisma.conversationMessage.create({
+        data: {
+          tenantId: wf.tenantId,
+          conversationId: wf.conversationId,
+          role: 'AGENCY_MANAGER',
+          content: summaryText,
+          intent: wf.intent,
+          riskClass: approvalNeeded ? 'MATERIAL_RECORD_CHANGE' : 'RECOMMENDATION',
+          structuredPayload: {
+            type: 'RECOMMENDATION_CARD',
+            workflowId: wf.id,
+            recommendation: {
+              recommendation: `Prepared deliverables for "${wf.title}"`,
+              objectiveRationale: completedOutputs.map((o) => o.rationale).filter(Boolean).join(' ') || wf.objective,
+              evidence: evidenceList.length ? evidenceList : ['Grounded in confirmed Brand Brain profile & guidelines'],
+              assumptions: assumptionsList.length ? assumptionsList : ['Operates in MVP Assist Mode; no external publishing or spend executed.'],
+              expectedOutcome: 'Structured, versioned deliverables ready for human review (not guaranteed metrics).',
+              decisionRequired: approvalNeeded ? 'Review, edit if needed, and Approve or Request Changes.' : 'No mandatory approval required.',
+              nextStep: nextAction,
+            },
+            links: [{ label: 'View Activity & Tasks', path: '/activities', id: wf.id }, ...deliverableLinks],
+          },
+          correlationId,
+        },
+      });
+    }
+
+    await recordAudit({
+      tenantId: wf.tenantId,
+      businessId: wf.businessId,
+      brandId: wf.brandId,
+      actorType: 'AGENCY_MANAGER',
+      action: 'WORKFLOW_EXECUTED',
+      objectType: 'WORKFLOW',
+      objectId: wf.id,
+      outcome: finalStatus,
+      correlationId,
+    });
+
+    return updatedWorkflow;
+  } finally {
+    activeWorkflowIds.delete(workflowId);
+  }
+}

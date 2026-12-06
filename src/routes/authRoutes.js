@@ -1,0 +1,439 @@
+import { Router } from 'express';
+import bcrypt from 'bcryptjs';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole, signAuthToken } from '../middleware/auth.js';
+import { recordAudit } from '../services/auditService.js';
+import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '../utils/errors.js';
+
+const router = Router();
+
+const DEFAULT_ROLE_TEMPLATES = [
+  {
+    code: 'OWNER',
+    name: 'Workspace Owner',
+    description: 'Full control across billing, team roles, brands, approvals, and skill activations.',
+    permissions: [
+      { resource: 'workspace', action: 'manage' },
+      { resource: 'brands', action: 'write' },
+      { resource: 'approvals', action: 'decide' },
+      { resource: 'skills', action: 'activate' },
+    ],
+  },
+  {
+    code: 'ADMIN',
+    name: 'Agency Admin',
+    description: 'Manage businesses, brands, users, strategies, campaigns, and learning workflows.',
+    permissions: [
+      { resource: 'workspace', action: 'manage' },
+      { resource: 'brands', action: 'write' },
+      { resource: 'approvals', action: 'decide' },
+      { resource: 'skills', action: 'activate' },
+    ],
+  },
+  {
+    code: 'OPERATOR',
+    name: 'Marketing Operator',
+    description: 'Create and edit Brain facts, strategies, campaigns, content, and run AI workflows.',
+    permissions: [
+      { resource: 'brands', action: 'write' },
+      { resource: 'content', action: 'write' },
+      { resource: 'simulations', action: 'run' },
+    ],
+  },
+  {
+    code: 'APPROVER',
+    name: 'Brand Approver',
+    description: 'Review, approve, or request changes on strategies, campaigns, and content deliverables.',
+    permissions: [{ resource: 'approvals', action: 'decide' }],
+  },
+  {
+    code: 'VIEWER',
+    name: 'Read-Only Viewer',
+    description: 'View approved deliverables, performance reports, and agency activity logs.',
+    permissions: [{ resource: 'workspace', action: 'read' }],
+  },
+];
+
+async function ensureTenantRoles(tx, tenantId) {
+  for (const tpl of DEFAULT_ROLE_TEMPLATES) {
+    const role = await tx.role.upsert({
+      where: { tenantId_code: { tenantId, code: tpl.code } },
+      update: {},
+      create: {
+        tenantId,
+        code: tpl.code,
+        name: tpl.name,
+        description: tpl.description,
+        isSystem: true,
+      },
+    });
+    for (const p of tpl.permissions) {
+      await tx.permission.upsert({
+        where: { roleId_resource_action: { roleId: role.id, resource: p.resource, action: p.action } },
+        update: {},
+        create: { tenantId, roleId: role.id, resource: p.resource, action: p.action, allowed: true },
+      });
+    }
+  }
+}
+
+const RegisterSchema = z.object({
+  name: z.string().min(2).max(100),
+  email: z.string().email(),
+  password: z.string().min(8).max(128),
+  tenantName: z.string().min(2).max(120),
+  businessName: z.string().min(2).max(120).optional(),
+  brandName: z.string().min(2).max(120).optional(),
+});
+
+const LoginSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
+});
+
+router.post('/auth/register', async (req, res) => {
+  const input = RegisterSchema.parse(req.body);
+  const email = input.email.toLowerCase().trim();
+
+  const existing = await prisma.user.findUnique({ where: { email } });
+  if (existing) {
+    throw new ConflictError('An account with this email already exists.');
+  }
+
+  const passwordHash = await bcrypt.hash(input.password, 10);
+  const slugBase = input.tenantName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'workspace';
+  const slug = `${slugBase}-${Date.now().toString(36)}`;
+
+  const created = await prisma.$transaction(async (tx) => {
+    const tenant = await tx.tenant.create({
+      data: { name: input.tenantName.trim(), slug },
+    });
+
+    const user = await tx.user.create({
+      data: { name: input.name.trim(), email, passwordHash },
+    });
+
+    await tx.tenantMembership.create({
+      data: { tenantId: tenant.id, userId: user.id, role: 'OWNER' },
+    });
+
+    await ensureTenantRoles(tx, tenant.id);
+
+    const business = await tx.business.create({
+      data: {
+        tenantId: tenant.id,
+        name: input.businessName?.trim() || `${input.tenantName.trim()} Operations`,
+        objectives: ['Build brand presence and generate qualified demand'],
+      },
+    });
+
+    const brand = await tx.brand.create({
+      data: {
+        tenantId: tenant.id,
+        businessId: business.id,
+        name: input.brandName?.trim() || `${input.tenantName.trim()} Flagship Brand`,
+        preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+      },
+    });
+
+    await tx.researchPermission.create({
+      data: {
+        tenantId: tenant.id,
+        businessId: business.id,
+        brandId: brand.id,
+      },
+    });
+
+    const conv = await tx.conversation.create({
+      data: {
+        tenantId: tenant.id,
+        businessId: business.id,
+        brandId: brand.id,
+        title: 'Agency Kickoff',
+        createdById: user.id,
+      },
+    });
+
+    await tx.conversationMessage.create({
+      data: {
+        tenantId: tenant.id,
+        conversationId: conv.id,
+        role: 'AGENCY_MANAGER',
+        content: `Welcome to **${tenant.name}**! I'm your Agency Manager for **${brand.name}**. Tell me about your products, audience, or marketing goals to get started.`,
+        intent: 'GENERAL_QUESTION',
+        riskClass: 'INFORMATIONAL',
+      },
+    });
+
+    return { tenant, user, business, brand };
+  });
+
+  const token = signAuthToken({ userId: created.user.id, tenantId: created.tenant.id });
+
+  await recordAudit({
+    tenantId: created.tenant.id,
+    businessId: created.business.id,
+    brandId: created.brand.id,
+    actorId: created.user.id,
+    action: 'TENANT_REGISTERED',
+    objectType: 'TENANT',
+    objectId: created.tenant.id,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({
+    token,
+    user: { id: created.user.id, name: created.user.name, email: created.user.email, role: 'OWNER' },
+    tenant: created.tenant,
+    defaultBusinessId: created.business.id,
+    defaultBrandId: created.brand.id,
+  });
+});
+
+router.post('/auth/login', async (req, res) => {
+  const input = LoginSchema.parse(req.body);
+  const email = input.email.toLowerCase().trim();
+
+  const user = await prisma.user.findUnique({
+    where: { email },
+    include: {
+      memberships: {
+        include: { tenant: true },
+        orderBy: { createdAt: 'asc' },
+      },
+    },
+  });
+
+  if (!user || !(await bcrypt.compare(input.password, user.passwordHash))) {
+    throw new UnauthorizedError('Invalid email or password.');
+  }
+  if (!user.isActive || user.memberships.length === 0) {
+    throw new UnauthorizedError('Account is inactive or has no workspace membership.');
+  }
+
+  const membership = user.memberships[0];
+  const token = signAuthToken({ userId: user.id, tenantId: membership.tenantId });
+
+  res.json({
+    token,
+    user: { id: user.id, name: user.name, email: user.email, role: membership.role },
+    tenant: membership.tenant,
+  });
+});
+
+router.get('/me', authenticate, async (req, res) => {
+  const [tenant, businesses, unreadNotifications, pendingApprovals] = await Promise.all([
+    prisma.tenant.findUnique({ where: { id: req.auth.tenantId } }),
+    prisma.business.findMany({
+      where: { tenantId: req.auth.tenantId },
+      include: {
+        brands: {
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+    prisma.notification.count({ where: { tenantId: req.auth.tenantId, isRead: false } }),
+    prisma.approval.count({ where: { tenantId: req.auth.tenantId, status: 'PENDING' } }),
+  ]);
+
+  res.json({
+    user: {
+      id: req.auth.userId,
+      email: req.auth.email,
+      name: req.auth.name,
+      role: req.auth.role,
+    },
+    tenant,
+    businesses,
+    counts: {
+      unreadNotifications,
+      pendingApprovals,
+    },
+  });
+});
+
+router.patch('/tenant/preferences', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const body = z
+    .object({
+      communicationCadence: z.enum(['CONSERVATIVE', 'BALANCED', 'PROACTIVE']).optional(),
+      retentionDays: z.number().int().min(30).max(3650).optional(),
+    })
+    .parse(req.body);
+
+  const updated = await prisma.tenant.update({
+    where: { id: req.auth.tenantId },
+    data: {
+      ...(body.communicationCadence ? { communicationCadence: body.communicationCadence } : {}),
+      ...(body.retentionDays !== undefined ? { retentionDays: body.retentionDays } : {}),
+    },
+  });
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'TENANT_PREFERENCES_UPDATED',
+    objectType: 'TENANT',
+    objectId: updated.id,
+    details: body,
+    correlationId: req.correlationId,
+  });
+
+  res.json({ tenant: updated });
+});
+
+router.get('/tenant/retention', authenticate, async (req, res) => {
+  const tenant = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId } });
+  const cutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
+  const expiredArchivedCount = await prisma.conversation.count({
+    where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: cutoff } },
+  });
+  res.json({
+    retentionDays: tenant?.retentionDays || 365,
+    expiredArchivedConversations: expiredArchivedCount,
+  });
+});
+
+router.post('/tenant/retention/purge', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const tenant = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId } });
+  const cutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
+  const deleted = await prisma.conversation.deleteMany({
+    where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: cutoff } },
+  });
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'RETENTION_PURGE_EXECUTED',
+    objectType: 'TENANT',
+    objectId: req.auth.tenantId,
+    details: { purgedArchivedConversations: deleted.count, retentionDays: tenant?.retentionDays || 365 },
+    correlationId: req.correlationId,
+  });
+  res.json({ purgedArchivedConversations: deleted.count });
+});
+
+router.get('/team/roles', authenticate, async (req, res) => {
+  await ensureTenantRoles(prisma, req.auth.tenantId);
+  const roles = await prisma.role.findMany({
+    where: { tenantId: req.auth.tenantId },
+    include: { permissions: true },
+    orderBy: { code: 'asc' },
+  });
+  res.json({ roles });
+});
+
+router.get('/team/members', authenticate, async (req, res) => {
+  const members = await prisma.tenantMembership.findMany({
+    where: { tenantId: req.auth.tenantId },
+    include: {
+      user: { select: { id: true, name: true, email: true, isActive: true, createdAt: true } },
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+  const brandMemberships = await prisma.brandMembership.findMany({
+    where: { tenantId: req.auth.tenantId },
+    include: { brand: { select: { id: true, name: true } } },
+  });
+  res.json({ members, brandMemberships });
+});
+
+router.post('/team/members', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const input = z
+    .object({
+      name: z.string().min(2).max(100),
+      email: z.string().email(),
+      password: z.string().min(8).max(128).optional(),
+      role: z.enum(['ADMIN', 'OPERATOR', 'APPROVER', 'VIEWER']),
+    })
+    .parse(req.body);
+
+  const email = input.email.toLowerCase().trim();
+  let user = await prisma.user.findUnique({ where: { email } });
+  if (!user) {
+    if (!input.password) {
+      throw new ValidationError('Password is required when inviting a new user account.');
+    }
+    const passwordHash = await bcrypt.hash(input.password, 10);
+    user = await prisma.user.create({
+      data: { name: input.name.trim(), email, passwordHash },
+    });
+  }
+
+  const existingMember = await prisma.tenantMembership.findUnique({
+    where: { tenantId_userId: { tenantId: req.auth.tenantId, userId: user.id } },
+  });
+  if (existingMember) {
+    throw new ConflictError('User is already a member of this tenant workspace.');
+  }
+
+  const member = await prisma.tenantMembership.create({
+    data: { tenantId: req.auth.tenantId, userId: user.id, role: input.role },
+    include: { user: { select: { id: true, name: true, email: true, isActive: true, createdAt: true } } },
+  });
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'TEAM_MEMBER_ADDED',
+    objectType: 'TENANT_MEMBERSHIP',
+    objectId: member.id,
+    details: { email, role: input.role },
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ member });
+});
+
+router.patch('/team/members/:membershipId', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const input = z
+    .object({
+      role: z.enum(['OWNER', 'ADMIN', 'OPERATOR', 'APPROVER', 'VIEWER']),
+    })
+    .parse(req.body);
+
+  const existing = await prisma.tenantMembership.findFirst({
+    where: { id: req.params.membershipId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Team member not found.');
+
+  const member = await prisma.tenantMembership.update({
+    where: { id: existing.id },
+    data: { role: input.role },
+    include: { user: { select: { id: true, name: true, email: true, isActive: true } } },
+  });
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'TEAM_MEMBER_ROLE_UPDATED',
+    objectType: 'TENANT_MEMBERSHIP',
+    objectId: member.id,
+    details: { role: input.role },
+    correlationId: req.correlationId,
+  });
+
+  res.json({ member });
+});
+
+router.delete('/team/members/:membershipId', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const existing = await prisma.tenantMembership.findFirst({
+    where: { id: req.params.membershipId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Team member not found.');
+  if (existing.userId === req.auth.userId) {
+    throw new ValidationError('You cannot remove your own active workspace membership.');
+  }
+
+  await prisma.$transaction([
+    prisma.brandMembership.deleteMany({ where: { tenantId: req.auth.tenantId, userId: existing.userId } }),
+    prisma.tenantMembership.delete({ where: { id: existing.id } }),
+  ]);
+
+  res.json({ removed: true });
+});
+
+export default router;

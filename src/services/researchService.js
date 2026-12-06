@@ -1,0 +1,390 @@
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { generateStructured } from './llmGateway.js';
+import { recordAudit } from './auditService.js';
+import { validateSafePublicUrl } from '../utils/crypto.js';
+import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
+
+const ResearchOutputSchema = z.object({
+  findings: z.array(
+    z.object({
+      claim: z.string(),
+      summary: z.string(),
+      source_url: z.string(),
+      source_title: z.string(),
+      publisher: z.string(),
+      confidence: z.enum(['HIGH', 'MEDIUM', 'LOW']),
+      limitations: z.array(z.string()),
+    })
+  ),
+  gaps: z.array(z.string()),
+  recommendations: z.array(z.string()),
+});
+
+export async function getOrCreateResearchPermission({ tenantId, businessId, brandId }) {
+  let perm = await prisma.researchPermission.findFirst({
+    where: { tenantId, brandId },
+  });
+  if (!perm) {
+    perm = await prisma.researchPermission.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        generalWeb: true,
+        marketIndustry: true,
+        competitorResearch: true,
+        audienceTrends: true,
+        specifiedWebsitesOnly: false,
+        allowedDomains: [],
+        connectedSocialData: false,
+      },
+    });
+  }
+  return perm;
+}
+
+export async function updateResearchPermission({ tenantId, businessId, brandId, updates, userId, correlationId }) {
+  const existing = await getOrCreateResearchPermission({ tenantId, businessId, brandId });
+  const updated = await prisma.researchPermission.update({
+    where: { id: existing.id },
+    data: {
+      ...updates,
+      updatedById: userId,
+    },
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: userId,
+    action: 'RESEARCH_PERMISSIONS_UPDATED',
+    objectType: 'RESEARCH_PERMISSION',
+    objectId: updated.id,
+    details: updates,
+    correlationId,
+  });
+
+  return updated;
+}
+
+function isCategoryPermitted(perm, category) {
+  switch (category) {
+    case 'GENERAL_WEB':
+      return { allowed: perm.generalWeb, reason: 'General web research is disabled in Brand Research Permissions.' };
+    case 'MARKET_INDUSTRY':
+      return { allowed: perm.marketIndustry, reason: 'Market & industry research is disabled in Brand Research Permissions.' };
+    case 'COMPETITOR':
+      return { allowed: perm.competitorResearch, reason: 'Competitor research is disabled in Brand Research Permissions.' };
+    case 'AUDIENCE_TREND':
+      return { allowed: perm.audienceTrends, reason: 'Audience & trend research is disabled in Brand Research Permissions.' };
+    case 'SPECIFIED_SITES':
+      return {
+        allowed: Array.isArray(perm.allowedDomains) && perm.allowedDomains.length > 0,
+        reason: 'No allowed domains are configured for specified-website research.',
+      };
+    case 'SOCIAL_DATA':
+      return { allowed: perm.connectedSocialData, reason: 'Use of connected social account data is disabled in Brand Research Permissions.' };
+    default:
+      return { allowed: false, reason: `Unknown research category: ${category}` };
+  }
+}
+
+async function fetchPublicSnippet(rawUrl) {
+  const check = validateSafePublicUrl(rawUrl);
+  if (!check.valid) return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(check.url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'SMManagementResearchBot/1.0' },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const html = await res.text();
+    const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const title = titleMatch ? titleMatch[1].trim() : check.hostname;
+    const text = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 2200);
+    return { url: check.url, hostname: check.hostname, title, excerpt: text };
+  } catch {
+    return null;
+  }
+}
+
+function decodeDuckDuckGoHref(rawHref) {
+  if (!rawHref) return null;
+  try {
+    const normalized = rawHref.startsWith('//') ? `https:${rawHref}` : rawHref;
+    const parsed = new URL(normalized, 'https://duckduckgo.com');
+    const uddg = parsed.searchParams.get('uddg');
+    const target = uddg ? decodeURIComponent(uddg) : parsed.toString();
+    const check = validateSafePublicUrl(target);
+    return check.valid ? check.url : null;
+  } catch {
+    return null;
+  }
+}
+
+async function searchPermittedWeb({ query, allowedDomains = [], specifiedWebsitesOnly = false }) {
+  if (process.env.LLM_OFFLINE_MODE === 'true') return [];
+  const cleanQuery = String(query || '').trim().slice(0, 180);
+  if (!cleanQuery) return [];
+
+  const siteFilter =
+    specifiedWebsitesOnly && allowedDomains.length > 0
+      ? ` (${allowedDomains.slice(0, 3).map((d) => `site:${d}`).join(' OR ')})`
+      : '';
+  const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`${cleanQuery}${siteFilter}`)}`;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const res = await fetch(searchUrl, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SMManagementResearchBot/1.0)' },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const html = await res.text();
+    const links = [];
+    const linkRegex = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"/gi;
+    let m;
+    while ((m = linkRegex.exec(html)) !== null && links.length < 5) {
+      const targetUrl = decodeDuckDuckGoHref(m[1]);
+      if (!targetUrl) continue;
+      if (specifiedWebsitesOnly && allowedDomains.length > 0) {
+        const host = new URL(targetUrl).hostname.toLowerCase();
+        const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
+        if (!permitted) continue;
+      }
+      if (!links.includes(targetUrl)) links.push(targetUrl);
+    }
+
+    const fetched = [];
+    for (const url of links.slice(0, 2)) {
+      const snippet = await fetchPublicSnippet(url);
+      if (snippet) fetched.push(snippet);
+    }
+    return fetched;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Enforces configured ResearchPermissions BEFORE executing any research job.
+ * Records blocked jobs and stores verified/unverified provenance cleanly.
+ */
+export async function executePermittedResearch({
+  tenantId,
+  businessId,
+  brandId,
+  workflowId = null,
+  taskId = null,
+  category = 'MARKET_INDUSTRY',
+  question,
+  targetUrls = [],
+  brandContextSummary = '',
+  correlationId = null,
+}) {
+  const perm = await getOrCreateResearchPermission({ tenantId, businessId, brandId });
+  const permCheck = isCategoryPermitted(perm, category);
+
+  if (!permCheck.allowed) {
+    const blockedJob = await prisma.researchJob.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        workflowId,
+        taskId,
+        category,
+        question,
+        status: 'BLOCKED_PERMISSION',
+        permissionChecked: true,
+        blockedReason: permCheck.reason,
+        gaps: [permCheck.reason],
+        recommendations: ['Proceed using confirmed Brand Brain context only, or enable this permission category in Business & Brands.'],
+        completedAt: new Date(),
+      },
+    });
+
+    await recordAudit({
+      tenantId,
+      businessId,
+      brandId,
+      actorType: 'AGENT',
+      action: 'RESEARCH_BLOCKED_BY_PERMISSION',
+      objectType: 'RESEARCH_JOB',
+      objectId: blockedJob.id,
+      outcome: 'BLOCKED',
+      details: { category, reason: permCheck.reason },
+      correlationId,
+    });
+
+    return { allowed: false, job: blockedJob, findings: [] };
+  }
+
+  // Enforce specifiedWebsitesOnly restriction
+  const allowedDomains = Array.isArray(perm.allowedDomains) ? perm.allowedDomains.map((d) => String(d).toLowerCase()) : [];
+  let filteredUrls = targetUrls;
+  if (perm.specifiedWebsitesOnly) {
+    filteredUrls = targetUrls.filter((u) => {
+      try {
+        const host = new URL(u).hostname.toLowerCase();
+        return allowedDomains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+      } catch {
+        return false;
+      }
+    });
+    if (targetUrls.length > 0 && filteredUrls.length === 0) {
+      const blockedJob = await prisma.researchJob.create({
+        data: {
+          tenantId,
+          businessId,
+          brandId,
+          workflowId,
+          taskId,
+          category,
+          question,
+          status: 'BLOCKED_PERMISSION',
+          permissionChecked: true,
+          blockedReason: 'None of the requested URLs match the brand allowed domains list.',
+          completedAt: new Date(),
+        },
+      });
+      return { allowed: false, job: blockedJob, findings: [] };
+    }
+  }
+
+  const job = await prisma.researchJob.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      workflowId,
+      taskId,
+      category,
+      question,
+      status: 'RUNNING',
+      permissionChecked: true,
+    },
+  });
+
+  // Fetch allowed URLs when supplied, or run permitted public web search when none supplied
+  const fetchedSources = [];
+  for (const url of filteredUrls.slice(0, 3)) {
+    const snippet = await fetchPublicSnippet(url);
+    if (snippet) fetchedSources.push(snippet);
+  }
+  if (
+    fetchedSources.length === 0 &&
+    filteredUrls.length === 0 &&
+    ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category)
+  ) {
+    const searched = await searchPermittedWeb({
+      query: question,
+      allowedDomains,
+      specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+    });
+    fetchedSources.push(...searched);
+  }
+
+  const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';
+  const activeSkill = await resolveActiveSkillInstructions({
+    code: skillCode,
+    tenantId,
+    businessId,
+    brandId,
+  });
+
+  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context and fetched web excerpts.
+STRICT INTEGRITY RULE:
+- NEVER invent URLs, publishers, or statistics.
+- If live web excerpts are empty, use "internal://brain-and-domain-synthesis" as source_url, "Agency Domain Synthesis (No live web fetch)" as publisher, set confidence to "LOW", and state in limitations that primary external verification is required.
+${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
+
+  const userPrompt = JSON.stringify({
+    category,
+    question,
+    brandContextSummary,
+    fetchedWebExcerpts: fetchedSources,
+    specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+    allowedDomains,
+  });
+
+  const result = await generateStructured({
+    capability: 'default',
+    systemPrompt,
+    userPrompt,
+    schema: ResearchOutputSchema,
+    temperature: 0.2,
+    offlineFallback: () => ({
+      findings: [
+        {
+          claim: `Initial ${category.toLowerCase().replace('_', ' ')} framing for: ${question}`,
+          summary:
+            fetchedSources.length > 0
+              ? `Observed source material from ${fetchedSources.map((s) => s.hostname).join(', ')}: ${fetchedSources[0].excerpt.slice(0, 240)}`
+              : `No live external URLs were provided; synthesized directional insights from verified Brand Brain facts only.`,
+          source_url: fetchedSources[0]?.url || 'internal://brain-and-domain-synthesis',
+          source_title: fetchedSources[0]?.title || 'Confirmed Brand Brain Context',
+          publisher: fetchedSources[0]?.hostname || 'Agency Domain Synthesis (No live web fetch)',
+          confidence: fetchedSources.length > 0 ? 'MEDIUM' : 'LOW',
+          limitations:
+            fetchedSources.length > 0
+              ? ['Excerpt reflects point-in-time page snapshot only.']
+              : ['Live external web search was not attached; add reference URLs or brand documents for verified citations.'],
+        },
+      ],
+      gaps: fetchedSources.length === 0 ? ['Add competitor or industry reference URLs in Business & Brands for primary source citations.'] : [],
+      recommendations: ['Validate target audience assumptions with customer interviews or recent campaign analytics.'],
+    }),
+  });
+
+  const fetchedUrlSet = new Set(fetchedSources.map((s) => s.url));
+  const createdFindings = [];
+  for (const f of result.data.findings) {
+    const isVerified = fetchedUrlSet.has(f.source_url);
+    const created = await prisma.researchFinding.create({
+      data: {
+        tenantId,
+        researchJobId: job.id,
+        brandId,
+        claim: f.claim,
+        summary: f.summary,
+        sourceUrl: f.source_url,
+        sourceTitle: f.source_title,
+        publisher: f.publisher,
+        accessedAt: new Date(),
+        confidence: isVerified ? f.confidence : 'LOW',
+        limitations: isVerified
+          ? f.limitations
+          : Array.from(new Set([...(f.limitations || []), 'AI-synthesized observation; verify with primary external source before publishing claims.'])),
+        isVerified,
+      },
+    });
+    createdFindings.push(created);
+  }
+
+  const completedJob = await prisma.researchJob.update({
+    where: { id: job.id },
+    data: {
+      status: 'COMPLETED',
+      gaps: result.data.gaps,
+      recommendations: result.data.recommendations,
+      completedAt: new Date(),
+    },
+    include: { findings: true },
+  });
+
+  return { allowed: true, job: completedJob, findings: createdFindings };
+}

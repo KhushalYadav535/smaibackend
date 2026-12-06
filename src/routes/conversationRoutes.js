@@ -1,0 +1,188 @@
+import { Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope } from '../middleware/scope.js';
+import { handleAgencyConversationMessage } from '../services/agencyManagerService.js';
+import { saveUploadedCreativeAsset } from '../services/assetService.js';
+import { ingestKnowledgeFile } from '../services/brainService.js';
+import { NotFoundError, ValidationError } from '../utils/errors.js';
+
+const router = Router();
+router.use(authenticate);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+
+router.get('/conversations', async (req, res) => {
+  const { brandId } = req.query;
+  if (brandId) {
+    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
+  }
+  const conversations = await prisma.conversation.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      ...(brandId ? { brandId: String(brandId) } : {}),
+    },
+    include: {
+      brand: { select: { id: true, name: true } },
+      messages: { orderBy: { createdAt: 'desc' }, take: 1 },
+    },
+    orderBy: { updatedAt: 'desc' },
+  });
+  res.json({ conversations });
+});
+
+router.post('/conversations', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      title: z.string().min(1).max(160).optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const conversation = await prisma.conversation.create({
+    data: {
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      title: input.title || `${brand.name} Agency Thread`,
+      createdById: req.auth.userId,
+    },
+  });
+
+  await prisma.conversationMessage.create({
+    data: {
+      tenantId: req.auth.tenantId,
+      conversationId: conversation.id,
+      role: 'AGENCY_MANAGER',
+      content: `Ready to collaborate on **${brand.name}**. Share an objective, campaign idea, content request, or budget question.`,
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+    },
+  });
+
+  res.status(201).json({ conversation });
+});
+
+router.get('/conversations/:conversationId/messages', async (req, res) => {
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+    include: {
+      brand: { select: { id: true, name: true, businessId: true } },
+      messages: { orderBy: { createdAt: 'asc' } },
+      attachments: { orderBy: { createdAt: 'desc' } },
+      workflows: {
+        orderBy: { createdAt: 'desc' },
+        take: 3,
+        include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+      },
+    },
+  });
+  if (!conversation) throw new NotFoundError('Conversation not found.');
+  await assertBrandScope(req.auth.tenantId, conversation.brandId, req.auth.userId);
+  res.json({ conversation, messages: conversation.messages, attachments: conversation.attachments });
+});
+
+router.patch('/conversations/:conversationId', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.conversation.findFirst({
+    where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Conversation not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      title: z.string().min(1).max(160).optional(),
+      status: z.enum(['ACTIVE', 'ARCHIVED']).optional(),
+    })
+    .parse(req.body);
+
+  const updated = await prisma.conversation.update({
+    where: { id: existing.id },
+    data: input,
+  });
+  res.json({ conversation: updated });
+});
+
+router.delete('/conversations/:conversationId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.conversation.findFirst({
+    where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Conversation not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  await prisma.conversation.delete({ where: { id: existing.id } });
+  res.json({ deleted: true });
+});
+
+router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existingConv = await prisma.conversation.findFirst({
+    where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+  });
+  if (!existingConv) throw new NotFoundError('Conversation not found.');
+  await assertBrandScope(req.auth.tenantId, existingConv.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      message: z.string().min(1).max(6000),
+      attachment_ids: z.array(z.string()).optional(),
+      skip_clarification: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : null;
+  const result = await handleAgencyConversationMessage({
+    tenantId: req.auth.tenantId,
+    conversationId: req.params.conversationId,
+    userId: req.auth.userId,
+    messageText: input.message,
+    attachmentIds: input.attachment_ids || [],
+    skipClarification: Boolean(input.skip_clarification),
+    idempotencyKey,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json(result);
+});
+
+router.post(
+  '/conversations/:conversationId/attachments',
+  requireRole('OWNER', 'ADMIN', 'OPERATOR'),
+  upload.single('file'),
+  async (req, res) => {
+    const conversation = await prisma.conversation.findFirst({
+      where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+    });
+    if (!conversation) throw new NotFoundError('Conversation not found.');
+    await assertBrandScope(req.auth.tenantId, conversation.brandId, req.auth.userId);
+    if (!req.file) throw new ValidationError('Attachment file is required.');
+
+    if (req.file.mimetype.startsWith('image/')) {
+      const asset = await saveUploadedCreativeAsset({
+        tenantId: req.auth.tenantId,
+        businessId: conversation.businessId,
+        brandId: conversation.brandId,
+        conversationId: conversation.id,
+        file: req.file,
+        runAiAnalysis: true,
+        userId: req.auth.userId,
+        correlationId: req.correlationId,
+      });
+      return res.status(201).json({ type: 'IMAGE_ASSET', attachment: asset });
+    }
+
+    const doc = await ingestKnowledgeFile({
+      tenantId: req.auth.tenantId,
+      businessId: conversation.businessId,
+      brandId: conversation.brandId,
+      file: req.file,
+      title: req.file.originalname,
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+    return res.status(201).json({ type: 'KNOWLEDGE_DOCUMENT', attachment: doc });
+  }
+);
+
+export default router;

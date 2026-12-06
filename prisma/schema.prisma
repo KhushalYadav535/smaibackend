@@ -1,0 +1,1697 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum TenantRole {
+  OWNER
+  ADMIN
+  OPERATOR
+  APPROVER
+  VIEWER
+}
+
+enum CommunicationCadence {
+  CONSERVATIVE
+  BALANCED
+  PROACTIVE
+}
+
+enum FactScopeType {
+  BUSINESS
+  BRAND
+}
+
+enum FactCategory {
+  PROFILE
+  PRODUCT
+  AUDIENCE
+  TONE
+  GUIDELINES
+  CLAIM
+  OFFER
+  COMPETITOR
+  OBJECTIVE
+  OTHER
+}
+
+enum FactProvenance {
+  USER_CONFIRMED
+  SOURCE_VERIFIED
+  AI_INFERRED
+  AI_GENERATED
+  PENDING_CONFIRMATION
+  SUPERSEDED
+}
+
+enum FactSourceType {
+  MANUAL
+  DOCUMENT
+  URL
+  CONVERSATION
+  RESEARCH
+}
+
+enum KnowledgeSourceType {
+  FILE_UPLOAD
+  REFERENCE_URL
+}
+
+enum ExtractionStatus {
+  PENDING
+  PROCESSING
+  EXTRACTED
+  CONFIRMED
+  FAILED
+}
+
+enum ResearchCategory {
+  GENERAL_WEB
+  MARKET_INDUSTRY
+  COMPETITOR
+  AUDIENCE_TREND
+  SPECIFIED_SITES
+  SOCIAL_DATA
+}
+
+enum ResearchJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  BLOCKED_PERMISSION
+  FAILED
+}
+
+enum ConfidenceLevel {
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum ConversationStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum MessageRole {
+  USER
+  AGENCY_MANAGER
+  SYSTEM
+}
+
+enum SkillScope {
+  PLATFORM
+  AGENT
+  BUSINESS
+  BRAND
+}
+
+enum SkillVersionStatus {
+  DRAFT
+  EVALUATING
+  APPROVED
+  ACTIVE
+  ROLLED_BACK
+  REJECTED
+}
+
+enum WorkflowStatus {
+  CREATED
+  READY
+  RUNNING
+  WAITING_FOR_USER
+  COMPLETED
+  FAILED
+  CANCELLED
+  BLOCKED
+}
+
+enum TaskStatus {
+  PENDING
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  NEEDS_INPUT
+  WAITING_APPROVAL
+  RETRYING
+  FAILED
+  CANCELLED
+  SKIPPED
+}
+
+enum ActorType {
+  USER
+  AGENCY_MANAGER
+  AGENT
+  SYSTEM
+}
+
+enum StrategyStatus {
+  DRAFT
+  IN_REVIEW
+  APPROVED
+  ACTIVE
+  SUPERSEDED
+  CHANGES_REQUESTED
+}
+
+enum CampaignStatus {
+  IDEA
+  BRIEF_DRAFT
+  IN_REVIEW
+  APPROVED
+  IN_PREPARATION
+  READY
+  COMPLETED
+  CHANGES_REQUESTED
+  ON_HOLD
+  CANCELLED
+}
+
+enum ContentType {
+  TEXT_POST
+  SINGLE_IMAGE
+  CAROUSEL
+  SHORT_VIDEO_SCRIPT
+  CAPTION_VARIANTS
+}
+
+enum ContentStatus {
+  IDEA
+  DRAFT
+  IN_REVIEW
+  APPROVED
+  READY
+  CHANGES_REQUESTED
+  REJECTED
+  ARCHIVED
+}
+
+enum SocialPlatform {
+  LINKEDIN
+  FACEBOOK
+  INSTAGRAM
+  X
+}
+
+enum AssetSource {
+  USER_UPLOAD
+  AI_GENERATED
+  EXTERNAL_IMPORT
+}
+
+enum ApprovalObjectType {
+  STRATEGY
+  CAMPAIGN
+  CONTENT
+  BRAND_GUIDELINE_CHANGE
+  SKILL_ACTIVATION
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CHANGES_REQUESTED
+  WITHDRAWN
+}
+
+enum SocialAccountStatus {
+  CONNECTED
+  DISCONNECTED
+  PENDING_AUTH
+}
+
+enum InteractionType {
+  COMMENT
+  DM
+  MENTION
+  REVIEW
+}
+
+enum InteractionSentiment {
+  POSITIVE
+  NEUTRAL
+  NEGATIVE
+  URGENT
+}
+
+enum InteractionStatus {
+  NEW
+  DRAFTED
+  REVIEWED
+  EXPORTED
+  ARCHIVED
+}
+
+enum MetricImportSource {
+  MANUAL
+  CSV
+  CONNECTED_API
+}
+
+enum AdChannel {
+  META_ADS
+  GOOGLE_ADS
+  LINKEDIN_ADS
+  MULTI_CHANNEL
+}
+
+enum FeedbackRating {
+  POSITIVE
+  NEGATIVE
+  CORRECTION
+}
+
+enum ProposalStatus {
+  PROPOSED
+  EVALUATING
+  READY_FOR_APPROVAL
+  APPROVED
+  ACTIVATED
+  REJECTED
+  ROLLED_BACK
+}
+
+enum NotificationType {
+  CLARIFICATION_REQUIRED
+  APPROVAL_REQUIRED
+  WORKFLOW_BLOCKED
+  WORKFLOW_COMPLETED
+  DELIVERABLE_READY
+  FAILURE
+}
+
+// ============================================================
+// IDENTITY & TENANCY
+// ============================================================
+
+model Tenant {
+  id                   String               @id @default(uuid())
+  name                 String
+  slug                 String               @unique
+  communicationCadence CommunicationCadence @default(BALANCED)
+  retentionDays        Int                  @default(365)
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  memberships             TenantMembership[]
+  roles                   Role[]
+  permissions             Permission[]
+  businesses              Business[]
+  brands                  Brand[]
+  brandMemberships        BrandMembership[]
+  brainFacts              BrainFact[]
+  brainFactVersions       BrainFactVersion[]
+  knowledgeSources        KnowledgeSource[]
+  knowledgeDocuments      KnowledgeDocument[]
+  documentExtractions     DocumentExtraction[]
+  researchPermissions     ResearchPermission[]
+  researchJobs            ResearchJob[]
+  researchFindings        ResearchFinding[]
+  conversations           Conversation[]
+  conversationMessages    ConversationMessage[]
+  conversationAttachments ConversationAttachment[]
+  skills                  SkillDefinition[]
+  skillEvaluations        SkillEvaluation[]
+  workflows               Workflow[]
+  workflowSteps           WorkflowStep[]
+  workflowTasks           WorkflowTask[]
+  taskAttempts            TaskAttempt[]
+  taskDependencies        TaskDependency[]
+  activityEvents          ActivityEvent[]
+  strategies              MarketingStrategy[]
+  strategyVersions        StrategyVersion[]
+  campaigns               Campaign[]
+  campaignVersions        CampaignVersion[]
+  contentPlans            ContentPlan[]
+  contentItems            ContentItem[]
+  contentVersions         ContentVersion[]
+  creativeAssets          CreativeAsset[]
+  assetVariants           AssetVariant[]
+  approvals               Approval[]
+  approvalDecisions       ApprovalDecision[]
+  socialAccounts          SocialAccount[]
+  socialInteractions      SocialInteraction[]
+  metricImports           MetricImport[]
+  performanceMetrics      PerformanceMetric[]
+  performanceInsights     PerformanceInsight[]
+  adSimulations           AdSimulation[]
+  adSimulationScenarios   AdSimulationScenario[]
+  feedbacks               Feedback[]
+  learningSignals         LearningSignal[]
+  improvementProposals    ImprovementProposal[]
+  evaluationRuns          EvaluationRun[]
+  activationRecords       ActivationRecord[]
+  integrationConnections  IntegrationConnection[]
+  notifications           Notification[]
+  auditLogs               AuditLog[]
+}
+
+model User {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  memberships      TenantMembership[]
+  brandMemberships BrandMembership[]
+  notifications    Notification[]
+}
+
+model TenantMembership {
+  id        String     @id @default(uuid())
+  tenantId  String
+  userId    String
+  role      TenantRole @default(OWNER)
+  createdAt DateTime   @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, userId])
+  @@index([tenantId])
+  @@index([userId])
+}
+
+model Business {
+  id              String   @id @default(uuid())
+  tenantId        String
+  name            String
+  description     String?  @db.Text
+  industry        String?
+  subIndustry     String?
+  businessModel   String?
+  geography       String?
+  websiteUrl      String?
+  objectives      Json     @default("[]")
+  differentiators Json     @default("[]")
+  status          String   @default("ACTIVE")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brands              Brand[]
+  brainFacts          BrainFact[]
+  knowledgeDocuments  KnowledgeDocument[]
+  researchPermissions ResearchPermission[]
+  researchJobs        ResearchJob[]
+  conversations       Conversation[]
+  workflows           Workflow[]
+  activityEvents      ActivityEvent[]
+  strategies          MarketingStrategy[]
+  campaigns           Campaign[]
+  contentPlans        ContentPlan[]
+  contentItems        ContentItem[]
+  creativeAssets      CreativeAsset[]
+  approvals           Approval[]
+  socialAccounts      SocialAccount[]
+  socialInteractions  SocialInteraction[]
+  metricImports       MetricImport[]
+  performanceMetrics  PerformanceMetric[]
+  performanceInsights PerformanceInsight[]
+  adSimulations       AdSimulation[]
+  feedbacks           Feedback[]
+
+  @@index([tenantId])
+}
+
+model Brand {
+  id                 String   @id @default(uuid())
+  tenantId           String
+  businessId         String
+  name               String
+  description        String?  @db.Text
+  logoUrl            String?
+  toneOfVoice        String?  @db.Text
+  positioning        String?  @db.Text
+  visualGuidelines   Json     @default("{}")
+  targetAudience     Json     @default("[]")
+  keyMessages        Json     @default("[]")
+  preferredChannels  Json     @default("[]")
+  approvedClaims     Json     @default("[]")
+  offersPricing      Json     @default("[]")
+  shareBusinessFacts Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business            Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brandMemberships    BrandMembership[]
+  brainFacts          BrainFact[]
+  knowledgeDocuments  KnowledgeDocument[]
+  researchPermissions ResearchPermission[]
+  researchJobs        ResearchJob[]
+  researchFindings    ResearchFinding[]
+  conversations       Conversation[]
+  workflows           Workflow[]
+  activityEvents      ActivityEvent[]
+  strategies          MarketingStrategy[]
+  campaigns           Campaign[]
+  contentPlans        ContentPlan[]
+  contentItems        ContentItem[]
+  creativeAssets      CreativeAsset[]
+  approvals           Approval[]
+  socialAccounts      SocialAccount[]
+  socialInteractions  SocialInteraction[]
+  metricImports       MetricImport[]
+  performanceMetrics  PerformanceMetric[]
+  performanceInsights PerformanceInsight[]
+  adSimulations       AdSimulation[]
+  feedbacks           Feedback[]
+
+  @@index([tenantId])
+  @@index([tenantId, businessId])
+}
+
+model BrandMembership {
+  id        String     @id @default(uuid())
+  tenantId  String
+  brandId   String
+  userId    String
+  role      TenantRole @default(OPERATOR)
+  createdAt DateTime   @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([brandId, userId])
+  @@index([tenantId, brandId])
+}
+
+// ============================================================
+// BUSINESS & BRAND BRAIN + RESEARCH
+// ============================================================
+
+model BrainFact {
+  id             String         @id @default(uuid())
+  tenantId       String
+  businessId     String
+  brandId        String?
+  scopeType      FactScopeType  @default(BRAND)
+  category       FactCategory   @default(PROFILE)
+  key            String
+  title          String
+  value          String         @db.Text
+  provenance     FactProvenance @default(PENDING_CONFIRMATION)
+  confidence     Float?
+  sourceType     FactSourceType @default(MANUAL)
+  sourceRef      String?
+  sourceUrl      String?
+  observedAt     DateTime       @default(now())
+  version        Int            @default(1)
+  hasConflict    Boolean        @default(false)
+  conflictDetail Json?
+  createdById    String?
+  confirmedById  String?
+  confirmedAt    DateTime?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  tenant   Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand?             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  versions BrainFactVersion[]
+
+  @@index([tenantId, businessId, brandId])
+  @@index([tenantId, brandId, provenance])
+  @@index([tenantId, key])
+}
+
+model BrainFactVersion {
+  id           String         @id @default(uuid())
+  tenantId     String
+  factId       String
+  version      Int
+  value        String         @db.Text
+  provenance   FactProvenance
+  sourceRef    String?
+  changedById  String?
+  changeReason String?
+  createdAt    DateTime       @default(now())
+
+  tenant Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  fact   BrainFact @relation(fields: [factId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, factId])
+}
+
+model KnowledgeDocument {
+  id               String              @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String?
+  title            String
+  sourceType       KnowledgeSourceType
+  originalFilename String?
+  mimeType         String?
+  fileSize         Int?
+  storageKey       String?
+  sourceUrl        String?
+  extractedText    String?             @db.Text
+  extractionStatus ExtractionStatus    @default(PENDING)
+  proposedFacts    Json                @default("[]")
+  errorMessage     String?
+  uploadedById     String?
+  createdAt        DateTime            @default(now())
+  updatedAt        DateTime            @updatedAt
+
+  tenant      Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business    Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand       Brand?               @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  extractions DocumentExtraction[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model ResearchPermission {
+  id                    String   @id @default(uuid())
+  tenantId              String
+  businessId            String
+  brandId               String
+  generalWeb            Boolean  @default(true)
+  marketIndustry        Boolean  @default(true)
+  competitorResearch    Boolean  @default(true)
+  audienceTrends        Boolean  @default(true)
+  specifiedWebsitesOnly Boolean  @default(false)
+  allowedDomains        Json     @default("[]")
+  connectedSocialData   Boolean  @default(false)
+  updatedById           String?
+  updatedAt             DateTime @updatedAt
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@unique([brandId])
+  @@index([tenantId, businessId, brandId])
+}
+
+model ResearchJob {
+  id                String            @id @default(uuid())
+  tenantId          String
+  businessId        String
+  brandId           String
+  workflowId        String?
+  taskId            String?
+  category          ResearchCategory
+  question          String            @db.Text
+  status            ResearchJobStatus @default(QUEUED)
+  permissionChecked Boolean           @default(false)
+  blockedReason     String?
+  gaps              Json              @default("[]")
+  recommendations   Json              @default("[]")
+  createdAt         DateTime          @default(now())
+  completedAt       DateTime?
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  findings ResearchFinding[]
+
+  @@index([tenantId, businessId, brandId])
+  @@index([workflowId])
+}
+
+model ResearchFinding {
+  id           String          @id @default(uuid())
+  tenantId     String
+  researchJobId String
+  brandId      String
+  claim        String          @db.Text
+  summary      String          @db.Text
+  sourceUrl    String
+  sourceTitle  String
+  publisher    String
+  accessedAt   DateTime        @default(now())
+  confidence   ConfidenceLevel @default(MEDIUM)
+  limitations  Json            @default("[]")
+  isVerified   Boolean         @default(false)
+  createdAt    DateTime        @default(now())
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  researchJob ResearchJob @relation(fields: [researchJobId], references: [id], onDelete: Cascade)
+  brand       Brand       @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, brandId])
+  @@index([researchJobId])
+}
+
+// ============================================================
+// CONVERSATION, AGENTS, SKILLS & WORKFLOW ENGINE
+// ============================================================
+
+model Conversation {
+  id                   String             @id @default(uuid())
+  tenantId             String
+  businessId           String
+  brandId              String
+  title                String
+  status               ConversationStatus @default(ACTIVE)
+  activeWorkflowId     String?
+  pendingClarification Json?
+  createdById          String?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  tenant       Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business              @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand                 @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  messages     ConversationMessage[]
+  attachments  ConversationAttachment[]
+  workflows    Workflow[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model ConversationMessage {
+  id                String      @id @default(uuid())
+  tenantId          String
+  conversationId    String
+  role              MessageRole
+  content           String      @db.Text
+  intent            String?
+  riskClass         String?
+  structuredPayload Json?
+  attachmentIds     Json        @default("[]")
+  correlationId     String?
+  createdAt         DateTime    @default(now())
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, conversationId])
+}
+
+model AgentDefinition {
+  id                     String   @id @default(uuid())
+  code                   String   @unique
+  name                   String
+  version                String   @default("1.0.0")
+  objective              String   @db.Text
+  boundaries             String   @db.Text
+  prerequisites          Json     @default("[]")
+  inputSchema            Json     @default("{}")
+  outputSchema           Json     @default("{}")
+  permittedTools         Json     @default("[]")
+  permissionRequirements Json     @default("[]")
+  qualityCriteria        Json     @default("[]")
+  timeoutMs              Int      @default(30000)
+  maxRetries             Int      @default(2)
+  failureEscalation      String   @db.Text
+  downstreamConsumers    Json     @default("[]")
+  approvalRequired       Boolean        @default(false)
+  isActive               Boolean        @default(true)
+  createdAt              DateTime       @default(now())
+  updatedAt              DateTime       @updatedAt
+  versions               AgentVersion[]
+}
+
+model SkillDefinition {
+  id                  String     @id @default(uuid())
+  tenantId            String?
+  businessId          String?
+  brandId             String?
+  code                String
+  name                String
+  description         String     @db.Text
+  scope               SkillScope @default(PLATFORM)
+  ownerAgentCode      String
+  activeVersionNumber Int        @default(1)
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  tenant               Tenant?               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  versions             SkillVersion[]
+  skillEvaluations     SkillEvaluation[]
+  improvementProposals ImprovementProposal[]
+  activationRecords    ActivationRecord[]
+
+  @@index([code, scope, tenantId, brandId])
+  @@index([tenantId, brandId])
+  @@index([code])
+}
+
+model SkillVersion {
+  id                  String             @id @default(uuid())
+  skillId             String
+  version             Int
+  instructions        String             @db.Text
+  inputSchema         Json               @default("{}")
+  outputSchema        Json               @default("{}")
+  contextRequirements Json               @default("[]")
+  allowedTools        Json               @default("[]")
+  qualityCriteria     Json               @default("[]")
+  testFixtures        Json               @default("[]")
+  status              SkillVersionStatus @default(DRAFT)
+  evalScore           Float?
+  evalDetails         Json?
+  createdById         String?
+  activatedById       String?
+  activatedAt         DateTime?
+  createdAt           DateTime           @default(now())
+
+  skill SkillDefinition @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@unique([skillId, version])
+  @@index([skillId, status])
+}
+
+model Workflow {
+  id             String         @id @default(uuid())
+  tenantId       String
+  businessId     String
+  brandId        String
+  conversationId String?
+  title          String
+  objective      String         @db.Text
+  intent         String
+  status         WorkflowStatus @default(CREATED)
+  progressPct    Int            @default(0)
+  currentStep    String?
+  nextAction     String?
+  correlationId  String?
+  idempotencyKey String?        @unique
+  createdById    String?
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  completedAt    DateTime?
+
+  tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand           @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  conversation Conversation?   @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  steps        WorkflowStep[]
+  tasks        WorkflowTask[]
+  events       ActivityEvent[]
+
+  @@index([tenantId, businessId, brandId])
+  @@index([tenantId, status])
+}
+
+model WorkflowTask {
+  id                   String     @id @default(uuid())
+  tenantId             String
+  workflowId           String
+  parentTaskId         String?
+  stepOrder            Int
+  weight               Int        @default(25)
+  assignedCapability   String
+  skillCode            String?
+  objective            String     @db.Text
+  inputRefs            Json       @default("[]")
+  contextPackage       Json       @default("{}")
+  dependencies         Json       @default("[]")
+  expectedOutputSchema String
+  validationRules      Json       @default("[]")
+  approvalPolicy       String     @default("ASSIST_MODE")
+  status               TaskStatus @default(PENDING)
+  retryCount           Int        @default(0)
+  maxRetries           Int        @default(2)
+  outputEnvelope       Json?
+  errorMessage         String?
+  idempotencyKey       String?    @unique
+  startedAt            DateTime?
+  completedAt          DateTime?
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  tenant               Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  workflow             Workflow         @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  attempts             TaskAttempt[]
+  dependencyEdges      TaskDependency[] @relation("DependentTask")
+  requiredByEdges      TaskDependency[] @relation("BlockingTask")
+
+  @@index([tenantId, workflowId])
+  @@index([workflowId, stepOrder])
+}
+
+model ActivityEvent {
+  id             String    @id @default(uuid())
+  tenantId       String
+  businessId     String
+  brandId        String
+  workflowId     String?
+  taskId         String?
+  conversationId String?
+  eventType      String
+  title          String
+  detail         String?   @db.Text
+  actorType      ActorType @default(SYSTEM)
+  actorId        String?
+  metadata       Json      @default("{}")
+  correlationId  String?
+  createdAt      DateTime  @default(now())
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand     @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  workflow Workflow? @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+  @@index([workflowId])
+}
+
+// ============================================================
+// MARKETING STRATEGY, CAMPAIGNS, CONTENT, ASSETS & APPROVALS
+// ============================================================
+
+model MarketingStrategy {
+  id               String         @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  title            String
+  status           StrategyStatus @default(DRAFT)
+  currentVersion   Int            @default(1)
+  activeVersionId  String?
+  sourceWorkflowId String?
+  createdById      String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  tenant    Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business  Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand     Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  versions  StrategyVersion[]
+  campaigns Campaign[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model StrategyVersion {
+  id                     String         @id @default(uuid())
+  tenantId               String
+  strategyId             String
+  version                Int
+  executiveSummary       String         @db.Text
+  objectives             Json           @default("[]")
+  audienceSegments       Json           @default("[]")
+  painPoints             Json           @default("[]")
+  positioning            String         @db.Text
+  valueProposition       String         @db.Text
+  messagingPillars       Json           @default("[]")
+  channelRecommendations Json           @default("[]")
+  contentPillars         Json           @default("[]")
+  campaignOpportunities  Json           @default("[]")
+  measurementFramework   Json           @default("[]")
+  rationale              String         @db.Text
+  evidenceRefs           Json           @default("[]")
+  assumptions            Json           @default("[]")
+  risks                  Json           @default("[]")
+  priorities             Json           @default("[]")
+  qualityChecks          Json           @default("[]")
+  status                 StrategyStatus @default(DRAFT)
+  createdById            String?
+  createdAt              DateTime       @default(now())
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  strategy MarketingStrategy @relation(fields: [strategyId], references: [id], onDelete: Cascade)
+
+  @@unique([strategyId, version])
+  @@index([tenantId, strategyId])
+}
+
+model Campaign {
+  id               String         @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  strategyId       String?
+  name             String
+  status           CampaignStatus @default(BRIEF_DRAFT)
+  currentVersion   Int            @default(1)
+  sourceWorkflowId String?
+  createdById      String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  tenant       Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand              @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  strategy     MarketingStrategy? @relation(fields: [strategyId], references: [id], onDelete: SetNull)
+  versions     CampaignVersion[]
+  contentItems ContentItem[]
+  assets       CreativeAsset[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model CampaignVersion {
+  id                  String         @id @default(uuid())
+  tenantId            String
+  campaignId          String
+  version             Int
+  objective           String         @db.Text
+  audience            String         @db.Text
+  coreMessage         String         @db.Text
+  offerCta            String
+  channels            Json           @default("[]")
+  startDate           DateTime?
+  endDate             DateTime?
+  optionalBudget      Float?
+  currency            String         @default("USD")
+  contentRequirements Json           @default("[]")
+  milestones          Json           @default("[]")
+  successMetrics      Json           @default("[]")
+  dependencies        Json           @default("[]")
+  assumptions         Json           @default("[]")
+  risks               Json           @default("[]")
+  rationale           String         @db.Text
+  evidenceRefs        Json           @default("[]")
+  qualityChecks       Json           @default("[]")
+  status              CampaignStatus @default(BRIEF_DRAFT)
+  createdById         String?
+  createdAt           DateTime       @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@unique([campaignId, version])
+  @@index([tenantId, campaignId])
+}
+
+model ContentItem {
+  id                   String        @id @default(uuid())
+  tenantId             String
+  businessId           String
+  brandId              String
+  campaignId           String?
+  contentType          ContentType   @default(SINGLE_IMAGE)
+  topic                String
+  objective            String
+  targetAudience       String?
+  platforms            Json          @default("[]")
+  status               ContentStatus @default(DRAFT)
+  currentVersion       Int           @default(1)
+  scheduledFor         DateTime?
+  sourceWorkflowId     String?
+  sourceConversationId String?
+  createdById          String?
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+
+  tenant   Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand            @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  campaign Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  versions ContentVersion[]
+  assets   CreativeAsset[]
+
+  @@index([tenantId, businessId, brandId])
+  @@index([campaignId])
+}
+
+model ContentVersion {
+  id               String        @id @default(uuid())
+  tenantId         String
+  contentItemId    String
+  version          Int
+  coreCopy         String        @db.Text
+  platformVariants Json          @default("[]")
+  cta              String?
+  hashtags         Json          @default("[]")
+  creativeBrief    String?       @db.Text
+  rationale        String?       @db.Text
+  qualityChecks    Json          @default("[]")
+  status           ContentStatus @default(DRAFT)
+  createdById      String?
+  createdAt        DateTime      @default(now())
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contentItem ContentItem @relation(fields: [contentItemId], references: [id], onDelete: Cascade)
+
+  @@unique([contentItemId, version])
+  @@index([tenantId, contentItemId])
+}
+
+model CreativeAsset {
+  id               String      @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  contentItemId    String?
+  campaignId       String?
+  conversationId   String?
+  storageKey       String
+  originalFilename String
+  mimeType         String
+  sizeBytes        Int
+  width            Int?
+  height           Int?
+  checksum         String
+  source           AssetSource @default(USER_UPLOAD)
+  rightsNotes      String?
+  aiMetadata       Json?
+  uploadedById     String?
+  createdAt        DateTime    @default(now())
+
+  tenant      Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business    Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand       Brand          @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  contentItem ContentItem?   @relation(fields: [contentItemId], references: [id], onDelete: SetNull)
+  campaign    Campaign?      @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  variants    AssetVariant[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model Approval {
+  id            String             @id @default(uuid())
+  tenantId      String
+  businessId    String
+  brandId       String
+  objectType    ApprovalObjectType
+  objectId      String
+  objectVersion Int
+  title         String
+  summary       String             @db.Text
+  workflowId    String?
+  requestedById String?
+  status        ApprovalStatus     @default(PENDING)
+  policy        String             @default("HUMAN_APPROVAL_REQUIRED")
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  tenant    Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business  Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand     Brand              @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  decisions ApprovalDecision[]
+
+  @@index([tenantId, businessId, brandId])
+  @@index([tenantId, status])
+}
+
+model ApprovalDecision {
+  id          String         @id @default(uuid())
+  tenantId    String
+  approvalId  String
+  decidedById String
+  decision    ApprovalStatus
+  comments    String?        @db.Text
+  createdAt   DateTime       @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  approval Approval @relation(fields: [approvalId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, approvalId])
+}
+
+// ============================================================
+// SOCIAL, RESPONSE MANAGEMENT, PERFORMANCE, AD SIMULATION & LEARNING
+// ============================================================
+
+model SocialAccount {
+  id             String              @id @default(uuid())
+  tenantId       String
+  businessId     String
+  brandId        String
+  platform       SocialPlatform
+  accountHandle  String
+  displayName    String
+  status         SocialAccountStatus @default(DISCONNECTED)
+  encryptedToken String?             @db.Text
+  metadata       Json                @default("{}")
+  connectedAt    DateTime?
+  updatedAt      DateTime            @updatedAt
+
+  tenant       Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand               @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  interactions SocialInteraction[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model SocialInteraction {
+  id               String               @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  socialAccountId  String?
+  platform         SocialPlatform
+  interactionType  InteractionType      @default(COMMENT)
+  authorName       String
+  authorHandle     String?
+  messageText      String               @db.Text
+  intent           String?
+  topic            String?
+  sentiment        InteractionSentiment @default(NEUTRAL)
+  draftReply       String?              @db.Text
+  draftConfidence  ConfidenceLevel?
+  uncertaintyNotes String?              @db.Text
+  status           InteractionStatus    @default(NEW)
+  reviewedById     String?
+  receivedAt       DateTime             @default(now())
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business      Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand         Brand          @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  socialAccount SocialAccount? @relation(fields: [socialAccountId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model MetricImport {
+  id           String             @id @default(uuid())
+  tenantId     String
+  businessId   String
+  brandId      String
+  sourceType   MetricImportSource
+  filename     String?
+  periodStart  DateTime
+  periodEnd    DateTime
+  currency     String             @default("USD")
+  rowCount     Int                @default(0)
+  importedById String?
+  createdAt    DateTime           @default(now())
+
+  tenant   Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand               @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  metrics  PerformanceMetric[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model PerformanceMetric {
+  id              String         @id @default(uuid())
+  tenantId        String
+  businessId      String
+  brandId         String
+  importId        String
+  platform        SocialPlatform
+  contentItemId   String?
+  campaignId      String?
+  label           String?
+  periodStart     DateTime
+  periodEnd       DateTime
+  impressions     Int?
+  reach           Int?
+  engagements     Int?
+  reactions       Int?
+  comments        Int?
+  shares          Int?
+  clicks          Int?
+  linkClicks      Int?
+  followersGained Int?
+  leads           Int?
+  spend           Float?
+  currency        String         @default("USD")
+  derivedCpc      Float?
+  derivedCpm      Float?
+  derivedCtr      Float?
+  derivedCpl      Float?
+  rawMetrics      Json           @default("{}")
+  createdAt       DateTime       @default(now())
+
+  tenant   Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand        @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  import   MetricImport @relation(fields: [importId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model PerformanceInsight {
+  id              String   @id @default(uuid())
+  tenantId        String
+  businessId      String
+  brandId         String
+  summary         String   @db.Text
+  observedFacts   Json     @default("[]")
+  trends          Json     @default("[]")
+  hypotheses      Json     @default("[]")
+  experiments     Json     @default("[]")
+  recommendations Json     @default("[]")
+  limitations     Json     @default("[]")
+  createdAt       DateTime @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model BenchmarkReference {
+  id                 String    @id @default(uuid())
+  channel            AdChannel
+  objective          String
+  geography          String
+  audienceContext    String
+  sourceName         String
+  sourceUrl          String?
+  observedDate       DateTime
+  cpmLow             Float
+  cpmBase            Float
+  cpmHigh            Float
+  ctrLow             Float
+  ctrBase            Float
+  ctrHigh            Float
+  cvrLow             Float
+  cvrBase            Float
+  cvrHigh            Float
+  avgFrequency       Float?
+  applicabilityNotes String    @db.Text
+  createdAt          DateTime  @default(now())
+
+  @@index([channel, objective])
+}
+
+model AdSimulation {
+  id                 String          @id @default(uuid())
+  tenantId           String
+  businessId         String
+  brandId            String
+  channel            AdChannel
+  objective          String
+  geography          String
+  audience           String
+  durationDays       Int
+  totalBudget        Float
+  dailyBudget        Float
+  currency           String          @default("USD")
+  offerContext       String?
+  assumptions        Json            @default("{}")
+  benchmarkSnapshot  Json            @default("{}")
+  calculationVersion String          @default("1.0.0")
+  scenarios          Json            @default("{}")
+  confidence         ConfidenceLevel @default(MEDIUM)
+  uncertaintyFactors Json            @default("[]")
+  createdById        String?
+  createdAt          DateTime        @default(now())
+
+  tenant             Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business           Business               @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand              Brand                  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  scenarioRows       AdSimulationScenario[]
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model Feedback {
+  id               String         @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  agentCode        String?
+  skillCode        String?
+  skillVersion     Int?
+  deliverableType  String?
+  deliverableId    String?
+  rating           FeedbackRating
+  category         String
+  comment          String         @db.Text
+  correctionDetail Json?
+  createdById      String?
+  createdAt        DateTime       @default(now())
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model ImprovementProposal {
+  id                   String         @id @default(uuid())
+  tenantId             String
+  businessId           String?
+  brandId              String?
+  skillId              String
+  scope                SkillScope
+  title                String
+  gapSummary           String         @db.Text
+  proposedInstructions String         @db.Text
+  baseVersion          Int
+  candidateVersion     Int?
+  evidenceFeedbackIds  Json           @default("[]")
+  status               ProposalStatus @default(PROPOSED)
+  evaluationSummary    Json?
+  approvedById         String?
+  createdAt            DateTime       @default(now())
+  updatedAt            DateTime       @updatedAt
+
+  tenant         Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  skill          SkillDefinition @relation(fields: [skillId], references: [id], onDelete: Cascade)
+  evaluationRuns EvaluationRun[]
+
+  @@index([tenantId, status])
+  @@index([skillId])
+}
+
+model Notification {
+  id         String           @id @default(uuid())
+  tenantId   String
+  userId     String?
+  businessId String?
+  brandId    String?
+  type       NotificationType
+  title      String
+  message    String           @db.Text
+  linkPath   String?
+  isRead     Boolean          @default(false)
+  metadata   Json             @default("{}")
+  createdAt  DateTime         @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, isRead])
+}
+
+model AuditLog {
+  id            String    @id @default(uuid())
+  tenantId      String
+  businessId    String?
+  brandId       String?
+  actorId       String?
+  actorType     ActorType @default(USER)
+  action        String
+  objectType    String
+  objectId      String?
+  objectVersion Int?
+  outcome       String
+  details       Json      @default("{}")
+  correlationId String?
+  createdAt     DateTime  @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([tenantId, objectType, objectId])
+}
+
+
+// ============================================================
+// EXTENDED GOVERNANCE, PLANNING, EXECUTION & VARIANT MODELS
+// ============================================================
+
+model Role {
+  id          String       @id @default(uuid())
+  tenantId    String
+  code        String
+  name        String
+  description String?
+  isSystem    Boolean      @default(false)
+  createdAt   DateTime     @default(now())
+
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  permissions Permission[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+}
+
+model Permission {
+  id         String   @id @default(uuid())
+  tenantId   String
+  roleId     String
+  resource   String
+  action     String
+  allowed    Boolean  @default(true)
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  role   Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, resource, action])
+  @@index([tenantId, roleId])
+}
+
+model KnowledgeSource {
+  id         String              @id @default(uuid())
+  tenantId   String
+  businessId String
+  brandId    String?
+  sourceType KnowledgeSourceType
+  name       String
+  uri        String?
+  checksum   String?
+  observedAt DateTime            @default(now())
+  createdAt  DateTime            @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model DocumentExtraction {
+  id            String           @id @default(uuid())
+  tenantId      String
+  documentId    String
+  extractor     String           @default("llm_v1")
+  status        ExtractionStatus @default(EXTRACTED)
+  extractedJson Json             @default("[]")
+  confirmedAt   DateTime?
+  confirmedById String?
+  createdAt     DateTime         @default(now())
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  document KnowledgeDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, documentId])
+}
+
+model ConversationAttachment {
+  id             String   @id @default(uuid())
+  tenantId       String
+  conversationId String
+  attachmentType String
+  targetId       String
+  filename       String
+  mimeType       String?
+  createdAt      DateTime @default(now())
+
+  tenant       Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, conversationId])
+}
+
+model WorkflowStep {
+  id         String     @id @default(uuid())
+  tenantId   String
+  workflowId String
+  stepNumber Int
+  name       String
+  status     TaskStatus @default(PENDING)
+  startedAt  DateTime?
+  finishedAt DateTime?
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  workflow Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, workflowId])
+}
+
+model TaskAttempt {
+  id         String     @id @default(uuid())
+  tenantId   String
+  taskId     String
+  attemptNo  Int
+  status     TaskStatus
+  errorMsg   String?    @db.Text
+  latencyMs  Int?
+  startedAt  DateTime   @default(now())
+  finishedAt DateTime?
+
+  tenant Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  task   WorkflowTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, taskId])
+}
+
+model TaskDependency {
+  id             String @id @default(uuid())
+  tenantId       String
+  taskId         String
+  dependsOnId    String
+  dependencyType String @default("REQUIRED")
+
+  tenant    Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  task      WorkflowTask @relation("DependentTask", fields: [taskId], references: [id], onDelete: Cascade)
+  dependsOn WorkflowTask @relation("BlockingTask", fields: [dependsOnId], references: [id], onDelete: Cascade)
+
+  @@unique([taskId, dependsOnId])
+  @@index([tenantId])
+}
+
+model AgentVersion {
+  id           String   @id @default(uuid())
+  agentId      String
+  version      String
+  contractSpec Json     @default("{}")
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  agent AgentDefinition @relation(fields: [agentId], references: [id], onDelete: Cascade)
+
+  @@unique([agentId, version])
+}
+
+model SkillEvaluation {
+  id           String   @id @default(uuid())
+  tenantId     String?
+  skillId      String
+  skillVersion Int
+  fixtureId    String
+  fixtureName  String
+  passed       Boolean
+  score        Float
+  rubricDetail Json     @default("{}")
+  createdAt    DateTime @default(now())
+
+  tenant Tenant?         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  skill  SkillDefinition @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@index([skillId, skillVersion])
+}
+
+model ContentPlan {
+  id               String   @id @default(uuid())
+  tenantId         String
+  businessId       String
+  brandId          String
+  strategyId       String?
+  title            String
+  cadencePerWeek   Int      @default(3)
+  pillars          Json     @default("[]")
+  calendarItems    Json     @default("[]")
+  rationale        String?  @db.Text
+  status           String   @default("DRAFT")
+  version          Int      @default(1)
+  sourceWorkflowId String?
+  createdById      String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand    Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, businessId, brandId])
+}
+
+model AssetVariant {
+  id          String   @id @default(uuid())
+  tenantId    String
+  assetId     String
+  variantType String
+  storageKey  String
+  mimeType    String
+  width       Int?
+  height      Int?
+  sizeBytes   Int
+  createdAt   DateTime @default(now())
+
+  tenant Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  asset  CreativeAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, assetId])
+}
+
+model AdSimulationScenario {
+  id             String       @id @default(uuid())
+  tenantId       String
+  simulationId   String
+  tier           String
+  channel        AdChannel
+  allocatedBudget Float
+  cpm            Float
+  ctrPct         Float
+  cvrPct         Float
+  impressions    Int
+  estimatedReach Int?
+  clicks         Int
+  leads          Int
+  cpc            Float?
+  cpl            Float?
+
+  tenant     Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  simulation AdSimulation @relation(fields: [simulationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, simulationId])
+}
+
+model LearningSignal {
+  id         String   @id @default(uuid())
+  tenantId   String
+  businessId String?
+  brandId    String?
+  signalType String
+  sourceId   String?
+  skillCode  String?
+  payload    Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, brandId])
+}
+
+model EvaluationRun {
+  id               String   @id @default(uuid())
+  tenantId         String
+  proposalId       String
+  baselineScore    Float
+  candidateScore   Float
+  passed           Boolean
+  fixtureResults   Json     @default("[]")
+  evaluatorModel   String
+  createdAt        DateTime @default(now())
+
+  tenant   Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  proposal ImprovementProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, proposalId])
+}
+
+model ActivationRecord {
+  id             String   @id @default(uuid())
+  tenantId       String
+  skillId        String
+  fromVersion    Int?
+  toVersion      Int
+  action         String
+  activatedById  String?
+  reason         String?
+  createdAt      DateTime @default(now())
+
+  tenant Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  skill  SkillDefinition @relation(fields: [skillId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, skillId])
+}
+
+model IntegrationConnection {
+  id           String   @id @default(uuid())
+  tenantId     String
+  businessId   String?
+  brandId      String?
+  provider     String
+  displayName  String
+  status       String   @default("CONFIGURED")
+  configMeta   Json     @default("{}")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+}

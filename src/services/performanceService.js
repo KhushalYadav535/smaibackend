@@ -1,0 +1,265 @@
+import { parse } from 'csv-parse/sync';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { generateStructured } from './llmGateway.js';
+import { getBrandContextPackage } from './brainService.js';
+import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
+import { recordAudit } from './auditService.js';
+import { ValidationError } from '../utils/errors.js';
+
+const InsightOutputSchema = z.object({
+  summary: z.string(),
+  observedFacts: z.array(z.string()),
+  trends: z.array(z.string()),
+  hypotheses: z.array(z.string()),
+  experiments: z.array(z.string()),
+  recommendations: z.array(z.string()),
+  limitations: z.array(z.string()),
+});
+
+function toOptionalInt(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
+function toOptionalFloat(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Computes derived metrics ONLY when source fields support them (v2.0 Section 16).
+ */
+export function computeDerivedMetrics(row) {
+  const impressions = toOptionalInt(row.impressions);
+  const clicks = toOptionalInt(row.clicks);
+  const leads = toOptionalInt(row.leads);
+  const spend = toOptionalFloat(row.spend);
+
+  const derivedCtr = impressions && impressions > 0 && clicks !== null ? Number(((clicks / impressions) * 100).toFixed(4)) : null;
+  const derivedCpm = impressions && impressions > 0 && spend !== null ? Number(((spend / impressions) * 1000).toFixed(4)) : null;
+  const derivedCpc = clicks && clicks > 0 && spend !== null ? Number((spend / clicks).toFixed(4)) : null;
+  const derivedCpl = leads && leads > 0 && spend !== null ? Number((spend / leads).toFixed(4)) : null;
+
+  return { derivedCtr, derivedCpm, derivedCpc, derivedCpl };
+}
+
+export async function importPerformanceMetrics({
+  tenantId,
+  businessId,
+  brandId,
+  sourceType = 'MANUAL',
+  filename = null,
+  periodStart,
+  periodEnd,
+  currency = 'USD',
+  rows = [],
+  csvText = null,
+  userId,
+  correlationId = null,
+}) {
+  let normalizedRows = rows;
+  if (csvText) {
+    try {
+      normalizedRows = parse(csvText, {
+        columns: true,
+        skip_empty_lines: true,
+        trim: true,
+      });
+    } catch (err) {
+      throw new ValidationError(`Invalid CSV format: ${err.message}`);
+    }
+  }
+
+  if (!Array.isArray(normalizedRows) || normalizedRows.length === 0) {
+    throw new ValidationError('At least one metric row is required.');
+  }
+
+  const start = new Date(periodStart);
+  const end = new Date(periodEnd);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    throw new ValidationError('Valid periodStart and periodEnd dates are required.');
+  }
+
+  const validPlatforms = ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'];
+
+  const result = await prisma.$transaction(async (tx) => {
+    const metricImport = await tx.metricImport.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        sourceType,
+        filename,
+        periodStart: start,
+        periodEnd: end,
+        currency,
+        rowCount: normalizedRows.length,
+        importedById: userId,
+      },
+    });
+
+    const createdMetrics = [];
+    for (const r of normalizedRows) {
+      const rawPlatform = String(r.platform || 'LINKEDIN').toUpperCase().trim();
+      const platform = validPlatforms.includes(rawPlatform) ? rawPlatform : 'LINKEDIN';
+      const derived = computeDerivedMetrics(r);
+
+      const m = await tx.performanceMetric.create({
+        data: {
+          tenantId,
+          businessId,
+          brandId,
+          importId: metricImport.id,
+          platform,
+          contentItemId: r.contentItemId || null,
+          campaignId: r.campaignId || null,
+          label: r.label || r.post || r.campaign || `${platform} Entry`,
+          periodStart: r.periodStart ? new Date(r.periodStart) : start,
+          periodEnd: r.periodEnd ? new Date(r.periodEnd) : end,
+          impressions: toOptionalInt(r.impressions),
+          reach: toOptionalInt(r.reach),
+          engagements: toOptionalInt(r.engagements),
+          reactions: toOptionalInt(r.reactions),
+          comments: toOptionalInt(r.comments),
+          shares: toOptionalInt(r.shares),
+          clicks: toOptionalInt(r.clicks),
+          linkClicks: toOptionalInt(r.linkClicks || r.link_clicks),
+          followersGained: toOptionalInt(r.followersGained || r.followers_gained),
+          leads: toOptionalInt(r.leads),
+          spend: toOptionalFloat(r.spend),
+          currency: r.currency || currency,
+          ...derived,
+          rawMetrics: r,
+        },
+      });
+      createdMetrics.push(m);
+    }
+
+    return { import: metricImport, metrics: createdMetrics };
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: userId,
+    action: 'PERFORMANCE_METRICS_IMPORTED',
+    objectType: 'METRIC_IMPORT',
+    objectId: result.import.id,
+    details: { rowCount: normalizedRows.length, sourceType },
+    correlationId,
+  });
+
+  return result;
+}
+
+export async function generatePerformanceInsights({ tenantId, businessId, brandId, correlationId = null }) {
+  const [ctx, metrics, skill] = await Promise.all([
+    getBrandContextPackage({ tenantId, businessId, brandId }),
+    prisma.performanceMetric.findMany({
+      where: { tenantId, businessId, brandId },
+      orderBy: { periodEnd: 'desc' },
+      take: 50,
+    }),
+    resolveActiveSkillInstructions({
+      code: 'performance_insight_generation',
+      tenantId,
+      businessId,
+      brandId,
+    }),
+  ]);
+
+  if (metrics.length === 0) {
+    throw new ValidationError('Import at least one metric record before generating performance insights.');
+  }
+
+  const totals = metrics.reduce(
+    (acc, m) => {
+      acc.impressions += m.impressions || 0;
+      acc.reach += m.reach || 0;
+      acc.engagements += m.engagements || 0;
+      acc.clicks += m.clicks || 0;
+      acc.leads += m.leads || 0;
+      acc.spend += m.spend || 0;
+      return acc;
+    },
+    { impressions: 0, reach: 0, engagements: 0, clicks: 0, leads: 0, spend: 0 }
+  );
+
+  const systemPrompt = `You are the Performance Analyst specialist agent.
+${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
+Analyze the brand's imported marketing metrics.
+STRICT ANALYTICAL RULES (v2.0 Section 16):
+- Clearly separate observedFacts (strictly grounded in the numbers provided) from hypotheses (possible causes).
+- Do NOT claim causation solely from correlation.
+- Note metric definition/sample size limitations honestly.
+Return JSON: { summary, observedFacts: string[], trends: string[], hypotheses: string[], experiments: string[], recommendations: string[], limitations: string[] }.`;
+
+  const userPrompt = JSON.stringify({
+    brandName: ctx.brand.name,
+    totals,
+    recordCount: metrics.length,
+    sampleRecords: metrics.slice(0, 15).map((m) => ({
+      platform: m.platform,
+      label: m.label,
+      impressions: m.impressions,
+      engagements: m.engagements,
+      clicks: m.clicks,
+      leads: m.leads,
+      spend: m.spend,
+      ctr: m.derivedCtr,
+      cpc: m.derivedCpc,
+      cpl: m.derivedCpl,
+    })),
+  });
+
+  const result = await generateStructured({
+    capability: 'default',
+    systemPrompt,
+    userPrompt,
+    schema: InsightOutputSchema,
+    temperature: 0.2,
+    offlineFallback: () => {
+      const avgCtr = totals.impressions > 0 ? ((totals.clicks / totals.impressions) * 100).toFixed(2) : 'N/A';
+      return {
+        summary: `Analyzed ${metrics.length} imported metric records for ${ctx.brand.name} totaling ${totals.impressions.toLocaleString()} impressions, ${totals.clicks.toLocaleString()} clicks, and ${totals.leads.toLocaleString()} leads.`,
+        observedFacts: [
+          `Total recorded impressions: ${totals.impressions.toLocaleString()}; total clicks: ${totals.clicks.toLocaleString()} (aggregate CTR: ${avgCtr}%).`,
+          `Total recorded engagements: ${totals.engagements.toLocaleString()}; total leads: ${totals.leads.toLocaleString()}.`,
+        ],
+        trends: [`${metrics[0].platform} contributed the most recent period activity (${metrics[0].label}).`],
+        hypotheses: ['Higher CTR entries may reflect stronger opening hooks or tighter audience-channel alignment (correlation only; requires A/B validation).'],
+        experiments: ['Test two distinct opening hooks on your primary platform while holding creative format constant for 14 days.'],
+        recommendations: ['Double down on top-engaging content pillars while refreshing underperforming CTAs.'],
+        limitations: [
+          `Analysis covers ${metrics.length} manually imported/connected records; attribution windows and organic vs paid splits may differ across platforms.`,
+        ],
+      };
+    },
+  });
+
+  const insight = await prisma.performanceInsight.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      ...result.data,
+    },
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorType: 'AGENT',
+    action: 'PERFORMANCE_INSIGHT_GENERATED',
+    objectType: 'PERFORMANCE_INSIGHT',
+    objectId: insight.id,
+    correlationId,
+  });
+
+  return insight;
+}

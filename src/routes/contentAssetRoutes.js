@@ -1,0 +1,488 @@
+import { Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope } from '../middleware/scope.js';
+import {
+  createContentPlanWithAI,
+  createContentRecord,
+  generatePlatformVariantsWithAI,
+  submitContentForApproval,
+  updateContentRecord,
+} from '../services/contentService.js';
+import {
+  completeStagedUpload,
+  createSignedUploadSession,
+  generateBrandVisualCardAsset,
+  readAssetFile,
+  saveUploadedCreativeAsset,
+  serializeAsset,
+  stageUploadBuffer,
+} from '../services/assetService.js';
+import { verifyAssetSignature } from '../utils/crypto.js';
+import { ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
+
+const router = Router();
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+
+// Signed, expiring URL download handler (no Bearer header required; HMAC-verified)
+export async function serveSignedAssetFile(req, res) {
+  const { tenant, expires, sig } = req.query;
+  if (!verifyAssetSignature(req.params.assetId, String(tenant || ''), expires, String(sig || ''))) {
+    throw new ForbiddenError('Signed asset URL is invalid or has expired.');
+  }
+  const { asset, buffer } = await readAssetFile({
+    assetId: req.params.assetId,
+    tenantId: String(tenant),
+  });
+  res.setHeader('Content-Type', asset.mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.send(buffer);
+}
+
+// Signed, expiring two-step upload staging handler (no Bearer header required; HMAC-verified)
+export async function stageSignedAssetUpload(req, res) {
+  const { tenant, brand, filename, expires, sig } = req.query;
+  const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+  if (!buffer.length) {
+    throw new ValidationError('Empty upload body.');
+  }
+  const staged = await stageUploadBuffer({
+    uploadId: req.params.uploadId,
+    tenantId: String(tenant || ''),
+    brandId: String(brand || ''),
+    filename: String(filename || 'asset.png'),
+    expires,
+    sig: String(sig || ''),
+    buffer,
+  });
+  res.json({ ...staged, staged: true });
+}
+
+router.use(authenticate);
+
+// ============================================================
+// CONTENT PLANS & CONTENT STUDIO ROUTES
+// ============================================================
+
+router.get('/brands/:brandId/content-plans', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const contentPlans = await prisma.contentPlan.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { createdAt: 'desc' },
+  });
+  res.json({ contentPlans });
+});
+
+router.post('/brands/:brandId/content-plans', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      objective: z.string().min(3),
+      platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).optional(),
+      cadencePerWeek: z.number().int().min(1).max(21).optional(),
+    })
+    .parse(req.body);
+
+  const contentPlan = await createContentPlanWithAI({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    objective: input.objective,
+    platforms: input.platforms?.length ? input.platforms : brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+    cadencePerWeek: input.cadencePerWeek || 3,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ contentPlan });
+});
+
+router.get('/brands/:brandId/content', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const items = await prisma.contentItem.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: { include: { variants: true } },
+      campaign: { select: { id: true, name: true } },
+    },
+    orderBy: { updatedAt: 'desc' },
+  });
+
+  const serialized = items.map((item) => ({
+    ...item,
+    assets: item.assets.map(serializeAsset),
+  }));
+
+  res.json({ contentItems: serialized });
+});
+
+router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      generateWithAi: z.boolean().optional(),
+      generateVisualCard: z.boolean().optional(),
+      campaignId: z.string().uuid().nullable().optional(),
+      contentType: z
+        .enum(['TEXT_POST', 'SINGLE_IMAGE', 'CAROUSEL', 'SHORT_VIDEO_SCRIPT', 'CAPTION_VARIANTS'])
+        .default('SINGLE_IMAGE'),
+      topic: z.string().min(2),
+      objective: z.string().optional(),
+      targetAudience: z.string().optional(),
+      platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).min(1),
+      scheduledFor: z.string().nullable().optional(),
+      coreCopy: z.string().optional(),
+      cta: z.string().optional(),
+      hashtags: z.array(z.string()).optional(),
+      creativeBrief: z.string().optional(),
+      platformVariants: z.array(z.any()).optional(),
+      submitForApproval: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  let versionPayload;
+  if (input.generateWithAi) {
+    versionPayload = await generatePlatformVariantsWithAI({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      topic: input.topic,
+      objective: input.objective || input.topic,
+      contentType: input.contentType,
+      platforms: input.platforms,
+      coreCopyDraft: input.coreCopy || '',
+    });
+  } else {
+    versionPayload = {
+      coreCopy: input.coreCopy || input.topic,
+      cta: input.cta || '',
+      hashtags: input.hashtags || [],
+      creativeBrief: input.creativeBrief || '',
+      platformVariants:
+        input.platformVariants ||
+        input.platforms.map((p) => ({
+          platform: p,
+          copy: input.coreCopy || input.topic,
+          cta: input.cta || '',
+          hashtags: input.hashtags || [],
+          formatTip: '',
+        })),
+      rationale: 'Created manually in Content Studio.',
+    };
+  }
+
+  const item = await createContentRecord({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    campaignId: input.campaignId || null,
+    contentType: input.contentType,
+    topic: input.topic,
+    objective: input.objective || input.topic,
+    targetAudience: input.targetAudience || null,
+    platforms: input.platforms,
+    scheduledFor: input.scheduledFor || null,
+    userId: req.auth.userId,
+    versionPayload,
+    submitForApproval: Boolean(input.submitForApproval),
+    correlationId: req.correlationId,
+  });
+
+  if (input.generateVisualCard) {
+    await generateBrandVisualCardAsset({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      contentItemId: item.id,
+      headline: input.topic,
+      subtext: versionPayload.cta || brand.positioning || '',
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+  }
+
+  const fresh = await prisma.contentItem.findUnique({
+    where: { id: item.id },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: { include: { variants: true } },
+      campaign: { select: { id: true, name: true } },
+    },
+  });
+
+  res.status(201).json({
+    contentItem: { ...fresh, assets: fresh.assets.map(serializeAsset) },
+  });
+});
+
+router.get('/content/:contentId', async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: { include: { variants: true } },
+      campaign: { select: { id: true, name: true } },
+    },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+  res.json({ contentItem: { ...item, assets: item.assets.map(serializeAsset) } });
+});
+
+router.patch('/content/:contentId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const { topic, objective, platforms, campaignId, scheduledFor, expectedVersion, ...versionPayload } = req.body;
+  const updated = await updateContentRecord({
+    tenantId: req.auth.tenantId,
+    contentId: req.params.contentId,
+    updates: { topic, objective, platforms, campaignId, scheduledFor },
+    versionPayload,
+    userId: req.auth.userId,
+    expectedVersion,
+    correlationId: req.correlationId,
+  });
+
+  res.json({ contentItem: { ...updated, assets: updated.assets.map(serializeAsset) } });
+});
+
+router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+
+  const platforms = req.body.platforms?.length ? req.body.platforms : item.platforms;
+  const generated = await generatePlatformVariantsWithAI({
+    tenantId: req.auth.tenantId,
+    businessId: item.businessId,
+    brandId: item.brandId,
+    topic: item.topic,
+    objective: item.objective,
+    contentType: item.contentType,
+    platforms,
+    coreCopyDraft: req.body.coreCopy || item.versions[0]?.coreCopy || '',
+  });
+
+  const updated = await updateContentRecord({
+    tenantId: req.auth.tenantId,
+    contentId: item.id,
+    updates: { platforms },
+    versionPayload: generated,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.json({ contentItem: { ...updated, assets: updated.assets.map(serializeAsset) } });
+});
+
+router.post('/content/:contentId/submit', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+
+  const result = await submitContentForApproval({
+    tenantId: req.auth.tenantId,
+    contentId: req.params.contentId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.get('/content/:contentId/export', async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+    include: {
+      versions: { orderBy: { version: 'desc' }, take: 1 },
+      assets: true,
+      brand: { select: { id: true, name: true } },
+    },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+  if (!['APPROVED', 'READY'].includes(item.status)) {
+    throw new ValidationError('Only APPROVED or READY content items can be exported as ready packages.');
+  }
+
+  const latest = item.versions[0];
+  res.json({
+    exportPackage: {
+      exportedAt: new Date().toISOString(),
+      publishingStatus: 'READY_FOR_MANUAL_PUBLISHING_NOT_PUBLISHED',
+      brand: item.brand.name,
+      topic: item.topic,
+      version: item.currentVersion,
+      platforms: item.platforms,
+      coreCopy: latest?.coreCopy,
+      platformVariants: latest?.platformVariants,
+      hashtags: latest?.hashtags,
+      cta: latest?.cta,
+      creativeBrief: latest?.creativeBrief,
+      assets: item.assets.map((a) => ({
+        id: a.id,
+        filename: a.originalFilename,
+        mimeType: a.mimeType,
+        signedUrl: serializeAsset(a).signedUrl,
+      })),
+    },
+  });
+});
+
+// ============================================================
+// CREATIVE ASSET ROUTES
+// ============================================================
+
+router.get('/brands/:brandId/assets', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const assets = await prisma.creativeAsset.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    include: { variants: true },
+    orderBy: { createdAt: 'desc' },
+  });
+  res.json({ assets: assets.map(serializeAsset) });
+});
+
+router.post('/assets/upload-url', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      filename: z.string().min(1),
+      mimeType: z.string().min(1),
+      sizeBytes: z.number().int().positive(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const session = createSignedUploadSession({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    filename: input.filename,
+    mimeType: input.mimeType,
+    sizeBytes: input.sizeBytes,
+  });
+  res.status(201).json(session);
+});
+
+router.post('/assets/complete-upload', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      uploadId: z.string().uuid(),
+      brandId: z.string().uuid(),
+      filename: z.string().min(1),
+      mimeType: z.string().min(1),
+      uploadToken: z.string().min(1),
+      contentItemId: z.string().uuid().nullable().optional(),
+      campaignId: z.string().uuid().nullable().optional(),
+      rightsNotes: z.string().optional(),
+      runAiAnalysis: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const asset = await completeStagedUpload({
+    uploadId: input.uploadId,
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    filename: input.filename,
+    mimeType: input.mimeType,
+    uploadToken: input.uploadToken,
+    contentItemId: input.contentItemId || null,
+    campaignId: input.campaignId || null,
+    rightsNotes: input.rightsNotes || '',
+    runAiAnalysis: input.runAiAnalysis ?? true,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.status(201).json({ asset });
+});
+
+router.post(
+  '/assets/upload',
+  requireRole('OWNER', 'ADMIN', 'OPERATOR'),
+  upload.single('file'),
+  async (req, res) => {
+    const { brandId, contentItemId, campaignId, rightsNotes, runAiAnalysis } = req.body;
+    if (!brandId) throw new ValidationError('brandId is required.');
+    const brand = await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId);
+
+    const asset = await saveUploadedCreativeAsset({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      contentItemId: contentItemId || null,
+      campaignId: campaignId || null,
+      file: req.file,
+      rightsNotes: rightsNotes || '',
+      runAiAnalysis: runAiAnalysis !== 'false',
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+
+    res.status(201).json({ asset });
+  }
+);
+
+router.post('/assets/generate-concept', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      contentItemId: z.string().uuid().nullable().optional(),
+      campaignId: z.string().uuid().nullable().optional(),
+      headline: z.string().min(2),
+      subtext: z.string().optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const asset = await generateBrandVisualCardAsset({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    contentItemId: input.contentItemId || null,
+    campaignId: input.campaignId || null,
+    headline: input.headline,
+    subtext: input.subtext || '',
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ asset });
+});
+
+router.post('/assets/:assetId/confirm-metadata', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const asset = await prisma.creativeAsset.findFirst({
+    where: { id: req.params.assetId, tenantId: req.auth.tenantId },
+  });
+  if (!asset) throw new NotFoundError('Asset not found.');
+  await assertBrandScope(req.auth.tenantId, asset.brandId, req.auth.userId);
+
+  const updated = await prisma.creativeAsset.update({
+    where: { id: asset.id },
+    data: {
+      aiMetadata: {
+        ...(asset.aiMetadata || {}),
+        ...req.body,
+        confirmed: true,
+        status: 'USER_CONFIRMED',
+      },
+    },
+  });
+
+  res.json({ asset: serializeAsset(updated) });
+});
+
+export default router;

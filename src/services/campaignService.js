@@ -1,0 +1,251 @@
+import { prisma } from '../config/db.js';
+import { createApprovalRequest } from './approvalService.js';
+import { recordAudit } from './auditService.js';
+import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
+
+export async function createCampaignRecord({
+  tenantId,
+  businessId,
+  brandId,
+  strategyId = null,
+  name,
+  sourceWorkflowId = null,
+  userId = null,
+  versionPayload,
+  submitForApproval = false,
+  correlationId = null,
+}) {
+  // Link to active brand strategy automatically if omitted
+  let resolvedStrategyId = strategyId;
+  if (!resolvedStrategyId) {
+    const activeStrat = await prisma.marketingStrategy.findFirst({
+      where: { tenantId, brandId, status: { in: ['ACTIVE', 'APPROVED'] } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (activeStrat) resolvedStrategyId = activeStrat.id;
+  }
+
+  const initialStatus = submitForApproval ? 'IN_REVIEW' : 'BRIEF_DRAFT';
+
+  const campaign = await prisma.$transaction(async (tx) => {
+    const created = await tx.campaign.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        strategyId: resolvedStrategyId,
+        name,
+        status: initialStatus,
+        currentVersion: 1,
+        sourceWorkflowId,
+        createdById: userId,
+      },
+    });
+
+    await tx.campaignVersion.create({
+      data: {
+        tenantId,
+        campaignId: created.id,
+        version: 1,
+        objective: versionPayload.objective || '',
+        audience: versionPayload.audience || '',
+        coreMessage: versionPayload.coreMessage || '',
+        offerCta: versionPayload.offerCta || '',
+        channels: versionPayload.channels || [],
+        startDate: versionPayload.startDate ? new Date(versionPayload.startDate) : null,
+        endDate: versionPayload.endDate ? new Date(versionPayload.endDate) : null,
+        optionalBudget: versionPayload.optionalBudget ?? null,
+        currency: versionPayload.currency || 'USD',
+        contentRequirements: versionPayload.contentRequirements || [],
+        milestones: versionPayload.milestones || [],
+        successMetrics: versionPayload.successMetrics || [],
+        dependencies: versionPayload.dependencies || [],
+        assumptions: versionPayload.assumptions || [],
+        risks: versionPayload.risks || [],
+        rationale: versionPayload.rationale || '',
+        evidenceRefs: versionPayload.evidenceRefs || [],
+        qualityChecks: versionPayload.qualityChecks || [],
+        status: initialStatus,
+        createdById: userId,
+      },
+    });
+
+    return tx.campaign.findUnique({
+      where: { id: created.id },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        strategy: { select: { id: true, title: true, status: true } },
+      },
+    });
+  });
+
+  if (submitForApproval) {
+    await createApprovalRequest({
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CAMPAIGN',
+      objectId: campaign.id,
+      objectVersion: 1,
+      title: `Campaign: ${campaign.name}`,
+      summary: versionPayload.objective || 'Review generated campaign brief.',
+      workflowId: sourceWorkflowId,
+      requestedById: userId,
+      correlationId,
+    });
+  }
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: userId,
+    action: 'CAMPAIGN_CREATED',
+    objectType: 'CAMPAIGN',
+    objectId: campaign.id,
+    objectVersion: 1,
+    correlationId,
+  });
+
+  return campaign;
+}
+
+export async function updateCampaignRecord({
+  tenantId,
+  campaignId,
+  name,
+  status,
+  versionPayload = {},
+  userId,
+  expectedVersion = null,
+  correlationId = null,
+}) {
+  const campaign = await prisma.campaign.findFirst({
+    where: { id: campaignId, tenantId },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  if (!campaign) throw new NotFoundError('Campaign not found.');
+  if (expectedVersion && campaign.currentVersion !== expectedVersion) {
+    throw new ConflictError('Campaign version changed concurrently.');
+  }
+
+  // Operational state transitions on an already approved campaign
+  if (status && Object.keys(versionPayload).length === 0 && !name) {
+    if (['IN_PREPARATION', 'READY', 'COMPLETED'].includes(status) && !['APPROVED', 'IN_PREPARATION', 'READY'].includes(campaign.status)) {
+      throw new ValidationError(`Campaign must be APPROVED before moving to ${status}.`);
+    }
+    const updatedState = await prisma.campaign.update({
+      where: { id: campaign.id },
+      data: { status },
+      include: { versions: { orderBy: { version: 'desc' } } },
+    });
+    await prisma.campaignVersion.updateMany({
+      where: { campaignId: campaign.id, version: campaign.currentVersion },
+      data: { status },
+    });
+    await recordAudit({
+      tenantId,
+      businessId: campaign.businessId,
+      brandId: campaign.brandId,
+      actorId: userId,
+      action: `CAMPAIGN_STATUS_${status}`,
+      objectType: 'CAMPAIGN',
+      objectId: campaign.id,
+      objectVersion: campaign.currentVersion,
+      correlationId,
+    });
+    return updatedState;
+  }
+
+  const latest = campaign.versions[0];
+  const needsNewVersion = !['IDEA', 'BRIEF_DRAFT', 'CHANGES_REQUESTED'].includes(campaign.status);
+  const targetVersion = needsNewVersion ? campaign.currentVersion + 1 : campaign.currentVersion;
+
+  const merged = {
+    objective: versionPayload.objective ?? latest?.objective ?? '',
+    audience: versionPayload.audience ?? latest?.audience ?? '',
+    coreMessage: versionPayload.coreMessage ?? latest?.coreMessage ?? '',
+    offerCta: versionPayload.offerCta ?? latest?.offerCta ?? '',
+    channels: versionPayload.channels ?? latest?.channels ?? [],
+    startDate: versionPayload.startDate ? new Date(versionPayload.startDate) : latest?.startDate ?? null,
+    endDate: versionPayload.endDate ? new Date(versionPayload.endDate) : latest?.endDate ?? null,
+    optionalBudget: versionPayload.optionalBudget !== undefined ? versionPayload.optionalBudget : latest?.optionalBudget ?? null,
+    currency: versionPayload.currency ?? latest?.currency ?? 'USD',
+    contentRequirements: versionPayload.contentRequirements ?? latest?.contentRequirements ?? [],
+    milestones: versionPayload.milestones ?? latest?.milestones ?? [],
+    successMetrics: versionPayload.successMetrics ?? latest?.successMetrics ?? [],
+    dependencies: versionPayload.dependencies ?? latest?.dependencies ?? [],
+    assumptions: versionPayload.assumptions ?? latest?.assumptions ?? [],
+    risks: versionPayload.risks ?? latest?.risks ?? [],
+    rationale: versionPayload.rationale ?? latest?.rationale ?? '',
+    evidenceRefs: versionPayload.evidenceRefs ?? latest?.evidenceRefs ?? [],
+    qualityChecks: versionPayload.qualityChecks ?? latest?.qualityChecks ?? [],
+  };
+
+  const updated = await prisma.$transaction(async (tx) => {
+    if (needsNewVersion) {
+      await tx.campaignVersion.create({
+        data: {
+          tenantId,
+          campaignId: campaign.id,
+          version: targetVersion,
+          ...merged,
+          status: 'BRIEF_DRAFT',
+          createdById: userId,
+        },
+      });
+    } else if (latest) {
+      await tx.campaignVersion.update({
+        where: { id: latest.id },
+        data: { ...merged, status: 'BRIEF_DRAFT' },
+      });
+    }
+
+    return tx.campaign.update({
+      where: { id: campaign.id },
+      data: {
+        name: name ?? campaign.name,
+        currentVersion: targetVersion,
+        status: 'BRIEF_DRAFT',
+      },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        strategy: { select: { id: true, title: true, status: true } },
+      },
+    });
+  });
+
+  return updated;
+}
+
+export async function submitCampaignForApproval({ tenantId, campaignId, userId, correlationId }) {
+  const campaign = await prisma.campaign.findFirst({
+    where: { id: campaignId, tenantId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  if (!campaign) throw new NotFoundError('Campaign not found.');
+
+  await prisma.$transaction([
+    prisma.campaign.update({ where: { id: campaign.id }, data: { status: 'IN_REVIEW' } }),
+    prisma.campaignVersion.updateMany({
+      where: { campaignId: campaign.id, version: campaign.currentVersion },
+      data: { status: 'IN_REVIEW' },
+    }),
+  ]);
+
+  const approval = await createApprovalRequest({
+    tenantId,
+    businessId: campaign.businessId,
+    brandId: campaign.brandId,
+    objectType: 'CAMPAIGN',
+    objectId: campaign.id,
+    objectVersion: campaign.currentVersion,
+    title: `Campaign: ${campaign.name}`,
+    summary: campaign.versions[0]?.objective || 'Campaign brief ready for human review.',
+    workflowId: campaign.sourceWorkflowId,
+    requestedById: userId,
+    correlationId,
+  });
+
+  return { campaignId: campaign.id, version: campaign.currentVersion, approval };
+}

@@ -1,0 +1,350 @@
+import { Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope, assertBusinessScope, assertDirectRecordScope } from '../middleware/scope.js';
+import {
+  confirmDocumentExtraction,
+  getBrandContextPackage,
+  ingestKnowledgeFile,
+  ingestKnowledgeUrl,
+  resolveFactConflict,
+  upsertBrainFact,
+} from '../services/brainService.js';
+import {
+  executePermittedResearch,
+  getOrCreateResearchPermission,
+  updateResearchPermission,
+} from '../services/researchService.js';
+import { NotFoundError, ValidationError } from '../utils/errors.js';
+
+const router = Router();
+router.use(authenticate);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+
+router.get('/brands/:brandId/brain', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const [ctx, documents, researchJobs] = await Promise.all([
+    getBrandContextPackage({ tenantId: req.auth.tenantId, businessId: brand.businessId, brandId: brand.id }),
+    prisma.knowledgeDocument.findMany({
+      where: {
+        tenantId: req.auth.tenantId,
+        businessId: brand.businessId,
+        OR: [{ brandId: brand.id }, ...(brand.shareBusinessFacts ? [{ brandId: null }] : [])],
+      },
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.researchJob.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      include: { findings: true },
+      orderBy: { createdAt: 'desc' },
+      take: 15,
+    }),
+  ]);
+
+  res.json({
+    ...ctx,
+    documents,
+    researchJobs,
+  });
+});
+
+router.post('/brain/facts', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      businessId: z.string().uuid(),
+      brandId: z.string().uuid().nullable().optional(),
+      scopeType: z.enum(['BUSINESS', 'BRAND']).default('BRAND'),
+      category: z
+        .enum(['PROFILE', 'PRODUCT', 'AUDIENCE', 'TONE', 'GUIDELINES', 'CLAIM', 'OFFER', 'COMPETITOR', 'OBJECTIVE', 'OTHER'])
+        .default('PROFILE'),
+      key: z.string().min(2),
+      title: z.string().min(2),
+      value: z.string().min(1),
+      provenance: z
+        .enum(['USER_CONFIRMED', 'SOURCE_VERIFIED', 'AI_INFERRED', 'AI_GENERATED', 'PENDING_CONFIRMATION'])
+        .default('USER_CONFIRMED'),
+      sourceType: z.enum(['MANUAL', 'DOCUMENT', 'URL', 'CONVERSATION', 'RESEARCH']).default('MANUAL'),
+      sourceRef: z.string().optional(),
+      sourceUrl: z.string().optional(),
+      forceOverwrite: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  await assertBusinessScope(req.auth.tenantId, input.businessId);
+  if (input.brandId) {
+    const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+    if (brand.businessId !== input.businessId) {
+      throw new ValidationError('Brand does not belong to specified businessId.');
+    }
+  }
+
+  const result = await upsertBrainFact({
+    ...input,
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json(result);
+});
+
+router.patch('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const fact = await prisma.brainFact.findFirst({
+    where: { id: req.params.factId, tenantId: req.auth.tenantId },
+  });
+  if (!fact) throw new NotFoundError('Brain fact not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: fact.businessId,
+    brandId: fact.brandId,
+  });
+
+  const input = z
+    .object({
+      title: z.string().min(2).optional(),
+      value: z.string().min(1).optional(),
+      category: z
+        .enum(['PROFILE', 'PRODUCT', 'AUDIENCE', 'TONE', 'GUIDELINES', 'CLAIM', 'OFFER', 'COMPETITOR', 'OBJECTIVE', 'OTHER'])
+        .optional(),
+      provenance: z
+        .enum(['USER_CONFIRMED', 'SOURCE_VERIFIED', 'AI_INFERRED', 'AI_GENERATED', 'PENDING_CONFIRMATION', 'SUPERSEDED'])
+        .optional(),
+    })
+    .parse(req.body);
+
+  await prisma.brainFactVersion.create({
+    data: {
+      tenantId: req.auth.tenantId,
+      factId: fact.id,
+      version: fact.version,
+      value: fact.value,
+      provenance: fact.provenance,
+      sourceRef: fact.sourceRef,
+      changedById: req.auth.userId,
+      changeReason: 'Direct user update',
+    },
+  });
+
+  const updated = await prisma.brainFact.update({
+    where: { id: fact.id },
+    data: {
+      ...input,
+      version: fact.version + 1,
+      confirmedById: input.provenance === 'USER_CONFIRMED' ? req.auth.userId : fact.confirmedById,
+      confirmedAt: input.provenance === 'USER_CONFIRMED' ? new Date() : fact.confirmedAt,
+    },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+
+  res.json({ fact: updated });
+});
+
+router.get('/brain/facts/:factId/versions', async (req, res) => {
+  const fact = await prisma.brainFact.findFirst({
+    where: { id: req.params.factId, tenantId: req.auth.tenantId },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  if (!fact) throw new NotFoundError('Brain fact not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: fact.businessId,
+    brandId: fact.brandId,
+  });
+  res.json({ fact });
+});
+
+router.post('/brain/facts/:factId/resolve-conflict', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existingFact = await prisma.brainFact.findFirst({
+    where: { id: req.params.factId, tenantId: req.auth.tenantId },
+  });
+  if (!existingFact) throw new NotFoundError('Brain fact not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: existingFact.businessId,
+    brandId: existingFact.brandId,
+  });
+  const input = z
+    .object({
+      resolution: z.enum(['KEEP_EXISTING', 'ACCEPT_NEW', 'EDIT']),
+      editedValue: z.string().optional(),
+    })
+    .parse(req.body);
+
+  const fact = await resolveFactConflict({
+    tenantId: req.auth.tenantId,
+    factId: req.params.factId,
+    resolution: input.resolution,
+    editedValue: input.editedValue,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.json({ fact });
+});
+
+router.post(
+  '/knowledge/documents',
+  requireRole('OWNER', 'ADMIN', 'OPERATOR'),
+  upload.single('file'),
+  async (req, res) => {
+    const businessId = req.body.businessId;
+    const brandId = req.body.brandId || null;
+    if (!businessId) throw new ValidationError('businessId is required.');
+    await assertBusinessScope(req.auth.tenantId, businessId);
+    if (brandId) {
+      const brand = await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId);
+      if (brand.businessId !== businessId) {
+        throw new ValidationError('Brand does not belong to specified businessId.');
+      }
+    }
+
+    if (req.file) {
+      const doc = await ingestKnowledgeFile({
+        tenantId: req.auth.tenantId,
+        businessId,
+        brandId,
+        file: req.file,
+        title: req.body.title,
+        userId: req.auth.userId,
+        correlationId: req.correlationId,
+      });
+      return res.status(201).json({ document: doc });
+    }
+
+    if (req.body.url) {
+      const doc = await ingestKnowledgeUrl({
+        tenantId: req.auth.tenantId,
+        businessId,
+        brandId,
+        url: req.body.url,
+        title: req.body.title,
+        userId: req.auth.userId,
+        correlationId: req.correlationId,
+      });
+      return res.status(201).json({ document: doc });
+    }
+
+    throw new ValidationError('Provide either a file upload or a reference URL.');
+  }
+);
+
+router.get('/knowledge/documents/:documentId', async (req, res) => {
+  const doc = await prisma.knowledgeDocument.findFirst({
+    where: { id: req.params.documentId, tenantId: req.auth.tenantId },
+  });
+  if (!doc) throw new NotFoundError('Knowledge document not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: doc.businessId,
+    brandId: doc.brandId,
+  });
+  res.json({ document: doc });
+});
+
+router.post('/knowledge/documents/:documentId/confirm-extraction', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existingDoc = await prisma.knowledgeDocument.findFirst({
+    where: { id: req.params.documentId, tenantId: req.auth.tenantId },
+  });
+  if (!existingDoc) throw new NotFoundError('Knowledge document not found.');
+  await assertDirectRecordScope({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    businessId: existingDoc.businessId,
+    brandId: existingDoc.brandId,
+  });
+  const input = z
+    .object({
+      approvedFacts: z.array(
+        z.object({
+          scopeType: z.enum(['BUSINESS', 'BRAND']).optional(),
+          category: z
+            .enum(['PROFILE', 'PRODUCT', 'AUDIENCE', 'TONE', 'GUIDELINES', 'CLAIM', 'OFFER', 'COMPETITOR', 'OBJECTIVE', 'OTHER'])
+            .optional(),
+          key: z.string().min(1),
+          title: z.string().min(1),
+          value: z.string().min(1),
+          confidence: z.number().optional(),
+          forceOverwrite: z.boolean().optional(),
+        })
+      ),
+    })
+    .parse(req.body);
+
+  const result = await confirmDocumentExtraction({
+    tenantId: req.auth.tenantId,
+    documentId: req.params.documentId,
+    approvedFacts: input.approvedFacts,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.json(result);
+});
+
+router.get('/brands/:brandId/research-permissions', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const permissions = await getOrCreateResearchPermission({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+  });
+  res.json({ permissions });
+});
+
+router.patch('/brands/:brandId/research-permissions', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const updates = z
+    .object({
+      generalWeb: z.boolean().optional(),
+      marketIndustry: z.boolean().optional(),
+      competitorResearch: z.boolean().optional(),
+      audienceTrends: z.boolean().optional(),
+      specifiedWebsitesOnly: z.boolean().optional(),
+      allowedDomains: z.array(z.string()).optional(),
+      connectedSocialData: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  const permissions = await updateResearchPermission({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    updates,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.json({ permissions });
+});
+
+router.post('/brands/:brandId/research-jobs', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      category: z.enum(['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND', 'SPECIFIED_SITES', 'SOCIAL_DATA']),
+      question: z.string().min(4),
+      targetUrls: z.array(z.string()).optional(),
+    })
+    .parse(req.body);
+
+  const result = await executePermittedResearch({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    category: input.category,
+    question: input.question,
+    targetUrls: input.targetUrls || [],
+    brandContextSummary: `${brand.name}: ${brand.description || ''}`,
+    correlationId: req.correlationId,
+  });
+
+  res.status(result.allowed ? 201 : 200).json(result);
+});
+
+export default router;

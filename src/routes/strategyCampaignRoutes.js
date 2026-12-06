@@ -1,0 +1,300 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope } from '../middleware/scope.js';
+import { getBrandContextPackage } from '../services/brainService.js';
+import { createAndStartWorkflow } from '../services/workflowEngine.js';
+import {
+  activateApprovedStrategy,
+  createStrategyRecord,
+  submitStrategyForApproval,
+  updateStrategyRecord,
+} from '../services/strategyService.js';
+import {
+  createCampaignRecord,
+  submitCampaignForApproval,
+  updateCampaignRecord,
+} from '../services/campaignService.js';
+import { NotFoundError } from '../utils/errors.js';
+
+const router = Router();
+router.use(authenticate);
+
+// ============================================================
+// MARKETING STRATEGY ROUTES
+// ============================================================
+
+router.get('/brands/:brandId/strategies', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const strategies = await prisma.marketingStrategy.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    include: { versions: { orderBy: { version: 'desc' } } },
+    orderBy: { updatedAt: 'desc' },
+  });
+  res.json({ strategies });
+});
+
+router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      generateWithAi: z.boolean().optional(),
+      objective: z.string().optional(),
+      title: z.string().optional(),
+      executiveSummary: z.string().optional(),
+      positioning: z.string().optional(),
+      valueProposition: z.string().optional(),
+      objectives: z.array(z.string()).optional(),
+      contentPillars: z.array(z.string()).optional(),
+      submitForApproval: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  if (input.generateWithAi) {
+    const ctx = await getBrandContextPackage({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+    });
+    const objective = input.objective || `Develop comprehensive marketing strategy for ${brand.name}`;
+    const workflow = await createAndStartWorkflow({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      title: `Marketing Strategy: ${brand.name}`,
+      objective,
+      intent: 'STRATEGY',
+      taskDefinitions: [
+        {
+          weight: 35,
+          assignedCapability: 'research_agent',
+          skillCode: 'market_research_synthesis',
+          objective: `Research market and audience context for ${brand.name}`,
+          contextPackage: { ...ctx, researchCategory: 'MARKET_INDUSTRY' },
+        },
+        {
+          weight: 65,
+          assignedCapability: 'marketing_strategist',
+          skillCode: 'positioning_and_messaging',
+          objective,
+          contextPackage: ctx,
+          dependencies: ['research_agent'],
+        },
+      ],
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+
+    return res.status(202).json({ workflow, message: 'Strategy generation workflow started.' });
+  }
+
+  const strategy = await createStrategyRecord({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    title: input.title || `${brand.name} Strategy Draft`,
+    userId: req.auth.userId,
+    versionPayload: {
+      executiveSummary: input.executiveSummary || '',
+      positioning: input.positioning || brand.positioning || '',
+      valueProposition: input.valueProposition || '',
+      objectives: input.objectives || [],
+      contentPillars: input.contentPillars || [],
+      rationale: 'Created manually by workspace operator.',
+    },
+    submitForApproval: Boolean(input.submitForApproval),
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ strategy });
+});
+
+router.patch('/strategies/:strategyId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.marketingStrategy.findFirst({
+    where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Marketing strategy not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const { title, expectedVersion, ...versionPayload } = req.body;
+  const strategy = await updateStrategyRecord({
+    tenantId: req.auth.tenantId,
+    strategyId: req.params.strategyId,
+    title,
+    versionPayload,
+    userId: req.auth.userId,
+    expectedVersion,
+    correlationId: req.correlationId,
+  });
+  res.json({ strategy });
+});
+
+router.post('/strategies/:strategyId/submit', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.marketingStrategy.findFirst({
+    where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Marketing strategy not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const result = await submitStrategyForApproval({
+    tenantId: req.auth.tenantId,
+    strategyId: req.params.strategyId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/strategies/:strategyId/activate', requireRole('OWNER', 'ADMIN', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.marketingStrategy.findFirst({
+    where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Marketing strategy not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const strategy = await activateApprovedStrategy({
+    tenantId: req.auth.tenantId,
+    strategyId: req.params.strategyId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ strategy });
+});
+
+// ============================================================
+// CAMPAIGN ROUTES
+// ============================================================
+
+router.get('/brands/:brandId/campaigns', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const campaigns = await prisma.campaign.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      strategy: { select: { id: true, title: true, status: true } },
+      _count: { select: { contentItems: true } },
+    },
+    orderBy: { updatedAt: 'desc' },
+  });
+  res.json({ campaigns });
+});
+
+router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      generateWithAi: z.boolean().optional(),
+      strategyId: z.string().uuid().nullable().optional(),
+      name: z.string().optional(),
+      objective: z.string().min(2),
+      audience: z.string().optional(),
+      coreMessage: z.string().optional(),
+      offerCta: z.string().optional(),
+      channels: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).optional(),
+      optionalBudget: z.number().nullable().optional(),
+      startDate: z.string().nullable().optional(),
+      endDate: z.string().nullable().optional(),
+      submitForApproval: z.boolean().optional(),
+    })
+    .parse(req.body);
+
+  if (input.generateWithAi) {
+    const ctx = await getBrandContextPackage({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+    });
+    const workflow = await createAndStartWorkflow({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      title: `Campaign Plan: ${input.name || input.objective.slice(0, 50)}`,
+      objective: input.objective,
+      intent: 'CAMPAIGN',
+      taskDefinitions: [
+        {
+          weight: 60,
+          assignedCapability: 'campaign_planner',
+          skillCode: 'campaign_brief_generation',
+          objective: input.objective,
+          contextPackage: { ...ctx, platforms: input.channels || brand.preferredChannels },
+        },
+        {
+          weight: 40,
+          assignedCapability: 'content_creator',
+          skillCode: 'platform_adaptation',
+          objective: `Create launch post batch for campaign: ${input.objective}`,
+          contextPackage: { ...ctx, platforms: input.channels || brand.preferredChannels },
+          dependencies: ['campaign_planner'],
+        },
+      ],
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+    return res.status(202).json({ workflow, message: 'Campaign planning workflow started.' });
+  }
+
+  const campaign = await createCampaignRecord({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    strategyId: input.strategyId || null,
+    name: input.name || `${brand.name} Campaign`,
+    userId: req.auth.userId,
+    versionPayload: {
+      objective: input.objective,
+      audience: input.audience || (brand.targetAudience || ['Core audience']).join(', '),
+      coreMessage: input.coreMessage || brand.positioning || '',
+      offerCta: input.offerCta || 'Learn more',
+      channels: input.channels || ['LINKEDIN', 'INSTAGRAM'],
+      optionalBudget: input.optionalBudget ?? null,
+      startDate: input.startDate || null,
+      endDate: input.endDate || null,
+      rationale: 'Created by operator in Campaigns workspace.',
+    },
+    submitForApproval: Boolean(input.submitForApproval),
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ campaign });
+});
+
+router.patch('/campaigns/:campaignId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.campaign.findFirst({
+    where: { id: req.params.campaignId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Campaign not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const { name, status, expectedVersion, ...versionPayload } = req.body;
+  const campaign = await updateCampaignRecord({
+    tenantId: req.auth.tenantId,
+    campaignId: req.params.campaignId,
+    name,
+    status,
+    versionPayload,
+    userId: req.auth.userId,
+    expectedVersion,
+    correlationId: req.correlationId,
+  });
+  res.json({ campaign });
+});
+
+router.post('/campaigns/:campaignId/submit', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.campaign.findFirst({
+    where: { id: req.params.campaignId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Campaign not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const result = await submitCampaignForApproval({
+    tenantId: req.auth.tenantId,
+    campaignId: req.params.campaignId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+export default router;

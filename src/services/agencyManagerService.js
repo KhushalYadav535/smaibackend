@@ -1,0 +1,675 @@
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { generateStructured, generateText } from './llmGateway.js';
+import { getBrandContextPackage } from './brainService.js';
+import { createAndStartWorkflow } from './workflowEngine.js';
+
+const IntentAnalysisSchema = z.object({
+  intent: z.enum([
+    'GENERAL_QUESTION',
+    'PROFILE_UPDATE',
+    'RESEARCH',
+    'STRATEGY',
+    'CAMPAIGN',
+    'CONTENT_PLAN',
+    'POST_GENERATION',
+    'CREATIVE',
+    'PERFORMANCE_ANALYSIS',
+    'AD_SIMULATION',
+    'ACTIVITY_STATUS',
+  ]),
+  riskClass: z.enum([
+    'INFORMATIONAL',
+    'INTERNAL_DRAFT',
+    'RECOMMENDATION',
+    'MATERIAL_RECORD_CHANGE',
+    'EXTERNAL_ACTION',
+  ]),
+  needsClarification: z.boolean(),
+  clarificationQuestion: z
+    .object({
+      field: z.string(),
+      question: z.string(),
+      whyItMatters: z.string(),
+      required: z.boolean(),
+      suggestedOptions: z.array(z.string()),
+    })
+    .nullable(),
+  extractedParams: z
+    .object({
+      objective: z.string().nullable().optional(),
+      topic: z.string().nullable().optional(),
+      platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).nullable().optional(),
+      channel: z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']).nullable().optional(),
+      budget: z.number().nullable().optional(),
+      durationDays: z.number().nullable().optional(),
+      researchCategory: z
+        .enum(['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND', 'SPECIFIED_SITES', 'SOCIAL_DATA'])
+        .nullable()
+        .optional(),
+      targetUrls: z.array(z.string()).nullable().optional(),
+    })
+    .default({}),
+});
+
+function heuristicIntentClassification(messageText, ctx, pendingClarification) {
+  const lower = messageText.toLowerCase();
+
+  // If answering a pending clarification question, preserve original intent and merge answer!
+  if (pendingClarification) {
+    const platforms = [];
+    if (lower.includes('linkedin')) platforms.push('LINKEDIN');
+    if (lower.includes('instagram') || lower.includes('ig')) platforms.push('INSTAGRAM');
+    if (lower.includes('facebook') || lower.includes('fb')) platforms.push('FACEBOOK');
+    if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
+
+    const budgetMatch = lower.match(/\$?\s*(\d{2,7})/);
+    return {
+      intent: pendingClarification.originalIntent || 'STRATEGY',
+      riskClass: 'MATERIAL_RECORD_CHANGE',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        topic: messageText,
+        platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+        budget: budgetMatch ? Number(budgetMatch[1]) : 1500,
+        durationDays: 30,
+      },
+    };
+  }
+
+  // Detect vague requests needing focused progressive discovery
+  const wordCount = messageText.trim().split(/\s+/).length;
+  if (lower.includes('strategy') || lower.includes('marketing plan')) {
+    if (wordCount <= 4 && (!ctx.brand.targetAudience || ctx.brand.targetAudience.length === 0)) {
+      return {
+        intent: 'STRATEGY',
+        riskClass: 'MATERIAL_RECORD_CHANGE',
+        needsClarification: true,
+        clarificationQuestion: {
+          field: 'objective',
+          question: `What is your primary goal for ${ctx.brand.name}'s marketing strategy over the next 90 days?`,
+          whyItMatters: 'Aligns positioning, channel priorities, and KPIs around a single measurable business outcome.',
+          required: true,
+          suggestedOptions: ['Generate qualified B2B/customer leads', 'Launch a new product or offer', 'Build brand awareness and organic audience'],
+        },
+        extractedParams: {},
+      };
+    }
+    return {
+      intent: 'STRATEGY',
+      riskClass: 'MATERIAL_RECORD_CHANGE',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  if (lower.includes('ad') && (lower.includes('budget') || lower.includes('simulat') || lower.includes('cost') || lower.includes('spend'))) {
+    const budgetMatch = lower.match(/\$?\s*(\d{2,7})/);
+    if (!budgetMatch && wordCount < 7) {
+      return {
+        intent: 'AD_SIMULATION',
+        riskClass: 'RECOMMENDATION',
+        needsClarification: true,
+        clarificationQuestion: {
+          field: 'budget',
+          question: 'What total test budget (in USD) and duration would you like to simulate?',
+          whyItMatters: 'Required to compute estimated impressions, clicks, CPC, and illustrative CPL ranges.',
+          required: true,
+          suggestedOptions: ['$1,000 over 30 days', '$2,500 over 30 days', '$5,000 over 60 days'],
+        },
+        extractedParams: {},
+      };
+    }
+    return {
+      intent: 'AD_SIMULATION',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        channel: lower.includes('linkedin')
+          ? 'LINKEDIN_ADS'
+          : lower.includes('google')
+          ? 'GOOGLE_ADS'
+          : lower.includes('meta') || lower.includes('facebook') || lower.includes('instagram')
+          ? 'META_ADS'
+          : 'MULTI_CHANNEL',
+        budget: budgetMatch ? Number(budgetMatch[1]) : 1500,
+        durationDays: 30,
+      },
+    };
+  }
+
+  if (lower.includes('campaign') || lower.includes('launch')) {
+    return {
+      intent: 'CAMPAIGN',
+      riskClass: 'MATERIAL_RECORD_CHANGE',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  if (lower.includes('performance') || lower.includes('metric') || lower.includes('analytic') || lower.includes('insight') || lower.includes('roi report')) {
+    return {
+      intent: 'PERFORMANCE_ANALYSIS',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        durationDays: 30,
+      },
+    };
+  }
+
+  if (lower.includes('content plan') || lower.includes('content calendar') || lower.includes('pillar plan') || lower.includes('editorial calendar')) {
+    const platforms = [];
+    if (lower.includes('linkedin')) platforms.push('LINKEDIN');
+    if (lower.includes('instagram')) platforms.push('INSTAGRAM');
+    if (lower.includes('facebook')) platforms.push('FACEBOOK');
+    if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
+    return {
+      intent: 'CONTENT_PLAN',
+      riskClass: 'INTERNAL_DRAFT',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        topic: messageText,
+        platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+      },
+    };
+  }
+
+  if (lower.includes('post') || lower.includes('content') || lower.includes('caption') || lower.includes('linkedin') || lower.includes('instagram') || lower.includes('tweet')) {
+    const platforms = [];
+    if (lower.includes('linkedin')) platforms.push('LINKEDIN');
+    if (lower.includes('instagram')) platforms.push('INSTAGRAM');
+    if (lower.includes('facebook')) platforms.push('FACEBOOK');
+    if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
+
+    if (wordCount <= 3 && platforms.length === 0) {
+      return {
+        intent: 'POST_GENERATION',
+        riskClass: 'INTERNAL_DRAFT',
+        needsClarification: true,
+        clarificationQuestion: {
+          field: 'topic_and_platforms',
+          question: 'Which topic or offer should this post highlight, and which platforms should we adapt it for?',
+          whyItMatters: 'Platform character limits and visual direction differ substantially across LinkedIn, Instagram, Facebook, and X.',
+          required: true,
+          suggestedOptions: ['Product launch on LinkedIn & X', 'Customer story on Instagram & Facebook', 'Educational tip across LinkedIn & Instagram'],
+        },
+        extractedParams: {},
+      };
+    }
+
+    return {
+      intent: 'POST_GENERATION',
+      riskClass: 'INTERNAL_DRAFT',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        topic: messageText,
+        platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+      },
+    };
+  }
+
+  if (lower.includes('competitor') || lower.includes('research') || lower.includes('market')) {
+    return {
+      intent: 'RESEARCH',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        researchCategory: lower.includes('competitor') ? 'COMPETITOR' : lower.includes('audience') || lower.includes('trend') ? 'AUDIENCE_TREND' : 'MARKET_INDUSTRY',
+      },
+    };
+  }
+
+  if (lower.includes('status') || lower.includes('progress') || lower.includes('pending') || lower.includes('activity')) {
+    return {
+      intent: 'ACTIVITY_STATUS',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {},
+    };
+  }
+
+  return {
+    intent: 'GENERAL_QUESTION',
+    riskClass: 'INFORMATIONAL',
+    needsClarification: false,
+    clarificationQuestion: null,
+    extractedParams: {},
+  };
+}
+
+/**
+ * Agency Manager request lifecycle (v2.0 Section 7.3):
+ * Resolve scope -> Retrieve Brand Brain -> Classify Intent & Risk -> Progressive Discovery -> Durable Workflow Creation
+ */
+export async function handleAgencyConversationMessage({
+  tenantId,
+  conversationId,
+  userId,
+  messageText,
+  attachmentIds = [],
+  skipClarification = false,
+  idempotencyKey = null,
+  correlationId = null,
+}) {
+  const conversation = await prisma.conversation.findFirst({
+    where: { id: conversationId, tenantId },
+    include: {
+      messages: { orderBy: { createdAt: 'desc' }, take: 8 },
+    },
+  });
+  if (!conversation) {
+    throw new Error('Conversation not found in active tenant scope.');
+  }
+
+  const ctx = await getBrandContextPackage({
+    tenantId,
+    businessId: conversation.businessId,
+    brandId: conversation.brandId,
+  });
+
+  // Hydrate referenced creative assets / knowledge documents strictly within tenant + brand scope
+  const hydratedAssets = attachmentIds?.length
+    ? await prisma.creativeAsset.findMany({
+        where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
+        select: { id: true, originalFilename: true, mimeType: true, rightsNotes: true, aiMetadata: true },
+      })
+    : [];
+  const hydratedDocs = attachmentIds?.length
+    ? await prisma.knowledgeDocument.findMany({
+        where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
+        select: { id: true, title: true, originalFilename: true, mimeType: true, extractedText: true },
+      })
+    : [];
+
+  for (const a of hydratedAssets) {
+    await prisma.conversationAttachment.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        attachmentType: 'CREATIVE_ASSET',
+        targetId: a.id,
+        filename: a.originalFilename,
+        mimeType: a.mimeType,
+      },
+    });
+  }
+  for (const d of hydratedDocs) {
+    await prisma.conversationAttachment.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        attachmentType: 'KNOWLEDGE_DOCUMENT',
+        targetId: d.id,
+        filename: d.originalFilename || d.title,
+        mimeType: d.mimeType || 'text/plain',
+      },
+    });
+  }
+
+  // 1. Persist incoming user message
+  const userMessage = await prisma.conversationMessage.create({
+    data: {
+      tenantId,
+      conversationId: conversation.id,
+      role: 'USER',
+      content: messageText,
+      attachmentIds: [
+        ...hydratedAssets.map((a) => a.id),
+        ...hydratedDocs.map((d) => d.id),
+      ],
+      structuredPayload:
+        hydratedAssets.length || hydratedDocs.length
+          ? {
+              attachedAssets: hydratedAssets,
+              attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title })),
+            }
+          : undefined,
+      correlationId,
+    },
+  });
+
+  // 2. Classify intent, risk, and whether material clarification is needed
+  const pendingClarification = conversation.pendingClarification;
+  const systemPrompt = `You are the Agency Manager, the central orchestrator of an AI digital marketing agency for brand "${ctx.brand.name}".
+Analyze the user's message alongside confirmed Brand Brain facts and any pending clarification state.
+RULES (Progressive Discovery v2.0 Section 4.3):
+- Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
+- If the user provided enough context OR is answering a pending clarification question, set needsClarification: false and extract parameters cleanly.
+- Never ask for facts already confirmed in Brand Brain.`;
+
+  const userPrompt = JSON.stringify({
+    messageText,
+    pendingClarification,
+    skipClarification,
+    brandName: ctx.brand.name,
+    brandPreferredChannels: ctx.brand.preferredChannels,
+    brandAudience: ctx.brand.targetAudience,
+    confirmedBrainFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
+    hasActiveStrategy: Boolean(ctx.activeStrategy),
+    attachedAssets: hydratedAssets.map((a) => ({ id: a.id, filename: a.originalFilename, rightsNotes: a.rightsNotes })),
+    attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title, excerpt: (d.extractedText || '').slice(0, 600) })),
+    recentHistory: conversation.messages.slice(0, 4).reverse().map((m) => ({ role: m.role, content: m.content.slice(0, 200) })),
+  });
+
+  const analysisRes = await generateStructured({
+    capability: 'classification',
+    systemPrompt,
+    userPrompt,
+    schema: IntentAnalysisSchema,
+    temperature: 0.1,
+    offlineFallback: () => heuristicIntentClassification(messageText, ctx, pendingClarification),
+  });
+
+  let analysis = analysisRes.data;
+  if (skipClarification && analysis.needsClarification) {
+    analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
+  }
+
+  // Handle pending clarification flow cleanly
+  if (analysis.needsClarification && analysis.clarificationQuestion) {
+    const clarPayload = {
+      ...analysis.clarificationQuestion,
+      originalIntent: analysis.intent,
+      originalRequest: messageText,
+    };
+
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { pendingClarification: clarPayload },
+    });
+
+    const assistantMsg = await prisma.conversationMessage.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        role: 'AGENCY_MANAGER',
+        content: analysis.clarificationQuestion.question,
+        intent: analysis.intent,
+        riskClass: analysis.riskClass,
+        structuredPayload: {
+          type: 'CLARIFICATION_CARD',
+          clarification: clarPayload,
+        },
+        correlationId,
+      },
+    });
+
+    return { userMessage, assistantMessage: assistantMsg, workflow: null };
+  }
+
+  // Clear pending clarification if resolved
+  if (pendingClarification) {
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { pendingClarification: null },
+    });
+  }
+
+  const effectiveObjective =
+    pendingClarification?.originalRequest
+      ? `${pendingClarification.originalRequest} — User details: ${messageText}`
+      : analysis.extractedParams?.objective || messageText;
+  const effectiveIntent = pendingClarification?.originalIntent || analysis.intent;
+
+  // 3. Handle immediate informational / status queries directly
+  if (effectiveIntent === 'ACTIVITY_STATUS') {
+    const [workflows, pendingApprovals] = await Promise.all([
+      prisma.workflow.findMany({
+        where: { tenantId, brandId: conversation.brandId },
+        orderBy: { updatedAt: 'desc' },
+        take: 5,
+      }),
+      prisma.approval.findMany({
+        where: { tenantId, brandId: conversation.brandId, status: 'PENDING' },
+        take: 5,
+      }),
+    ]);
+
+    const statusLines =
+      workflows.length > 0
+        ? workflows.map((w) => `• **${w.title}** — \`${w.status}\` (${w.progressPct}%)`).join('\n')
+        : 'No workflows have run yet for this brand.';
+
+    const assistantMsg = await prisma.conversationMessage.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        role: 'AGENCY_MANAGER',
+        content: `Here is the live agency status for **${ctx.brand.name}**:\n\n${statusLines}\n\nPending human approvals: **${pendingApprovals.length}**.`,
+        intent: 'ACTIVITY_STATUS',
+        riskClass: 'INFORMATIONAL',
+        structuredPayload: {
+          type: 'STATUS_SUMMARY',
+          workflows,
+          pendingApprovalsCount: pendingApprovals.length,
+          links: [{ label: 'Open Agency Activities', path: '/activities' }],
+        },
+        correlationId,
+      },
+    });
+    return { userMessage, assistantMessage: assistantMsg, workflow: null };
+  }
+
+  if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE') {
+    const textRes = await generateText({
+      capability: 'default',
+      systemPrompt: `You are the Agency Manager for brand "${ctx.brand.name}". Answer clearly, concisely, and helpfully for a business owner without marketing jargon. Always stay grounded in confirmed facts (${JSON.stringify(
+        ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`)
+      )}). Never invent metrics or fake claims.`,
+      userPrompt: messageText,
+      offlineFallback: () =>
+        `For **${ctx.brand.name}**, I have ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
+          ctx.activeStrategy ? ` and an active strategy ("${ctx.activeStrategy.title}")` : ''
+        }. Tell me whenever you'd like me to:\n1. Generate a marketing strategy\n2. Plan a campaign brief\n3. Draft multi-platform posts\n4. Simulate advertising costs across Meta, Google, or LinkedIn.`,
+    });
+
+    const assistantMsg = await prisma.conversationMessage.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        role: 'AGENCY_MANAGER',
+        content: textRes.text,
+        intent: effectiveIntent,
+        riskClass: 'INFORMATIONAL',
+        correlationId,
+      },
+    });
+    return { userMessage, assistantMessage: assistantMsg, workflow: null };
+  }
+
+  // 4. Build durable multi-step task plan for operational marketing intents
+  const boundedContext = {
+    brand: ctx.brand,
+    business: ctx.business,
+    confirmedFacts: ctx.confirmedFacts,
+    activeStrategy: ctx.activeStrategy,
+    attachedAssets: hydratedAssets,
+    attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title, excerpt: (d.extractedText || '').slice(0, 1200) })),
+    platforms: analysis.extractedParams?.platforms || ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+    topic: analysis.extractedParams?.topic || effectiveObjective,
+    channel: analysis.extractedParams?.channel || 'MULTI_CHANNEL',
+    budget: analysis.extractedParams?.budget || 1500,
+    durationDays: analysis.extractedParams?.durationDays || 30,
+    researchCategory: analysis.extractedParams?.researchCategory || 'MARKET_INDUSTRY',
+    targetUrls: analysis.extractedParams?.targetUrls || [],
+  };
+
+  let workflowTitle = '';
+  let taskDefinitions = [];
+
+  if (effectiveIntent === 'RESEARCH') {
+    workflowTitle = `Research: ${effectiveObjective.slice(0, 60)}`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'research_agent',
+        skillCode: 'market_research_synthesis',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+    ];
+  } else if (effectiveIntent === 'STRATEGY') {
+    workflowTitle = `Marketing Strategy: ${ctx.brand.name}`;
+    taskDefinitions = [
+      {
+        weight: 35,
+        assignedCapability: 'research_agent',
+        skillCode: 'market_research_synthesis',
+        objective: `Gather market & audience insights for ${ctx.brand.name}: ${effectiveObjective}`,
+        contextPackage: { ...boundedContext, researchCategory: 'MARKET_INDUSTRY' },
+      },
+      {
+        weight: 65,
+        assignedCapability: 'marketing_strategist',
+        skillCode: 'positioning_and_messaging',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+        dependencies: ['research_agent'],
+      },
+    ];
+  } else if (effectiveIntent === 'CAMPAIGN') {
+    workflowTitle = `Campaign Plan: ${effectiveObjective.slice(0, 55)}`;
+    taskDefinitions = [
+      {
+        weight: 55,
+        assignedCapability: 'campaign_planner',
+        skillCode: 'campaign_brief_generation',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+      {
+        weight: 45,
+        assignedCapability: 'content_creator',
+        skillCode: 'platform_adaptation',
+        objective: `Draft launch post variants for campaign: ${effectiveObjective}`,
+        contextPackage: boundedContext,
+        dependencies: ['campaign_planner'],
+      },
+    ];
+  } else if (effectiveIntent === 'CONTENT_PLAN') {
+    workflowTitle = `Content Plan: ${effectiveObjective.slice(0, 50)}`;
+    taskDefinitions = [
+      {
+        weight: 60,
+        assignedCapability: 'content_strategist',
+        skillCode: 'content_pillar_development',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+      {
+        weight: 40,
+        assignedCapability: 'content_creator',
+        skillCode: 'platform_adaptation',
+        objective: `Draft hero multi-platform post from plan: ${effectiveObjective}`,
+        contextPackage: boundedContext,
+        dependencies: ['content_strategist'],
+      },
+    ];
+  } else if (effectiveIntent === 'POST_GENERATION' || effectiveIntent === 'CREATIVE') {
+    workflowTitle = `Content Studio Batch: ${effectiveObjective.slice(0, 50)}`;
+    taskDefinitions = [
+      {
+        weight: 65,
+        assignedCapability: 'content_creator',
+        skillCode: 'platform_adaptation',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+      {
+        weight: 35,
+        assignedCapability: 'creative_agent',
+        skillCode: 'creative_concept_generation',
+        objective: `Generate visual brand concept for: ${effectiveObjective}`,
+        contextPackage: boundedContext,
+        dependencies: ['content_creator'],
+      },
+    ];
+  } else if (effectiveIntent === 'PERFORMANCE_ANALYSIS') {
+    workflowTitle = `Performance Analysis: ${ctx.brand.name}`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'performance_analyst',
+        skillCode: 'performance_insight_generation',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+    ];
+  } else if (effectiveIntent === 'AD_SIMULATION') {
+    workflowTitle = `Ad Budget Simulation (${boundedContext.channel})`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'advertising_analyst',
+        skillCode: 'advertising_scenario_estimation',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+    ];
+  } else {
+    workflowTitle = `Agency Task: ${effectiveObjective.slice(0, 55)}`;
+    taskDefinitions = [
+      {
+        weight: 100,
+        assignedCapability: 'content_creator',
+        skillCode: 'social_post_generation',
+        objective: effectiveObjective,
+        contextPackage: boundedContext,
+      },
+    ];
+  }
+
+  const workflow = await createAndStartWorkflow({
+    tenantId,
+    businessId: conversation.businessId,
+    brandId: conversation.brandId,
+    conversationId: conversation.id,
+    title: workflowTitle,
+    objective: effectiveObjective,
+    intent: effectiveIntent,
+    taskDefinitions,
+    idempotencyKey,
+    userId,
+    correlationId,
+  });
+
+  const planStepsText = taskDefinitions
+    .map((t, i) => `${i + 1}. **${t.assignedCapability.replace('_', ' ')}** — ${t.objective}`)
+    .join('\n');
+
+  const assistantMsg = await prisma.conversationMessage.create({
+    data: {
+      tenantId,
+      conversationId: conversation.id,
+      role: 'AGENCY_MANAGER',
+      content: `On it! I've started a workflow for **${ctx.brand.name}** (**${workflowTitle}**):\n\n${planStepsText}\n\nYou can track real-time progress right here or in **Agency Activities**.`,
+      intent: effectiveIntent,
+      riskClass: analysis.riskClass,
+      structuredPayload: {
+        type: 'WORKFLOW_LAUNCHED',
+        workflowId: workflow.id,
+        tasks: workflow.tasks.map((t) => ({ id: t.id, capability: t.assignedCapability, status: t.status })),
+        links: [{ label: 'Track in Agency Activities', path: '/activities', id: workflow.id }],
+      },
+      correlationId,
+    },
+  });
+
+  return { userMessage, assistantMessage: assistantMsg, workflow };
+}

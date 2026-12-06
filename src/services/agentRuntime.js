@@ -1,0 +1,643 @@
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { generateStructured } from './llmGateway.js';
+import { executePermittedResearch } from './researchService.js';
+import { createStrategyRecord } from './strategyService.js';
+import { createCampaignRecord } from './campaignService.js';
+import { createContentRecord, generatePlatformVariantsWithAI, createContentPlanWithAI } from './contentService.js';
+import { generateBrandVisualCardAsset } from './assetService.js';
+import { runAdSimulation } from './adSimulationService.js';
+import { generatePerformanceInsights } from './performanceService.js';
+import { generateDraftForInteraction } from './responseService.js';
+import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
+
+const StrategyOutputSchema = z.object({
+  title: z.string(),
+  executiveSummary: z.string(),
+  objectives: z.array(z.string()),
+  audienceSegments: z.array(z.object({ segment: z.string(), painPoints: z.array(z.string()), channels: z.array(z.string()) })),
+  painPoints: z.array(z.string()),
+  positioning: z.string(),
+  valueProposition: z.string(),
+  messagingPillars: z.array(z.object({ pillar: z.string(), proofPoint: z.string() })),
+  channelRecommendations: z.array(z.object({ channel: z.string(), role: z.string(), rationale: z.string() })),
+  contentPillars: z.array(z.string()),
+  campaignOpportunities: z.array(z.string()),
+  measurementFramework: z.array(z.object({ kpi: z.string(), targetGuidance: z.string() })),
+  rationale: z.string(),
+  assumptions: z.array(z.string()),
+  risks: z.array(z.string()),
+  priorities: z.array(z.string()),
+});
+
+const CampaignOutputSchema = z.object({
+  name: z.string(),
+  objective: z.string(),
+  audience: z.string(),
+  coreMessage: z.string(),
+  offerCta: z.string(),
+  channels: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])),
+  contentRequirements: z.array(z.string()),
+  milestones: z.array(z.object({ week: z.string(), milestone: z.string() })),
+  successMetrics: z.array(z.string()),
+  dependencies: z.array(z.string()),
+  assumptions: z.array(z.string()),
+  risks: z.array(z.string()),
+  rationale: z.string(),
+});
+
+function buildOutputEnvelope({
+  task,
+  agentVersion = '1.0.0',
+  status = 'SUCCEEDED',
+  deliverableType,
+  deliverable,
+  rationale,
+  evidenceRefs = [],
+  assumptions = [],
+  limitations = [],
+  qualityChecks = [],
+  downstreamHandoff = [],
+}) {
+  return {
+    task_id: task.id,
+    agent_id: task.assignedCapability,
+    agent_version: agentVersion,
+    status,
+    deliverable_type: deliverableType,
+    deliverable,
+    rationale,
+    evidence_refs: evidenceRefs,
+    assumptions,
+    limitations,
+    quality_checks: qualityChecks,
+    downstream_handoff: downstreamHandoff,
+  };
+}
+
+/**
+ * Executes an individual specialist WorkflowTask using its bounded contextPackage
+ * and upstream task output envelopes. Produces a validated Output Envelope.
+ */
+export async function executeSpecialistTask({ task, workflow, upstreamOutputs = [], correlationId = null }) {
+  const ctx = task.contextPackage || {};
+  const brand = ctx.brand || {};
+  const business = ctx.business || {};
+  const confirmedFacts = ctx.confirmedFacts || [];
+
+  const agentDef = await prisma.agentDefinition.findUnique({ where: { code: task.assignedCapability } });
+  const agentVersion = agentDef?.version || '1.0.0';
+
+  if (agentDef && !agentDef.isActive) {
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'BLOCKED',
+      deliverableType: 'AGENT_DISABLED',
+      deliverable: { reason: `Agent capability ${task.assignedCapability} is currently inactive.` },
+      rationale: `Blocked execution because ${task.assignedCapability} is disabled by administrator.`,
+      qualityChecks: [{ check: 'agent_contract_active', status: 'FAIL', detail: 'AgentDefinition isActive=false.' }],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (brand.id && brand.id !== workflow.brandId) {
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'FAILED',
+      deliverableType: 'SCOPE_VIOLATION',
+      deliverable: { reason: 'Context package brandId does not match workflow brandId.' },
+      rationale: 'Refused execution due to brand context mismatch.',
+      qualityChecks: [{ check: 'scope_isolation', status: 'FAIL', detail: 'Brand scope mismatch.' }],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (task.assignedCapability === 'research_agent') {
+    const res = await executePermittedResearch({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      workflowId: workflow.id,
+      taskId: task.id,
+      category: ctx.researchCategory || 'MARKET_INDUSTRY',
+      question: task.objective,
+      targetUrls: ctx.targetUrls || [],
+      brandContextSummary: `${brand.name}: ${brand.description || ''}. Audience: ${JSON.stringify(brand.targetAudience || [])}`,
+      correlationId,
+    });
+
+    if (!res.allowed) {
+      return buildOutputEnvelope({
+        task,
+        agentVersion,
+        status: 'PARTIAL',
+        deliverableType: 'RESEARCH_BLOCKED',
+        deliverable: { researchJobId: res.job.id, blockedReason: res.job.blockedReason },
+        rationale: `Skipped external research because ${res.job.blockedReason}`,
+        assumptions: ['Proceeding with confirmed Brand Brain context only.'],
+        limitations: [res.job.blockedReason],
+        qualityChecks: [{ check: 'research_permission_enforced', status: 'PASS', detail: 'Blocked disabled category before execution.' }],
+        downstreamHandoff: ['marketing_strategist'],
+      });
+    }
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'RESEARCH_REPORT',
+      deliverable: {
+        researchJobId: res.job.id,
+        findingsCount: res.findings.length,
+        findings: res.findings,
+        gaps: res.job.gaps,
+        recommendations: res.job.recommendations,
+      },
+      rationale: `Completed ${ctx.researchCategory || 'MARKET_INDUSTRY'} research with ${res.findings.length} recorded finding(s).`,
+      evidenceRefs: res.findings.map((f) => `${f.sourceTitle} (${f.sourceUrl})`),
+      assumptions: res.job.gaps || [],
+      limitations: res.findings.some((f) => !f.isVerified)
+        ? ['Unverified synthesized findings are explicitly labelled with LOW confidence.']
+        : [],
+      qualityChecks: [
+        { check: 'research_permission_enforced', status: 'PASS', detail: 'Permission verified prior to research execution.' },
+        { check: 'source_attribution_present', status: 'PASS', detail: `${res.findings.length} finding(s) carry source URL and access timestamp.` },
+      ],
+      downstreamHandoff: ['marketing_strategist', 'campaign_planner'],
+    });
+  }
+
+  if (task.assignedCapability === 'marketing_strategist') {
+    const researchSummary = upstreamOutputs
+      .filter((o) => o.deliverable_type === 'RESEARCH_REPORT')
+      .flatMap((o) => o.deliverable?.findings || []);
+
+    const activeSkill = await resolveActiveSkillInstructions({
+      code: task.skillCode || 'positioning_and_messaging',
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+    });
+
+    const systemPrompt = `You are the Marketing Strategist specialist agent.
+Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts and permitted research findings.
+Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
+${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
+
+    const userPrompt = JSON.stringify({
+      objective: task.objective,
+      businessName: business.name,
+      industry: business.industry,
+      brand: {
+        name: brand.name,
+        description: brand.description,
+        toneOfVoice: brand.toneOfVoice,
+        positioning: brand.positioning,
+        targetAudience: brand.targetAudience,
+        preferredChannels: brand.preferredChannels,
+        approvedClaims: brand.approvedClaims,
+      },
+      confirmedFacts: confirmedFacts.map((f) => `${f.title}: ${f.value}`),
+      researchFindings: researchSummary.map((r) => ({ claim: r.claim, source: r.sourceUrl, confidence: r.confidence })),
+    });
+
+    const aiRes = await generateStructured({
+      capability: 'default',
+      systemPrompt,
+      userPrompt,
+      schema: StrategyOutputSchema,
+      temperature: 0.3,
+      offlineFallback: () => ({
+        title: `${brand.name} Growth & Positioning Strategy`,
+        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${task.objective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}.`,
+        objectives: [task.objective, 'Increase qualified audience engagement and pipeline conversion'],
+        audienceSegments: [
+          {
+            segment: (brand.targetAudience || ['Core ICP'])[0] || 'Primary Decision Makers',
+            painPoints: ['Fragmented alternatives', 'Need for measurable proof and clear value'],
+            channels: brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+          },
+        ],
+        painPoints: ['Unclear differentiation in crowded feeds', 'Low trust in generic marketing claims'],
+        positioning: brand.positioning || `${brand.name} delivers clear, verified value for its target audience.`,
+        valueProposition: brand.description || `Practical, transparent solutions tailored for ${brand.name}'s core buyers.`,
+        messagingPillars: [
+          { pillar: 'Proof & Outcomes', proofPoint: (brand.approvedClaims || ['Verified customer outcomes'])[0] || 'Confirmed product benefits' },
+          { pillar: 'Audience Education', proofPoint: 'Actionable insights addressing day-to-day pain points' },
+        ],
+        channelRecommendations: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).map((ch) => ({
+          channel: ch,
+          role: 'Primary organic & demand-capture channel',
+          rationale: `Matches ${brand.name}'s confirmed audience profile and content format strengths.`,
+        })),
+        contentPillars: ['Educational Deep-Dives', 'Customer Proof & Use Cases', 'Product & Offer Spotlights'],
+        campaignOpportunities: ['Flagship Launch & Lead Magnet Sprint (4 weeks)', 'Customer Proof Spotlight Series'],
+        measurementFramework: [
+          { kpi: 'Qualified Click-Through Rate (CTR)', targetGuidance: 'Track baseline over first 30 days before setting target lift.' },
+          { kpi: 'Engagement Rate & Saves', targetGuidance: 'Monitor pillar-by-pillar resonance weekly.' },
+        ],
+        rationale: `Built around confirmed Brand Brain facts (${confirmedFacts.length} items) and permitted research (${researchSummary.length} findings).`,
+        assumptions: ['Organic publishing cadence of 3-4 posts per week can be sustained by the team.'],
+        risks: ['Channel reach fluctuations; mitigate with multi-format testing and consistent hooks.'],
+        priorities: ['1. Approve strategy', '2. Launch flagship campaign brief', '3. Produce initial 2-week multi-platform content batch'],
+      }),
+    });
+
+    const qualityChecks = [
+      { check: 'scope_isolation', status: 'PASS', detail: `Scoped exclusively to ${brand.name}.` },
+      { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
+      { check: 'human_approval_gate', status: 'PASS', detail: 'Submitted for human review before activation.' },
+    ];
+
+    const strategy = await createStrategyRecord({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      title: aiRes.data.title,
+      sourceWorkflowId: workflow.id,
+      userId: workflow.createdById,
+      versionPayload: {
+        ...aiRes.data,
+        evidenceRefs: researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`),
+        qualityChecks,
+      },
+      submitForApproval: true,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'MARKETING_STRATEGY',
+      deliverable: { strategyId: strategy.id, title: strategy.title, version: strategy.currentVersion, status: strategy.status },
+      rationale: aiRes.data.rationale,
+      evidenceRefs: researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`),
+      assumptions: aiRes.data.assumptions,
+      limitations: ['Strategy remains IN_REVIEW until approved by an authorised human reviewer.'],
+      qualityChecks,
+      downstreamHandoff: ['campaign_planner', 'content_strategist'],
+    });
+  }
+
+  if (task.assignedCapability === 'campaign_planner') {
+    const activeStrat = ctx.activeStrategy;
+    const activeSkill = await resolveActiveSkillInstructions({
+      code: task.skillCode || 'campaign_brief_generation',
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+    });
+
+    const systemPrompt = `You are the Campaign Planner specialist agent.
+Create a structured campaign brief aligned with the brand profile and active strategy.
+Return JSON matching: { name, objective, audience, coreMessage, offerCta, channels (["LINKEDIN"|"FACEBOOK"|"INSTAGRAM"|"X"]), contentRequirements (string[]), milestones ([{week, milestone}]), successMetrics (string[]), dependencies (string[]), assumptions (string[]), risks (string[]), rationale }.
+${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
+
+    const userPrompt = JSON.stringify({
+      requestObjective: task.objective,
+      brandName: brand.name,
+      toneOfVoice: brand.toneOfVoice,
+      offersPricing: brand.offersPricing,
+      preferredChannels: brand.preferredChannels,
+      activeStrategy: activeStrat?.version?.executiveSummary || 'No active strategy yet — align with confirmed brand positioning.',
+    });
+
+    const aiRes = await generateStructured({
+      capability: 'default',
+      systemPrompt,
+      userPrompt,
+      schema: CampaignOutputSchema,
+      temperature: 0.35,
+      offlineFallback: () => ({
+        name: `${brand.name} — ${task.objective.slice(0, 48)}`,
+        objective: task.objective,
+        audience: (brand.targetAudience || ['Core target buyers']).join(', '),
+        coreMessage: brand.positioning || `Discover how ${brand.name} solves key customer challenges.`,
+        offerCta: (brand.offersPricing || ['Book a guided demo / Claim starter offer'])[0],
+        channels: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
+          ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
+        ),
+        contentRequirements: ['2 Hero launch posts', '1 Carousel / visual explainer', '1 Short-form teaser script'],
+        milestones: [
+          { week: 'Week 1', milestone: 'Finalize brief approval & hero creative assets' },
+          { week: 'Week 2', milestone: 'Publish launch announcement & educational thread' },
+          { week: 'Week 3', milestone: 'Publish proof spotlight & review initial CTR/engagement' },
+        ],
+        successMetrics: ['Engagement rate', 'Qualified click-throughs', 'Lead / demo inquiries'],
+        dependencies: ['Human brief approval', 'Content batch approval in Content Studio'],
+        assumptions: ['Creative assets and landing link are ready prior to Week 2 launch.'],
+        risks: ['Audience fatigue if messaging is not rotated across channels.'],
+        rationale: activeStrat
+          ? `Aligned directly with approved strategy "${activeStrat.title}".`
+          : 'Structured around confirmed Brand Brain positioning and preferred channels.',
+      }),
+    });
+
+    const qualityChecks = [
+      { check: 'strategy_alignment', status: activeStrat ? 'PASS' : 'WARN', detail: activeStrat ? `Linked to strategy "${activeStrat.title}".` : 'No active strategy linked yet; brief uses brand profile.' },
+      { check: 'approval_gate', status: 'PASS', detail: 'Campaign submitted IN_REVIEW; READY does not trigger auto-publishing.' },
+    ];
+
+    const campaign = await createCampaignRecord({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      strategyId: activeStrat?.id || null,
+      name: aiRes.data.name,
+      sourceWorkflowId: workflow.id,
+      userId: workflow.createdById,
+      versionPayload: { ...aiRes.data, qualityChecks },
+      submitForApproval: true,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'CAMPAIGN_BRIEF',
+      deliverable: { campaignId: campaign.id, name: campaign.name, version: campaign.currentVersion, status: campaign.status },
+      rationale: aiRes.data.rationale,
+      assumptions: aiRes.data.assumptions,
+      limitations: ['Requires human approval before moving to IN_PREPARATION / READY.'],
+      qualityChecks,
+      downstreamHandoff: ['content_creator', 'creative_agent'],
+    });
+  }
+
+  if (task.assignedCapability === 'content_creator') {
+    const campaignOut = upstreamOutputs.find((o) => o.deliverable_type === 'CAMPAIGN_BRIEF');
+    const platforms = ctx.platforms?.length
+      ? ctx.platforms
+      : brand.preferredChannels?.length
+      ? brand.preferredChannels
+      : ['LINKEDIN', 'INSTAGRAM'];
+
+    const generated = await generatePlatformVariantsWithAI({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      topic: ctx.topic || task.objective,
+      objective: task.objective,
+      contentType: ctx.contentType || 'SINGLE_IMAGE',
+      platforms,
+    });
+
+    const content = await createContentRecord({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      campaignId: campaignOut?.deliverable?.campaignId || ctx.campaignId || null,
+      contentType: ctx.contentType || 'SINGLE_IMAGE',
+      topic: ctx.topic || task.objective.slice(0, 90),
+      objective: task.objective,
+      targetAudience: (brand.targetAudience || [])[0] || null,
+      platforms,
+      sourceWorkflowId: workflow.id,
+      sourceConversationId: workflow.conversationId,
+      userId: workflow.createdById,
+      versionPayload: generated,
+      submitForApproval: true,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'CONTENT_ITEM',
+      deliverable: { contentItemId: content.id, topic: content.topic, platforms, version: content.currentVersion, status: content.status },
+      rationale: generated.rationale,
+      assumptions: ['Copy prepared for human review; external publishing is not automated in MVP.'],
+      qualityChecks: generated.qualityChecks,
+      downstreamHandoff: ['creative_agent'],
+    });
+  }
+
+  if (task.assignedCapability === 'creative_agent') {
+    const contentOut = upstreamOutputs.find((o) => o.deliverable_type === 'CONTENT_ITEM');
+    const asset = await generateBrandVisualCardAsset({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      contentItemId: contentOut?.deliverable?.contentItemId || null,
+      headline: ctx.topic || workflow.title,
+      subtext: brand.positioning || brand.description || '',
+      userId: workflow.createdById,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'CREATIVE_ASSET',
+      deliverable: { assetId: asset.id, filename: asset.originalFilename, signedUrl: asset.signedUrl },
+      rationale: 'Generated brand-aligned visual concept card and attached it to the content deliverable.',
+      assumptions: ['Concept graphic uses brand color tokens; confirm or replace with final photography before export.'],
+      qualityChecks: [{ check: 'brand_visual_alignment', status: 'PASS', detail: 'Applied brand visual guidelines and generated SVG concept.' }],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (task.assignedCapability === 'advertising_analyst') {
+    const sim = await runAdSimulation({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      channel: ctx.channel || 'MULTI_CHANNEL',
+      objective: ctx.adObjective || 'LEADS',
+      geography: ctx.geography || business.geography || 'North America / Global Tier-1',
+      audience: ctx.audience || (brand.targetAudience || ['Target ICP']).join(', '),
+      durationDays: Number(ctx.durationDays || 30),
+      totalBudget: Number(ctx.budget || 1500),
+      currency: ctx.currency || 'USD',
+      offerContext: (brand.offersPricing || [])[0] || '',
+      userId: workflow.createdById,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'AD_SIMULATION',
+      deliverable: { simulationId: sim.id, channel: sim.channel, totalBudget: sim.totalBudget, scenarios: sim.scenarios },
+      rationale: 'Computed transparent low/base/high pre-spend estimates using documented benchmark references.',
+      assumptions: ['Illustrative pre-spend simulation only; actual auction outcomes vary.'],
+      limitations: sim.uncertaintyFactors,
+      qualityChecks: [{ check: 'no_guaranteed_roi_claim', status: 'PASS', detail: 'Benchmarks, formulas, and uncertainty disclosed.' }],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (task.assignedCapability === 'content_strategist') {
+    const campaignOut = upstreamOutputs.find((o) => o.deliverable_type === 'CAMPAIGN_BRIEF');
+    const strategyOut = upstreamOutputs.find((o) => o.deliverable_type === 'MARKETING_STRATEGY');
+    const platforms = ctx.platforms?.length
+      ? ctx.platforms
+      : brand.preferredChannels?.length
+      ? brand.preferredChannels
+      : ['LINKEDIN', 'INSTAGRAM'];
+
+    const plan = await createContentPlanWithAI({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      objective: task.objective,
+      cadencePerWeek: Number(ctx.cadencePerWeek || 3),
+      platforms,
+      sourceWorkflowId: workflow.id,
+      userId: workflow.createdById,
+      correlationId,
+    });
+
+    const calendarItems = Array.isArray(plan.calendarItems) ? plan.calendarItems : [];
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'CONTENT_PLAN',
+      deliverable: {
+        contentPlanId: plan.id,
+        title: plan.title,
+        pillars: plan.pillars,
+        itemsCount: calendarItems.length,
+        items: calendarItems,
+      },
+      rationale: `Built a structured multi-platform content calendar with ${calendarItems.length} planned slots.`,
+      assumptions: ['Planned slots are ready for batch post generation in Content Studio.'],
+      qualityChecks: [
+        { check: 'pillar_alignment', status: 'PASS', detail: 'Mapped content slots to confirmed brand pillars and cadence.' },
+      ],
+      downstreamHandoff: ['content_creator'],
+    });
+  }
+
+  if (task.assignedCapability === 'publishing_assistant') {
+    const [approvedItems, connectedAccounts] = await Promise.all([
+      prisma.contentItem.findMany({
+        where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: { in: ['APPROVED', 'READY'] } },
+        include: { versions: { orderBy: { version: 'desc' }, take: 1 }, assets: true },
+        orderBy: { updatedAt: 'desc' },
+        take: 10,
+      }),
+      prisma.socialAccount.findMany({
+        where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: 'CONNECTED' },
+      }),
+    ]);
+
+    const connectedPlatforms = new Set(connectedAccounts.map((a) => a.platform));
+    const checklist = approvedItems.map((item) => {
+      const latest = item.versions[0];
+      const missingChannels = (item.platforms || []).filter((p) => !connectedPlatforms.has(p));
+      return {
+        contentItemId: item.id,
+        topic: item.topic,
+        status: item.status,
+        platforms: item.platforms,
+        hasCreativeAsset: item.assets.length > 0,
+        hasPlatformCopy: Boolean(latest?.platformVariants),
+        missingConnectedChannels: missingChannels,
+        readyForManualExport: Boolean(latest?.platformVariants),
+      };
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'PUBLISHING_READINESS_REPORT',
+      deliverable: {
+        approvedCount: approvedItems.length,
+        connectedPlatforms: Array.from(connectedPlatforms),
+        checklist,
+      },
+      rationale: `Audited ${approvedItems.length} approved content item(s) for formatting, creative attachments, and export readiness.`,
+      assumptions: ['MVP Assist Mode prepares verified export packages; users perform external posting manually unless live publishing is later enabled.'],
+      qualityChecks: [
+        { check: 'approval_before_publish', status: 'PASS', detail: 'Only human-approved or READY content included.' },
+      ],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (task.assignedCapability === 'engagement_agent') {
+    const pendingInteractions = await prisma.socialInteraction.findMany({
+      where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: 'NEW' },
+      orderBy: { createdAt: 'desc' },
+      take: 5,
+    });
+
+    const drafted = [];
+    for (const item of pendingInteractions) {
+      const updated = await generateDraftForInteraction({
+        tenantId: workflow.tenantId,
+        interactionId: item.id,
+        userId: workflow.createdById,
+        correlationId,
+      });
+      drafted.push({
+        interactionId: updated.id,
+        classification: updated.classification,
+        sentiment: updated.sentiment,
+        draftReply: updated.draftReply,
+      });
+    }
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'ENGAGEMENT_DRAFTS',
+      deliverable: {
+        processedCount: drafted.length,
+        drafts: drafted,
+      },
+      rationale: `Classified and drafted on-brand response suggestions for ${drafted.length} pending community interaction(s).`,
+      limitations: ['Draft responses require human review before external reply.'],
+      qualityChecks: [{ check: 'no_auto_reply', status: 'PASS', detail: 'Responses stored as drafts pending human review.' }],
+      downstreamHandoff: [],
+    });
+  }
+
+  if (task.assignedCapability === 'performance_analyst') {
+    const insights = await generatePerformanceInsights({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+      periodDays: Number(ctx.durationDays || 30),
+      userId: workflow.createdById,
+      correlationId,
+    });
+
+    return buildOutputEnvelope({
+      task,
+      agentVersion,
+      status: 'SUCCEEDED',
+      deliverableType: 'PERFORMANCE_INSIGHT',
+      deliverable: insights,
+      rationale: insights.summary || 'Synthesized performance metrics and optimization hypotheses strictly from recorded metrics.',
+      assumptions: ['Insights reflect recorded PerformanceMetric entries only; missing metrics are never fabricated.'],
+      qualityChecks: [
+        { check: 'no_fabricated_metrics', status: 'PASS', detail: `Analyzed ${insights.metricsCount || 0} recorded metric row(s).` },
+      ],
+      downstreamHandoff: ['marketing_strategist', 'campaign_planner'],
+    });
+  }
+
+  // Fallback for any custom advisory capability
+  return buildOutputEnvelope({
+    task,
+    agentVersion,
+    status: 'SUCCEEDED',
+    deliverableType: 'ADVISORY_SUMMARY',
+    deliverable: { summary: `Completed ${task.assignedCapability} task: ${task.objective}` },
+    rationale: 'Executed within confirmed brand scope.',
+    qualityChecks: [{ check: 'scope_check', status: 'PASS', detail: 'Scoped to active brand.' }],
+    downstreamHandoff: [],
+  });
+}

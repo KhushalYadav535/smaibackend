@@ -1,0 +1,384 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope } from '../middleware/scope.js';
+import { createInteractionAndDraft, generateDraftForInteraction } from '../services/responseService.js';
+import { generatePerformanceInsights, importPerformanceMetrics } from '../services/performanceService.js';
+import { runAdSimulation } from '../services/adSimulationService.js';
+import {
+  activateSkillVersion,
+  evaluateProposal,
+  generateSkillProposal,
+  recordFeedback,
+  rollbackSkillVersion,
+} from '../services/learningService.js';
+import { NotFoundError } from '../utils/errors.js';
+
+const router = Router();
+router.use(authenticate);
+
+// ============================================================
+// RESPONSE MANAGEMENT (MVP Assist Mode)
+// ============================================================
+
+router.get('/brands/:brandId/interactions', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const interactions = await prisma.socialInteraction.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { receivedAt: 'desc' },
+  });
+  res.json({ interactions });
+});
+
+router.post('/brands/:brandId/interactions', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X']),
+      interactionType: z.enum(['COMMENT', 'DM', 'MENTION', 'REVIEW']).default('COMMENT'),
+      authorName: z.string().min(1),
+      authorHandle: z.string().optional(),
+      messageText: z.string().min(1),
+      autoDraft: z.boolean().default(true),
+    })
+    .parse(req.body);
+
+  const interaction = await createInteractionAndDraft({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    ...input,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ interaction });
+});
+
+router.post('/interactions/:interactionId/draft', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.socialInteraction.findFirst({
+    where: { id: req.params.interactionId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Interaction not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const interaction = await generateDraftForInteraction({
+    tenantId: req.auth.tenantId,
+    interactionId: req.params.interactionId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ interaction });
+});
+
+router.patch('/interactions/:interactionId', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.socialInteraction.findFirst({
+    where: { id: req.params.interactionId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Interaction not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      draftReply: z.string().optional(),
+      status: z.enum(['NEW', 'DRAFTED', 'REVIEWED', 'EXPORTED', 'ARCHIVED']).optional(),
+    })
+    .parse(req.body);
+
+  const updated = await prisma.socialInteraction.update({
+    where: { id: existing.id },
+    data: {
+      ...input,
+      reviewedById: input.status === 'REVIEWED' ? req.auth.userId : existing.reviewedById,
+    },
+  });
+  res.json({ interaction: updated });
+});
+
+// ============================================================
+// PERFORMANCE & AD SIMULATION
+// ============================================================
+
+router.post('/performance/imports', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      sourceType: z.enum(['MANUAL', 'CSV', 'CONNECTED_API']).default('MANUAL'),
+      filename: z.string().optional(),
+      periodStart: z.string(),
+      periodEnd: z.string(),
+      currency: z.string().default('USD'),
+      rows: z.array(z.record(z.any())).optional(),
+      csvText: z.string().optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const imported = await importPerformanceMetrics({
+    ...input,
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json(imported);
+});
+
+router.get('/brands/:brandId/performance', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const [metrics, imports, insights] = await Promise.all([
+    prisma.performanceMetric.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { periodEnd: 'desc' },
+      take: 100,
+    }),
+    prisma.metricImport.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    }),
+    prisma.performanceInsight.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    }),
+  ]);
+
+  res.json({ metrics, imports, insights });
+});
+
+router.post('/brands/:brandId/performance/insights', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const insight = await generatePerformanceInsights({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    correlationId: req.correlationId,
+  });
+  res.status(201).json({ insight });
+});
+
+router.get('/benchmarks', async (_req, res) => {
+  const benchmarks = await prisma.benchmarkReference.findMany({ orderBy: { channel: 'asc' } });
+  res.json({ benchmarks });
+});
+
+router.get('/ad-simulations', async (req, res) => {
+  const { brandId } = req.query;
+  if (brandId) {
+    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
+  }
+  const simulations = await prisma.adSimulation.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      ...(brandId ? { brandId: String(brandId) } : {}),
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 25,
+  });
+  res.json({ simulations });
+});
+
+router.post('/ad-simulations', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      channel: z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']),
+      objective: z.string().default('LEADS'),
+      geography: z.string().default('North America / Global Tier-1'),
+      audience: z.string().default('Target ICP'),
+      durationDays: z.number().int().positive(),
+      totalBudget: z.number().positive(),
+      currency: z.string().default('USD'),
+      offerContext: z.string().optional(),
+      customAssumptions: z
+        .object({
+          cpm: z.number().positive().optional(),
+          ctr: z.number().positive().max(1).optional(),
+          cvr: z.number().positive().max(1).optional(),
+          avgFrequency: z.number().positive().optional(),
+        })
+        .nullable()
+        .optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const simulation = await runAdSimulation({
+    ...input,
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ simulation });
+});
+
+router.get('/ad-simulations/:simulationId', async (req, res) => {
+  const simulation = await prisma.adSimulation.findFirst({
+    where: { id: req.params.simulationId, tenantId: req.auth.tenantId },
+    include: { scenarioRows: true },
+  });
+  if (!simulation) throw new NotFoundError('Ad simulation not found.');
+  await assertBrandScope(req.auth.tenantId, simulation.brandId, req.auth.userId);
+  res.json({ simulation });
+});
+
+// ============================================================
+// AGENTS, SKILLS & LEARNING ENGINE
+// ============================================================
+
+router.get('/agents', async (_req, res) => {
+  const agents = await prisma.agentDefinition.findMany({ orderBy: { name: 'asc' } });
+  res.json({ agents });
+});
+
+router.get('/skills', async (req, res) => {
+  const skills = await prisma.skillDefinition.findMany({
+    where: {
+      OR: [{ tenantId: null }, { tenantId: req.auth.tenantId }],
+    },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+    },
+    orderBy: { name: 'asc' },
+  });
+  res.json({ skills });
+});
+
+router.get('/feedback', async (req, res) => {
+  const { brandId } = req.query;
+  const feedback = await prisma.feedback.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      ...(brandId ? { brandId: String(brandId) } : {}),
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 40,
+  });
+  res.json({ feedback });
+});
+
+router.post('/feedback', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      agentCode: z.string().optional(),
+      skillCode: z.string().optional(),
+      skillVersion: z.number().int().optional(),
+      deliverableType: z.string().optional(),
+      deliverableId: z.string().optional(),
+      rating: z.enum(['POSITIVE', 'NEGATIVE', 'CORRECTION']),
+      category: z.string().default('QUALITY'),
+      comment: z.string().min(2),
+      correctionDetail: z.record(z.any()).optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const feedback = await recordFeedback({
+    ...input,
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ feedback });
+});
+
+router.get('/learning/proposals', async (req, res) => {
+  const proposals = await prisma.improvementProposal.findMany({
+    where: { tenantId: req.auth.tenantId },
+    include: {
+      skill: {
+        include: { versions: { orderBy: { version: 'desc' } } },
+      },
+      evaluationRuns: { orderBy: { createdAt: 'desc' }, take: 5 },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+  res.json({ proposals });
+});
+
+router.post('/learning/proposals', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      skillId: z.string().uuid(),
+      brandId: z.string().uuid().nullable().optional(),
+      scope: z.enum(['PLATFORM', 'AGENT', 'BUSINESS', 'BRAND']).default('BRAND'),
+    })
+    .parse(req.body);
+
+  let businessId = null;
+  if (input.brandId) {
+    const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+    businessId = brand.businessId;
+  }
+
+  const proposal = await generateSkillProposal({
+    tenantId: req.auth.tenantId,
+    businessId,
+    brandId: input.brandId || null,
+    skillId: input.skillId,
+    scope: input.scope,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ proposal });
+});
+
+router.get('/learning/proposals/:proposalId', async (req, res) => {
+  const proposal = await prisma.improvementProposal.findFirst({
+    where: { id: req.params.proposalId, tenantId: req.auth.tenantId },
+    include: {
+      skill: { include: { versions: { orderBy: { version: 'desc' } } } },
+      evaluationRuns: { orderBy: { createdAt: 'desc' } },
+    },
+  });
+  if (!proposal) throw new NotFoundError('Improvement proposal not found.');
+  res.json({ proposal });
+});
+
+router.post('/learning/proposals/:proposalId/evaluate', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const proposal = await evaluateProposal({
+    tenantId: req.auth.tenantId,
+    proposalId: req.params.proposalId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ proposal });
+});
+
+router.post('/learning/proposals/:proposalId/approve', async (req, res) => {
+  const skill = await activateSkillVersion({
+    tenantId: req.auth.tenantId,
+    proposalId: req.params.proposalId,
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+    correlationId: req.correlationId,
+  });
+  res.json({ skill });
+});
+
+router.post('/learning/skills/:skillId/rollback', async (req, res) => {
+  const input = z.object({ targetVersion: z.number().int().positive() }).parse(req.body);
+  const skill = await rollbackSkillVersion({
+    tenantId: req.auth.tenantId,
+    skillId: req.params.skillId,
+    targetVersion: input.targetVersion,
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+    correlationId: req.correlationId,
+  });
+  res.json({ skill });
+});
+
+export default router;
