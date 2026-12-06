@@ -48,6 +48,7 @@ export const env = {
     clientId: process.env.Linkedin_Client_Id || '',
     clientSecret: process.env.Linkedin_Secret_Token || '',
     redirectUri: cleanEnvUrl(process.env.LINKEDIN_REDIRECT_URI || process.env.Linkedin_Redirect_Uri),
+    scopes: String(process.env.LINKEDIN_SCOPES || 'openid profile email').trim(),
   },
 
   // OpenRouter AI Gateway

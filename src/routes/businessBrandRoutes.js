@@ -400,12 +400,13 @@ router.get('/brands/:brandId/oauth-url', requireRole('OWNER', 'ADMIN', 'OPERATOR
     if (!env.linkedin.clientId) {
       throw new ValidationError('Linkedin_Client_Id is not configured on the server.');
     }
+    const scopes = env.linkedin.scopes || 'openid profile email';
     const authUrl = `https://www.linkedin.com/oauth/v2/authorization?response_type=code&client_id=${encodeURIComponent(
       env.linkedin.clientId
     )}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(
       state
-    )}&scope=r_liteprofile%20w_member_social`;
-    return res.json({ platform: 'LINKEDIN', authUrl, redirectUri });
+    )}&scope=${encodeURIComponent(scopes)}`;
+    return res.json({ platform: 'LINKEDIN', authUrl, redirectUri, scopes });
   }
 
   throw new ValidationError(`OAuth authorization is supported for META and LINKEDIN platforms.`);
@@ -474,6 +475,24 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
       throw new ValidationError(tokenJson.error_description || 'LinkedIn OAuth code exchange failed.');
     }
     tokenValue = tokenJson.access_token;
+
+    // Populate connected member display name/handle via LinkedIn OpenID userinfo when authorized
+    try {
+      const profileRes = await fetch('https://api.linkedin.com/v2/userinfo', {
+        headers: { Authorization: `Bearer ${tokenValue}` },
+      });
+      if (profileRes.ok) {
+        const profile = await profileRes.json().catch(() => null);
+        if (profile?.name && !input.displayName) {
+          resolvedName = `${profile.name} (LinkedIn)`;
+        }
+        if ((profile?.email || profile?.sub) && !input.accountHandle) {
+          resolvedHandle = profile.email || `linkedin:${profile.sub}`;
+        }
+      }
+    } catch {
+      // Fall back to default brand displayName/handle if userinfo endpoint is unavailable
+    }
   } else {
     throw new ValidationError('OAuth credentials for selected provider are missing.');
   }

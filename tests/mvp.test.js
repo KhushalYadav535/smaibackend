@@ -1022,6 +1022,8 @@ test('14. R1-R13 regressions: OWNER access during brand restriction, OAuth URL c
   env.linkedin.redirectUri = prevLiRedirect;
   assert.equal(oauthRes.status, 200);
   assert.ok(!oauthRes.data.authUrl.includes('%3Dhttps'));
+  assert.ok(!oauthRes.data.authUrl.includes('r_liteprofile'));
+  assert.ok(oauthRes.data.authUrl.includes('openid'));
 
   // R7: Multi-channel comma budget parsing ("$2,500 ... across Meta, Google, and LinkedIn Ads")
   const simConvRes = await api('/conversations', {
