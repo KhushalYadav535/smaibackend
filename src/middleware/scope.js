@@ -11,25 +11,31 @@ export async function assertBusinessScope(tenantId, businessId) {
   return business;
 }
 
-export async function assertBrandScope(tenantId, brandId, userId = null) {
+export async function assertBrandScope(tenantId, brandId, userId = null, userRole = null) {
   const brand = await prisma.brand.findFirst({
     where: { id: brandId, tenantId },
-    include: { business: true },
+    include: {
+      business: true,
+      ...(userId ? { brandMemberships: { select: { userId: true } } } : {}),
+    },
   });
   if (!brand) {
     throw new NotFoundError('Brand not found in active tenant scope.');
   }
 
-  // If explicit BrandMembership restrictions exist on this brand, enforce them
-  if (userId) {
-    const restrictedCount = await prisma.brandMembership.count({
-      where: { tenantId, brandId },
-    });
-    if (restrictedCount > 0) {
-      const member = await prisma.brandMembership.findFirst({
-        where: { tenantId, brandId, userId },
-      });
-      if (!member) {
+  // Enforce explicit BrandMembership restrictions for non-admin roles while preventing OWNER/ADMIN self-lockout
+  if (userId && Array.isArray(brand.brandMemberships) && brand.brandMemberships.length > 0) {
+    const isBrandMember = brand.brandMemberships.some((m) => m.userId === userId);
+    if (!isBrandMember) {
+      let resolvedRole = userRole;
+      if (!resolvedRole) {
+        const tenantMembership = await prisma.tenantMembership.findUnique({
+          where: { tenantId_userId: { tenantId, userId } },
+          select: { role: true },
+        });
+        resolvedRole = tenantMembership?.role || null;
+      }
+      if (!['OWNER', 'ADMIN'].includes(resolvedRole)) {
         throw new ForbiddenError('You do not have access to this brand.');
       }
     }

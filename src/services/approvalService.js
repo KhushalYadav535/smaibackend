@@ -2,6 +2,37 @@ import { prisma } from '../config/db.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 
+export async function resolveApprovalNotifications({ tenantId, brandId = null, approvalIds = [], title = null }) {
+  try {
+    const idSet = new Set((approvalIds || []).filter(Boolean));
+    const candidates = await prisma.notification.findMany({
+      where: {
+        tenantId,
+        ...(brandId ? { brandId } : {}),
+        isRead: false,
+        type: { in: ['APPROVAL_REQUIRED', 'DELIVERABLE_READY'] },
+      },
+      select: { id: true, title: true, metadata: true },
+    });
+    const toMarkIds = candidates
+      .filter((n) => {
+        const metaId = n.metadata && typeof n.metadata === 'object' ? n.metadata.approvalId : null;
+        if (metaId && idSet.has(metaId)) return true;
+        if (title && n.title === `Approval needed: ${title}`) return true;
+        return false;
+      })
+      .map((n) => n.id);
+    if (toMarkIds.length > 0) {
+      await prisma.notification.updateMany({
+        where: { id: { in: toMarkIds } },
+        data: { isRead: true },
+      });
+    }
+  } catch {
+    // Non-critical notification read sync
+  }
+}
+
 export async function createApprovalRequest({
   tenantId,
   businessId,
@@ -17,7 +48,7 @@ export async function createApprovalRequest({
   correlationId = null,
 }) {
   // Automatically withdraw stale PENDING approvals for older versions of the same object
-  await prisma.approval.updateMany({
+  const stalePending = await prisma.approval.findMany({
     where: {
       tenantId,
       objectType,
@@ -25,8 +56,19 @@ export async function createApprovalRequest({
       status: 'PENDING',
       objectVersion: { not: objectVersion },
     },
-    data: { status: 'WITHDRAWN' },
+    select: { id: true, title: true },
   });
+  if (stalePending.length > 0) {
+    await prisma.approval.updateMany({
+      where: { id: { in: stalePending.map((a) => a.id) } },
+      data: { status: 'WITHDRAWN' },
+    });
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId,
+      approvalIds: stalePending.map((a) => a.id),
+    });
+  }
 
   // Avoid duplicate pending approvals for the exact same version
   const existing = await prisma.approval.findFirst({
@@ -309,6 +351,13 @@ export async function decideApproval({
     }
 
     return nextApproval;
+  });
+
+  await resolveApprovalNotifications({
+    tenantId,
+    brandId: approval.brandId,
+    approvalIds: [approval.id],
+    title: approval.title,
   });
 
   await recordAudit({

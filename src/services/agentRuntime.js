@@ -182,7 +182,8 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
     });
 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
-Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts and permitted research findings.
+Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
+When attachedDocuments or attachedAssets are supplied, explicitly incorporate their key facts/messages and reference visual creative direction in the strategy.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
@@ -200,6 +201,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         approvedClaims: brand.approvedClaims,
       },
       confirmedFacts: confirmedFacts.map((f) => `${f.title}: ${f.value}`),
+      attachedDocuments: (ctx.attachedDocuments || []).slice(0, 4),
+      attachedAssets: (ctx.attachedAssets || []).slice(0, 4),
       researchFindings: researchSummary.map((r) => ({ claim: r.claim, source: r.sourceUrl, confidence: r.confidence })),
     });
 
@@ -308,6 +311,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       toneOfVoice: brand.toneOfVoice,
       offersPricing: brand.offersPricing,
       preferredChannels: brand.preferredChannels,
+      attachedDocuments: (ctx.attachedDocuments || []).slice(0, 3),
+      attachedAssets: (ctx.attachedAssets || []).slice(0, 3),
       activeStrategy: activeStrat?.version?.executiveSummary || 'No active strategy yet — align with confirmed brand positioning.',
     });
 
@@ -398,6 +403,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       objective: task.objective,
       contentType: ctx.contentType || 'SINGLE_IMAGE',
       platforms,
+      attachedDocuments: ctx.attachedDocuments || [],
+      attachedAssets: ctx.attachedAssets || [],
     });
 
     const content = await createContentRecord({
@@ -505,6 +512,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       cadencePerWeek: Number(ctx.cadencePerWeek || 3),
       horizonWeeks: Number(ctx.horizonWeeks || 2),
       platforms,
+      attachedDocuments: ctx.attachedDocuments || [],
       sourceWorkflowId: workflow.id,
       userId: workflow.createdById,
       correlationId,

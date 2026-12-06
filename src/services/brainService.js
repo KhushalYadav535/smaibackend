@@ -323,6 +323,10 @@ function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
     .filter((l) => l.length > 18)
     .slice(0, 6);
 
+  if (lines.length === 0 && rawText.trim().length >= 8) {
+    lines.push(rawText.trim().slice(0, 350));
+  }
+
   return {
     summary: `Extracted ${lines.length} candidate statements from supplied reference material.`,
     facts: lines.map((line, idx) => {
@@ -381,6 +385,13 @@ Return JSON matching: { "summary": string, "facts": [{ "scopeType": "BUSINESS"|"
     temperature: 0.1,
     offlineFallback: () => heuristicExtractFacts(boundedText, defaultScope),
   });
+
+  if (!Array.isArray(result.data?.facts) || result.data.facts.length === 0) {
+    const fallback = heuristicExtractFacts(boundedText, defaultScope);
+    if (fallback.facts.length > 0) {
+      return fallback;
+    }
+  }
 
   return result.data;
 }

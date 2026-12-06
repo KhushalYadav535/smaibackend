@@ -549,16 +549,20 @@ export async function runWorkflow(workflowId, correlationId = null) {
       correlationId,
     });
 
-    await createNotification({
-      tenantId: wf.tenantId,
-      businessId: wf.businessId,
-      brandId: wf.brandId,
-      type: approvalNeeded ? 'DELIVERABLE_READY' : 'WORKFLOW_COMPLETED',
-      title: approvalNeeded ? `Deliverable ready: ${wf.title}` : `Completed: ${wf.title}`,
-      message: nextAction,
-      linkPath: approvalNeeded ? '/activities?tab=approvals' : '/activities',
-      metadata: { workflowId: wf.id },
-    });
+    // createApprovalRequest already creates the unread APPROVAL_REQUIRED bell item when approvalNeeded is true;
+    // only notify on completed non-gated workflows to prevent duplicate notifications per deliverable.
+    if (!approvalNeeded) {
+      await createNotification({
+        tenantId: wf.tenantId,
+        businessId: wf.businessId,
+        brandId: wf.brandId,
+        type: 'WORKFLOW_COMPLETED',
+        title: `Completed: ${wf.title}`,
+        message: nextAction,
+        linkPath: '/activities',
+        metadata: { workflowId: wf.id },
+      });
+    }
 
     // Post structured recommendation summary back into originating conversation (v2.0 Section 4.2)
     if (wf.conversationId) {

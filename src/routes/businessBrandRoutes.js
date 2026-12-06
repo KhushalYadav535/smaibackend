@@ -205,7 +205,7 @@ router.patch('/brands/:brandId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), asyn
 });
 
 router.delete('/brands/:brandId', requireRole('OWNER', 'ADMIN'), async (req, res) => {
-  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
   const totalBrands = await prisma.brand.count({ where: { tenantId: req.auth.tenantId } });
   if (totalBrands <= 1) {
     throw new ValidationError('Cannot delete the only active brand in your workspace.');
@@ -215,6 +215,21 @@ router.delete('/brands/:brandId', requireRole('OWNER', 'ADMIN'), async (req, res
     prisma.approval.updateMany({
       where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'PENDING' },
       data: { status: 'WITHDRAWN' },
+    }),
+    prisma.notification.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    }),
+    prisma.improvementProposal.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    }),
+    prisma.skillDefinition.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    }),
+    prisma.feedback.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    }),
+    prisma.learningSignal.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
     }),
     prisma.brand.delete({ where: { id: brand.id } }),
   ]);
@@ -327,13 +342,47 @@ router.delete('/brands/:brandId/social-accounts/:accountId', requireRole('OWNER'
   res.json({ disconnected: true });
 });
 
+function resolveOAuthRedirectUri(req, platform) {
+  const rawConfigured =
+    platform === 'LINKEDIN'
+      ? env.linkedin.redirectUri || env.meta.redirectUri
+      : env.meta.redirectUri;
+  const fallbackBase =
+    String(req.get('origin') || '')
+      .trim()
+      .replace(/^=+/, '')
+      .replace(/\/+$/, '') ||
+    String(env.frontendUrl || '')
+      .split(',')[0]
+      .trim()
+      .replace(/^=+/, '')
+      .replace(/\/+$/, '') ||
+    'http://localhost:3000';
+  const candidate = String(rawConfigured || '')
+    .trim()
+    .replace(/^=+/, '')
+    .replace(/^["']|["']$/g, '')
+    .replace(/\/+$/, '');
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+    } catch {
+      // Fall back to primary frontend callback URL
+    }
+  }
+  return `${fallbackBase}/accounts/callback`;
+}
+
 router.get('/brands/:brandId/oauth-url', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
-  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
   const platform = String(req.query.platform || 'META').toUpperCase();
   const stateRaw = JSON.stringify({ tenantId: req.auth.tenantId, brandId: brand.id, platform });
   const stateSig = crypto.createHmac('sha256', env.jwtSecret).update(stateRaw).digest('hex');
   const state = Buffer.from(JSON.stringify({ payload: stateRaw, sig: stateSig })).toString('base64url');
-  const redirectUri = env.meta.redirectUri || `${env.frontendUrl}/accounts/callback`;
+  const redirectUri = resolveOAuthRedirectUri(req, platform);
 
   if (platform === 'META' || platform === 'FACEBOOK' || platform === 'INSTAGRAM') {
     if (!env.meta.appId) {
@@ -387,8 +436,8 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
   if (stateData.tenantId !== req.auth.tenantId) {
     throw new ValidationError('OAuth state tenant does not match authenticated session.');
   }
-  const brand = await assertBrandScope(req.auth.tenantId, stateData.brandId, req.auth.userId);
-  const redirectUri = env.meta.redirectUri || `${env.frontendUrl}/accounts/callback`;
+  const brand = await assertBrandScope(req.auth.tenantId, stateData.brandId, req.auth.userId, req.auth.role);
+  const redirectUri = resolveOAuthRedirectUri(req, stateData.platform);
   const targetPlatform = input.platform || (stateData.platform === 'META' ? 'FACEBOOK' : stateData.platform);
 
   let tokenValue = '';

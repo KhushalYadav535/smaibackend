@@ -79,6 +79,8 @@ export async function generatePlatformVariantsWithAI({
   contentType = 'SINGLE_IMAGE',
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   coreCopyDraft = '',
+  attachedDocuments = [],
+  attachedAssets = [],
 }) {
   const [ctx, postSkill, adaptSkill] = await Promise.all([
     getBrandContextPackage({ tenantId, businessId, brandId }),
@@ -87,12 +89,19 @@ export async function generatePlatformVariantsWithAI({
   ]);
   const brand = ctx.brand;
 
+  const attachedKeyLine = attachedDocuments
+    .flatMap((d) => [d.excerpt, ...(d.proposedFacts || [])])
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+
   const systemPrompt = `You are the Content Creator & Platform Adaptation specialist agent.
 ${postSkill ? `Active Post Skill (v${postSkill.version}, ${postSkill.scope}): ${postSkill.instructions}` : ''}
 ${adaptSkill ? `Active Adaptation Skill (v${adaptSkill.version}, ${adaptSkill.scope}): ${adaptSkill.instructions}` : ''}
 Create authentic, high-converting, platform-adapted social copy strictly aligned with this brand's confirmed profile, tone of voice, and approved claims.
 STRICT RULES:
 - If coreCopyDraft is provided and non-empty, adapt EVERY requested platformVariant directly around coreCopyDraft while respecting platform norms (never ignore coreCopyDraft).
+- If attachedDocuments are provided, directly incorporate their exact key messages, product specifics, and wording into coreCopy and platformVariants rather than generic filler.
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
 - Never fabricate statistics, guarantees, or unapproved product claims.
 - Return JSON with keys: coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
@@ -105,6 +114,8 @@ STRICT RULES:
     approvedClaims: brand.approvedClaims,
     targetAudience: brand.targetAudience,
     confirmedBrainFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
+    attachedDocuments: attachedDocuments.slice(0, 4),
+    attachedAssets: attachedAssets.slice(0, 4),
     topic,
     objective,
     contentType,
@@ -119,13 +130,15 @@ STRICT RULES:
     schema: GeneratedContentSchema,
     temperature: 0.5,
     offlineFallback: () => {
-      const baseHook = coreCopyDraft || `${brand.name}: ${topic}`;
+      const docSnippet = attachedKeyLine ? attachedKeyLine.slice(0, 220) : '';
+      const baseHook = coreCopyDraft || (docSnippet ? docSnippet : `${brand.name}: ${topic}`);
       const cta = brand.offersPricing?.[0] ? `Explore ${brand.offersPricing[0]}` : `Learn more with ${brand.name}`;
+      const assetCue = attachedAssets.length > 0 ? ` Visual focus: ${attachedAssets[0].originalFilename}.` : '';
       return {
         coreCopy: `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\n${cta}`,
         cta,
         hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],
-        creativeBrief: `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".`,
+        creativeBrief: `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".${assetCue}`,
         rationale: `Adapted for ${platforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
         platformVariants: platforms.map((p) => {
           if (p === 'X') {
@@ -482,61 +495,89 @@ export async function createContentPlanWithAI({
   objective,
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   cadencePerWeek = 3,
-  horizonWeeks = 2,
+  horizonWeeks = null,
+  attachedDocuments = [],
   sourceWorkflowId = null,
   userId = null,
   correlationId = null,
 }) {
-  const [ctx, pillarSkill, calSkill] = await Promise.all([
+  const inferredWeekMatch = String(objective || '').toLowerCase().match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
+  const effectiveWeeks = Math.max(
+    1,
+    Math.min(8, Number(horizonWeeks || (inferredWeekMatch ? inferredWeekMatch[1] : 2)))
+  );
+
+  const [ctx, pillarSkill, calSkill, recentPlans] = await Promise.all([
     getBrandContextPackage({ tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'content_pillar_development', tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'content_calendar_planning', tenantId, businessId, brandId }),
+    prisma.contentPlan.findMany({
+      where: { tenantId, brandId },
+      select: { title: true, calendarItems: true },
+      orderBy: { createdAt: 'desc' },
+      take: 3,
+    }),
   ]);
 
-  const targetSlots = Math.max(cadencePerWeek * horizonWeeks, platforms.length);
+  const targetSlots = Math.max(cadencePerWeek * effectiveWeeks, platforms.length);
+  const existingTitles = recentPlans.map((p) => p.title);
+  const previousTopics = recentPlans
+    .flatMap((p) => (Array.isArray(p.calendarItems) ? p.calendarItems.map((i) => i.topic) : []))
+    .filter(Boolean)
+    .slice(0, 12);
 
   const aiPlan = await generateStructured({
     capability: 'content',
     systemPrompt: `You are the Content Strategist specialist agent.
 ${pillarSkill ? `Pillar Skill (v${pillarSkill.version}): ${pillarSkill.instructions}` : ''}
 ${calSkill ? `Calendar Skill (v${calSkill.version}): ${calSkill.instructions}` : ''}
-Build a practical ${horizonWeeks}-week multi-platform editorial content plan with at least ${targetSlots} concrete calendarItems spread evenly across Week 1 through Week ${horizonWeeks} (${cadencePerWeek} posts/week).
-Each calendarItem must have a specific, publishable post angle as its "topic" (do NOT repeat generic prompt text).
+Build a practical ${effectiveWeeks}-week multi-platform editorial content plan tailored strictly to the supplied "objective" with at least ${targetSlots} concrete calendarItems spread evenly across Week 1 through Week ${effectiveWeeks} (${cadencePerWeek} posts/week).
+STRICT RULES:
+- Give this plan a distinct title naming the objective theme (e.g. "${ctx.brand.name}: <Theme> (${effectiveWeeks}-Week Plan)") that differs from "existingPlanTitles".
+- Every calendarItem "topic" MUST be a unique, specific, publishable post angle focused on the supplied objective — NEVER repeat topics listed in "previousTopics" or generic filler.
 Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpose, formats }], calendarItems: [{ dayLabel, platform, pillar, topic, contentType }], rationale }.`,
     userPrompt: JSON.stringify({
       brandName: ctx.brand.name,
       objective,
       platforms,
       cadencePerWeek,
-      horizonWeeks,
+      horizonWeeks: effectiveWeeks,
       requiredCalendarItemCount: targetSlots,
+      existingPlanTitles: existingTitles,
+      previousTopics,
+      attachedDocuments: attachedDocuments.slice(0, 3),
       activeStrategy: ctx.activeStrategy?.version?.contentPillars || [],
       confirmedFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
     }),
     schema: ContentPlanSchema,
-    temperature: 0.35,
+    temperature: 0.45,
     offlineFallback: () => {
+      const cleanObjectiveTheme = String(objective || 'Editorial Growth')
+        .replace(/^TEST\d*\s*[^:]*:\s*/i, '')
+        .trim()
+        .slice(0, 48);
+      const focusPhrase = cleanObjectiveTheme || 'Core Brand Value';
       const pillars = [
-        { pillar: 'Problem & Education', purpose: 'Teach core buyer workflows and common pitfalls', formats: ['CAROUSEL', 'TEXT_POST'] },
-        { pillar: 'Product Proof & Outcomes', purpose: 'Showcase verified capabilities and customer value', formats: ['SINGLE_IMAGE'] },
-        { pillar: 'Behind the Brand & FAQ', purpose: 'Answer buyer questions and build trust', formats: ['CAPTION_VARIANTS', 'TEXT_POST'] },
+        { pillar: `${focusPhrase} Education`, purpose: `Actionable guidance tailored to ${focusPhrase}`, formats: ['CAROUSEL', 'TEXT_POST'] },
+        { pillar: 'Real-World Use Cases', purpose: `Practical proof & customer routines for ${focusPhrase}`, formats: ['SINGLE_IMAGE'] },
+        { pillar: 'Community Q&A & Tips', purpose: `Address buyer questions around ${focusPhrase}`, formats: ['CAPTION_VARIANTS', 'TEXT_POST'] },
       ];
-      const angleTemplates = [
-        '3 Practical Ways Our Buyers Save Time Every Week',
-        'Myth vs Reality: Choosing Smarter Sustainable Options',
-        'Customer Workflow Spotlight & Measurable Impact',
-        'Quick Checklist Before Making Your Next Purchase',
-        'Founder FAQ: What Sets Verified Quality Apart',
-        'Weekly Recap & Exclusive Offer Reminder',
+      const baseAngles = [
+        `How to Get Better Results with ${focusPhrase} (Step-by-Step Guide)`,
+        `Common Mistakes to Avoid: ${focusPhrase} Best Practices`,
+        `Inside Look: Our Checklist for Everyday ${focusPhrase}`,
+        `Myth vs Fact: What Really Matters for ${focusPhrase}`,
+        `Customer Spotlight: Real Outcomes Around ${focusPhrase}`,
+        `Quick Tips & Weekly Takeaways on ${focusPhrase}`,
       ];
       const calendarItems = Array.from({ length: targetSlots }, (_, idx) => {
         const weekNum = Math.floor(idx / cadencePerWeek) + 1;
         const slotNum = (idx % cadencePerWeek) + 1;
         const p = platforms[idx % platforms.length] || 'LINKEDIN';
         const pillarObj = pillars[idx % pillars.length];
-        const angle = angleTemplates[idx % angleTemplates.length];
+        const angle = baseAngles[idx % baseAngles.length];
         return {
-          dayLabel: `Week ${weekNum} — Day ${slotNum * 2 - 1}`,
+          dayLabel: `Week ${Math.min(weekNum, effectiveWeeks)} — Day ${slotNum * 2 - 1}`,
           platform: p,
           pillar: pillarObj.pillar,
           topic: `${ctx.brand.name}: ${angle}`,
@@ -544,11 +585,11 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
         };
       });
       return {
-        title: `${ctx.brand.name} ${horizonWeeks}-Week Editorial Content Plan`,
+        title: `${ctx.brand.name}: ${cleanObjectiveTheme} (${effectiveWeeks}-Week Plan)`,
         cadencePerWeek,
         pillars,
         calendarItems,
-        rationale: `Mapped ${calendarItems.length} varied posts across ${horizonWeeks} weeks (${cadencePerWeek}/week) aligned to ${ctx.brand.name}'s goals.`,
+        rationale: `Mapped ${calendarItems.length} objective-specific posts across ${effectiveWeeks} week(s) (${cadencePerWeek}/week) for "${cleanObjectiveTheme}".`,
       };
     },
   });

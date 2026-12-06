@@ -49,6 +49,24 @@ export async function createNotification({
   metadata = {},
 }) {
   try {
+    // Deduplicate identical unread alerts so approval/workflow steps never produce duplicate bell items
+    const existing = await prisma.notification.findFirst({
+      where: {
+        tenantId,
+        brandId,
+        type,
+        title,
+        isRead: false,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existing) {
+      return await prisma.notification.update({
+        where: { id: existing.id },
+        data: { message, linkPath, metadata },
+      });
+    }
+
     return await prisma.notification.create({
       data: {
         tenantId,

@@ -252,15 +252,19 @@ export async function executePermittedResearch({
     },
   });
 
-  // Fetch allowed URLs when supplied, or run permitted public web search when none supplied
+  // Fetch allowed URLs when supplied, AND run permitted live web search for broader/headline queries
   const fetchedSources = [];
+  const seenSourceUrls = new Set();
   for (const url of filteredUrls.slice(0, 3)) {
     const snippet = await fetchPublicSnippet(url);
-    if (snippet) fetchedSources.push(snippet);
+    if (snippet && !seenSourceUrls.has(snippet.url)) {
+      seenSourceUrls.add(snippet.url);
+      fetchedSources.push(snippet);
+    }
   }
+  const broadQuerySignals = /\b(headline|news|latest|today|recent|trend|industry|market|competitor)\b/i.test(question);
   if (
-    fetchedSources.length === 0 &&
-    filteredUrls.length === 0 &&
+    (fetchedSources.length === 0 || (broadQuerySignals && fetchedSources.length < 3)) &&
     ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category)
   ) {
     const searched = await searchPermittedWeb({
@@ -268,7 +272,12 @@ export async function executePermittedResearch({
       allowedDomains,
       specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     });
-    fetchedSources.push(...searched);
+    for (const s of searched) {
+      if (s?.url && !seenSourceUrls.has(s.url)) {
+        seenSourceUrls.add(s.url);
+        fetchedSources.push(s);
+      }
+    }
   }
 
   const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';

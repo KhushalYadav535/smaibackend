@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
-import { decideApproval } from '../services/approvalService.js';
+import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
 import { emitActivityEvent, runWorkflow } from '../services/workflowEngine.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -170,20 +170,50 @@ router.delete('/approvals/:approvalId', requireRole('OWNER', 'ADMIN', 'APPROVER'
     where: { id: req.params.approvalId, tenantId: req.auth.tenantId },
   });
   if (!existing) throw new NotFoundError('Approval request not found.');
-  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
   const updated = await prisma.approval.update({
     where: { id: existing.id },
     data: { status: 'WITHDRAWN' },
+  });
+  await resolveApprovalNotifications({
+    tenantId: req.auth.tenantId,
+    brandId: existing.brandId,
+    approvalIds: [existing.id],
+    title: existing.title,
   });
   res.json({ approval: updated, withdrawn: true });
 });
 
 router.get('/notifications', async (req, res) => {
-  const notifications = await prisma.notification.findMany({
-    where: { tenantId: req.auth.tenantId },
-    orderBy: { createdAt: 'desc' },
-    take: 30,
-  });
+  const [rawNotifications, activeBrands, pendingApprovals] = await Promise.all([
+    prisma.notification.findMany({
+      where: { tenantId: req.auth.tenantId },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+    }),
+    prisma.brand.findMany({
+      where: { tenantId: req.auth.tenantId },
+      select: { id: true },
+    }),
+    prisma.approval.findMany({
+      where: { tenantId: req.auth.tenantId, status: 'PENDING' },
+      select: { id: true },
+    }),
+  ]);
+
+  const validBrands = new Set(activeBrands.map((b) => b.id));
+  const pendingApprovalIds = new Set(pendingApprovals.map((a) => a.id));
+
+  const notifications = rawNotifications
+    .filter((n) => !n.brandId || validBrands.has(n.brandId))
+    .map((n) => {
+      const approvalId = n.metadata && typeof n.metadata === 'object' ? n.metadata.approvalId : null;
+      if (n.type === 'APPROVAL_REQUIRED' && approvalId && !pendingApprovalIds.has(approvalId)) {
+        return { ...n, isRead: true };
+      }
+      return n;
+    });
+
   res.json({ notifications });
 });
 

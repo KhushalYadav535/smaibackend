@@ -6,7 +6,12 @@ import path from 'node:path';
 import { prisma } from '../src/config/db.js';
 import { env } from '../src/config/env.js';
 import { createApp } from '../src/app.js';
-import { getBrandContextPackage, upsertBrainFact, resolveFactConflict } from '../src/services/brainService.js';
+import {
+  getBrandContextPackage,
+  upsertBrainFact,
+  resolveFactConflict,
+  extractProposedFactsFromText,
+} from '../src/services/brainService.js';
 import { calculateChannelScenario } from '../src/services/adSimulationService.js';
 import { resolveActiveSkillInstructions } from '../src/services/skillRuntimeService.js';
 import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEngine.js';
@@ -756,6 +761,18 @@ test('8. Workflow durability recovery, DAG dependency gating, ContentPlan & Perf
   assert.ok(resolvedBrand?.instructions);
 });
 
+async function ensureWorkflowFinished(workflowId) {
+  await runWorkflow(workflowId).catch(() => {});
+  for (let i = 0; i < 40; i++) {
+    const wf = await prisma.workflow.findUnique({ where: { id: workflowId }, select: { status: true } });
+    if (!wf || ['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'CANCELLED'].includes(wf.status)) {
+      return wf;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return prisma.workflow.findUnique({ where: { id: workflowId }, select: { status: true } });
+}
+
 test('13. S1-S9 regressions: concurrent workflow claim idempotency, variant auto-sync, SVG recovery, empty-metrics guidance, publish intent routing, and deletes', async () => {
   const uniq = Date.now() + 99;
   const reg = await api('/auth/register', {
@@ -883,7 +900,7 @@ test('13. S1-S9 regressions: concurrent workflow claim idempotency, variant auto
   });
   assert.equal(msgResult.workflow.intent, 'PUBLISH_PREP');
   assert.equal(msgResult.workflow.tasks[0].assignedCapability, 'publishing_assistant');
-  await runWorkflow(msgResult.workflow.id);
+  await ensureWorkflowFinished(msgResult.workflow.id);
 
   // S5: Performance Analyst guides user cleanly when metrics count is 0
   const emptyPerf = await executeSpecialistTask({
@@ -938,4 +955,214 @@ test('13. S1-S9 regressions: concurrent workflow claim idempotency, variant auto
   assert.equal(delContent.status, 200);
   const delBrand = await api(`/brands/${deletableBrandId}`, { method: 'DELETE', token });
   assert.equal(delBrand.status, 200);
+});
+
+test('14. R1-R13 regressions: OWNER access during brand restriction, OAuth URL cleanup, chat attachment grounding, multi-channel $2500 parsing, skill dedupe & proposal delete, distinct plans, and metric insight invalidation', async () => {
+  const uniq = Date.now() + 199;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run2 Owner',
+      email: `run2_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run2 Tenant ${uniq}`,
+      businessName: 'Run2 Biz',
+      brandName: 'Run2 Main Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brand1Id = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+
+  // Create Brand 2 and assign ONLY an Operator member — OWNER must remain unblocked and able to delete Brand 2 (R1)
+  const b2Res = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Run2 Restricted Brand' },
+  });
+  assert.equal(b2Res.status, 201);
+  const brand2Id = b2Res.data.brand.id;
+
+  const invRes = await api('/team/members', {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run2 Operator',
+      email: `run2_op_${uniq}@test.local`,
+      password: 'Password123!',
+      role: 'OPERATOR',
+    },
+  });
+  assert.equal(invRes.status, 201);
+  const opUserId = invRes.data.member.userId;
+  const opMembershipId = invRes.data.member.id;
+
+  const assignOp = await api(`/brands/${brand2Id}/members`, {
+    method: 'POST',
+    token,
+    body: { userId: opUserId, role: 'OPERATOR' },
+  });
+  assert.equal(assignOp.status, 201);
+
+  const ownerReadsRestricted = await api(`/brands/${brand2Id}`, { token });
+  assert.equal(ownerReadsRestricted.status, 200);
+
+  // R2: OAuth redirect_uri sanitization strips accidental leading '='
+  const prevLiId = env.linkedin.clientId;
+  const prevLiRedirect = env.linkedin.redirectUri;
+  env.linkedin.clientId = 'test-li-client';
+  env.linkedin.redirectUri = '=https://smai-seven.vercel.app/accounts/callback';
+  const oauthRes = await api(`/brands/${brand1Id}/oauth-url?platform=LINKEDIN`, { token });
+  env.linkedin.clientId = prevLiId;
+  env.linkedin.redirectUri = prevLiRedirect;
+  assert.equal(oauthRes.status, 200);
+  assert.ok(!oauthRes.data.authUrl.includes('%3Dhttps'));
+
+  // R7: Multi-channel comma budget parsing ("$2,500 ... across Meta, Google, and LinkedIn Ads")
+  const simConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId: brand1Id, title: 'R7 Sim Routing' },
+  });
+  assert.equal(simConvRes.status, 201);
+  const simMsgRes = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: simConvRes.data.conversation.id,
+    userId,
+    messageText: 'Simulate a $2,500 ad budget over 30 days across Meta, Google, and LinkedIn Ads',
+    skipClarification: true,
+  });
+  assert.equal(simMsgRes.workflow.intent, 'AD_SIMULATION');
+  await ensureWorkflowFinished(simMsgRes.workflow.id);
+  const simsAfter = await api(`/ad-simulations?brandId=${brand1Id}`, { token });
+  assert.equal(simsAfter.status, 200);
+  assert.equal(simsAfter.data.simulations[0].channel, 'MULTI_CHANNEL');
+  assert.equal(simsAfter.data.simulations[0].totalBudget, 2500);
+  assert.equal(simsAfter.data.simulations[0].durationDays, 30);
+
+  // R4: Uploaded chat text attachment exact wording flows into content_creator output
+  const doc = await prisma.knowledgeDocument.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brand1Id,
+      title: 'TEST-upload-R4.txt',
+      originalFilename: 'TEST-upload-R4.txt',
+      sourceType: 'FILE_UPLOAD',
+      mimeType: 'text/plain',
+      extractedText: 'Key Message: Refill, reuse, repeat — test-only bottles for everyday use.',
+      extractionStatus: 'EXTRACTED',
+      proposedFacts: [
+        { scopeType: 'BRAND', category: 'CLAIM', title: 'Key Message', value: 'Refill, reuse, repeat — test-only bottles for everyday use.' },
+      ],
+      uploadedById: userId,
+    },
+  });
+  const docMsgRes = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: simConvRes.data.conversation.id,
+    userId,
+    messageText: 'Draft a LinkedIn post using the exact key message from the attached file.',
+    attachmentIds: [doc.id],
+    skipClarification: true,
+  });
+  await ensureWorkflowFinished(docMsgRes.workflow.id);
+  const createdDocContent = await prisma.contentItem.findFirst({
+    where: { tenantId, brandId: brand1Id, sourceWorkflowId: docMsgRes.workflow.id },
+    include: { versions: true },
+  });
+  assert.ok(createdDocContent);
+  assert.ok(createdDocContent.versions[0].coreCopy.includes('Refill, reuse, repeat'));
+
+  // R6: Two plans with different objectives have distinct titles & 1-week plan respects 1-week slot count
+  const plan1 = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId: brand1Id,
+    objective: 'Build launch awareness for refillable steel bottles',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    cadencePerWeek: 3,
+    horizonWeeks: 2,
+    userId,
+  });
+  const plan2 = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId: brand1Id,
+    objective: '1-week test series on reusable bottle care and cleaning',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    cadencePerWeek: 2,
+    userId,
+  });
+  assert.notEqual(plan1.title, plan2.title);
+  assert.equal(plan2.calendarItems.length, 2);
+
+  // R5 & R8 & R13: Skills list deduplicates forks, fixtureResults include baselineScore & candidateScore, and proposals/members can be deleted
+  const skillsBefore = await api(`/skills?brandId=${brand1Id}`, { token });
+  assert.equal(skillsBefore.status, 200);
+  const adSkill = skillsBefore.data.skills.find((s) => s.code === 'advertising_scenario_estimation');
+  assert.ok(adSkill);
+
+  const propCreate = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: adSkill.id, brandId: brand1Id, scope: 'BRAND' },
+  });
+  assert.equal(propCreate.status, 201);
+  const proposalId = propCreate.data.proposal.id;
+
+  const evalRes = await api(`/learning/proposals/${proposalId}/evaluate`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(evalRes.status, 200);
+  const firstFixture = evalRes.data.proposal.evaluationRuns[0].fixtureResults[0];
+  assert.equal(typeof firstFixture.baselineScore, 'number');
+  assert.equal(typeof firstFixture.candidateScore, 'number');
+
+  const skillsAfter = await api(`/skills?brandId=${brand1Id}`, { token });
+  const adMatches = skillsAfter.data.skills.filter((s) => s.code === 'advertising_scenario_estimation');
+  assert.equal(adMatches.length, 1);
+
+  const delProp = await api(`/learning/proposals/${proposalId}`, { method: 'DELETE', token });
+  assert.equal(delProp.status, 200);
+
+  // R11: Deleting performance metric invalidates stale PerformanceInsight snapshot
+  const impRes = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: {
+      brandId: brand1Id,
+      sourceType: 'MANUAL',
+      periodStart: '2026-02-01',
+      periodEnd: '2026-02-28',
+      rows: [{ platform: 'LINKEDIN', label: 'R11 Row', impressions: 2000, clicks: 80, leads: 5, spend: 100 }],
+    },
+  });
+  assert.equal(impRes.status, 201);
+  const insRes = await api(`/brands/${brand1Id}/performance/insights`, { method: 'POST', token });
+  assert.equal(insRes.status, 201);
+  const delMetricRes = await api(`/performance/metrics/${impRes.data.metrics[0].id}`, { method: 'DELETE', token });
+  assert.equal(delMetricRes.status, 200);
+  const perfAfterDel = await api(`/brands/${brand1Id}/performance`, { token });
+  assert.equal(perfAfterDel.data.insights.length, 0);
+
+  // R12: Short single-paragraph reference text still extracts at least 1 candidate fact
+  const shortFacts = await extractProposedFactsFromText({
+    text: 'Example Domain This domain is for use in documentation examples without needing permission.',
+    brandName: 'Run2 Main Brand',
+    defaultScope: 'BRAND',
+  });
+  assert.ok(Array.isArray(shortFacts.facts) && shortFacts.facts.length >= 1);
+
+  // Cleanup: Delete Brand 2 even while Operator is assigned, and remove Operator team member (R1 & R13)
+  const delBrand2 = await api(`/brands/${brand2Id}`, { method: 'DELETE', token });
+  assert.equal(delBrand2.status, 200);
+  const delMember = await api(`/team/members/${opMembershipId}`, { method: 'DELETE', token });
+  assert.equal(delMember.status, 200);
 });

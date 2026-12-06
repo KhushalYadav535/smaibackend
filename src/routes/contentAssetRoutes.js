@@ -82,6 +82,7 @@ router.post('/brands/:brandId/content-plans', requireRole('OWNER', 'ADMIN', 'OPE
       objective: z.string().min(3),
       platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).optional(),
       cadencePerWeek: z.number().int().min(1).max(21).optional(),
+      horizonWeeks: z.number().int().min(1).max(8).optional(),
     })
     .parse(req.body);
 
@@ -92,6 +93,7 @@ router.post('/brands/:brandId/content-plans', requireRole('OWNER', 'ADMIN', 'OPE
     objective: input.objective,
     platforms: input.platforms?.length ? input.platforms : brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
     cadencePerWeek: input.cadencePerWeek || 3,
+    horizonWeeks: input.horizonWeeks,
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });

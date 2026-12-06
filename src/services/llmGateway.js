@@ -274,41 +274,59 @@ export async function searchWebWithOpenRouter({
         messages: [
           {
             role: 'user',
-            content: `Search recent authoritative web sources for: ${cleanQuery}.${domainHint} Summarize the factual key points with accurate citations.`,
+            content: `Search current authoritative public web sources for: ${cleanQuery}.${domainHint}
+Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points.`,
           },
         ],
-        max_tokens: 800,
+        max_tokens: 900,
       }),
       signal: controller.signal,
     });
 
     if (!response.ok) return [];
     const data = await response.json().catch(() => ({}));
+    const rawContent = String(data?.choices?.[0]?.message?.content || '');
     const annotations = data?.choices?.[0]?.message?.annotations || [];
     const seen = new Set();
     const sources = [];
 
-    for (const ann of annotations) {
-      if (ann?.type !== 'url_citation' || !ann?.url_citation?.url) continue;
-      const rawUrl = String(ann.url_citation.url);
-      if (seen.has(rawUrl)) continue;
+    const pushValidUrl = (rawUrl, title, excerptText) => {
+      if (!rawUrl || seen.has(rawUrl)) return;
       try {
-        const parsed = new URL(rawUrl);
-        if (!['http:', 'https:'].includes(parsed.protocol)) continue;
+        const cleanedUrl = String(rawUrl).replace(/[),.;]+$/, '');
+        const parsed = new URL(cleanedUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) return;
         const host = parsed.hostname.toLowerCase();
         if (specifiedWebsitesOnly && allowedDomains.length > 0) {
           const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
-          if (!permitted) continue;
+          if (!permitted) return;
         }
-        seen.add(rawUrl);
+        seen.add(cleanedUrl);
         sources.push({
-          url: rawUrl,
+          url: cleanedUrl,
           hostname: host,
-          title: String(ann.url_citation.title || host),
-          excerpt: String(ann.url_citation.content || data?.choices?.[0]?.message?.content || '').slice(0, 2200),
+          title: String(title || host).slice(0, 140),
+          excerpt: String(excerptText || rawContent || '').slice(0, 2200),
         });
       } catch {
-        // Ignore malformed annotation URL
+        // Ignore malformed URL
+      }
+    };
+
+    for (const ann of annotations) {
+      if (ann?.type !== 'url_citation' || !ann?.url_citation?.url) continue;
+      pushValidUrl(ann.url_citation.url, ann.url_citation.title, ann.url_citation.content || rawContent);
+    }
+
+    // Fallback: parse markdown links or direct URLs emitted in content if annotations list omitted any
+    if (sources.length < maxResults && rawContent) {
+      const mdMatches = [...rawContent.matchAll(/\[([^\]]{3,120})\]\((https?:\/\/[^\s)]+)\)/g)];
+      for (const m of mdMatches) {
+        pushValidUrl(m[2], m[1], rawContent);
+      }
+      const bareMatches = rawContent.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/g) || [];
+      for (const u of bareMatches) {
+        pushValidUrl(u, null, rawContent);
       }
     }
 

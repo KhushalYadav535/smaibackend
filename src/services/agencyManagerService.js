@@ -45,6 +45,8 @@ const IntentAnalysisSchema = z.object({
       channel: z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']).nullable().optional(),
       budget: z.number().nullable().optional(),
       durationDays: z.number().nullable().optional(),
+      horizonWeeks: z.number().int().min(1).max(8).nullable().optional(),
+      cadencePerWeek: z.number().int().min(1).max(21).nullable().optional(),
       researchCategory: z
         .enum(['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND', 'SPECIFIED_SITES', 'SOCIAL_DATA'])
         .nullable()
@@ -53,6 +55,52 @@ const IntentAnalysisSchema = z.object({
     })
     .default({}),
 });
+
+function extractAdParameters(messageText, preferredChannels = []) {
+  const clean = String(messageText || '').replace(/(\d),(\d)/g, '$1$2');
+  const lower = clean.toLowerCase();
+
+  // Prioritize currency-marked amounts ($2500 / 2500 USD) over duration integers ("30 days")
+  const currencyMatch =
+    clean.match(/\$\s*(\d{2,8})(?:\.\d+)?/i) ||
+    clean.match(/\b(\d{2,8})(?:\.\d+)?\s*(?:usd|dollars?|budget)\b/i) ||
+    clean.match(/\bbudget\s*(?:of\s*)?\$?\s*(\d{2,8})\b/i);
+  const parsedBudget = currencyMatch ? Number(currencyMatch[1]) : null;
+
+  let parsedDurationDays = null;
+  const dayMatch = lower.match(/\b(\d{1,3})\s*-\s*day|\b(\d{1,3})\s+days?\b/);
+  const weekMatch = lower.match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
+  const monthMatch = lower.match(/\b(\d{1,2})\s*-?\s*months?\b/);
+  if (dayMatch) parsedDurationDays = Number(dayMatch[1] || dayMatch[2]);
+  else if (weekMatch) parsedDurationDays = Number(weekMatch[1]) * 7;
+  else if (monthMatch) parsedDurationDays = Number(monthMatch[1]) * 30;
+
+  const mentioned = [];
+  if (lower.includes('meta') || lower.includes('facebook') || lower.includes('instagram')) mentioned.push('META_ADS');
+  if (lower.includes('google')) mentioned.push('GOOGLE_ADS');
+  if (lower.includes('linkedin')) mentioned.push('LINKEDIN_ADS');
+
+  let channel = null;
+  if (mentioned.length >= 2 || lower.includes('multi-channel') || lower.includes('multichannel') || lower.includes('across channels')) {
+    channel = 'MULTI_CHANNEL';
+  } else if (mentioned.length === 1) {
+    channel = mentioned[0];
+  } else if (Array.isArray(preferredChannels) && preferredChannels.length >= 2) {
+    channel = 'MULTI_CHANNEL';
+  }
+
+  return { parsedBudget, parsedDurationDays, channel, explicitChannelsCount: mentioned.length };
+}
+
+function extractPlanTiming(messageText) {
+  const lower = String(messageText || '').toLowerCase();
+  const weekMatch = lower.match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
+  const cadenceMatch = lower.match(/\b(\d{1,2})\s*(?:posts?|slots?)\s*(?:per\s*|\/)\s*week\b/);
+  return {
+    horizonWeeks: weekMatch ? Math.max(1, Math.min(8, Number(weekMatch[1]))) : null,
+    cadencePerWeek: cadenceMatch ? Math.max(1, Math.min(21, Number(cadenceMatch[1]))) : null,
+  };
+}
 
 function heuristicIntentClassification(messageText, ctx, pendingClarification) {
   const lower = messageText.toLowerCase();
@@ -65,7 +113,10 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     if (lower.includes('facebook') || lower.includes('fb')) platforms.push('FACEBOOK');
     if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
 
-    const budgetMatch = lower.match(/\$?\s*(\d{2,7})/);
+    const { parsedBudget, parsedDurationDays, channel } = extractAdParameters(
+      messageText,
+      ctx.brand.preferredChannels
+    );
     return {
       intent: pendingClarification.originalIntent || 'STRATEGY',
       riskClass: 'MATERIAL_RECORD_CHANGE',
@@ -75,8 +126,9 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
         objective: messageText,
         topic: messageText,
         platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
-        budget: budgetMatch ? Number(budgetMatch[1]) : 1500,
-        durationDays: 30,
+        channel: channel || 'MULTI_CHANNEL',
+        budget: parsedBudget || 1500,
+        durationDays: parsedDurationDays || 30,
       },
     };
   }
@@ -109,8 +161,11 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
   }
 
   if (lower.includes('ad') && (lower.includes('budget') || lower.includes('simulat') || lower.includes('cost') || lower.includes('spend'))) {
-    const budgetMatch = lower.match(/\$?\s*(\d{2,7})/);
-    if (!budgetMatch && wordCount < 7) {
+    const { parsedBudget, parsedDurationDays, channel } = extractAdParameters(
+      messageText,
+      ctx.brand.preferredChannels
+    );
+    if (!parsedBudget && wordCount < 7) {
       return {
         intent: 'AD_SIMULATION',
         riskClass: 'RECOMMENDATION',
@@ -132,15 +187,9 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
       clarificationQuestion: null,
       extractedParams: {
         objective: messageText,
-        channel: lower.includes('linkedin')
-          ? 'LINKEDIN_ADS'
-          : lower.includes('google')
-          ? 'GOOGLE_ADS'
-          : lower.includes('meta') || lower.includes('facebook') || lower.includes('instagram')
-          ? 'META_ADS'
-          : 'MULTI_CHANNEL',
-        budget: budgetMatch ? Number(budgetMatch[1]) : 1500,
-        durationDays: 30,
+        channel: channel || 'MULTI_CHANNEL',
+        budget: parsedBudget || 1500,
+        durationDays: parsedDurationDays || 30,
       },
     };
   }
@@ -174,6 +223,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     if (lower.includes('instagram')) platforms.push('INSTAGRAM');
     if (lower.includes('facebook')) platforms.push('FACEBOOK');
     if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
+    const planTiming = extractPlanTiming(messageText);
     return {
       intent: 'CONTENT_PLAN',
       riskClass: 'INTERNAL_DRAFT',
@@ -183,6 +233,8 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
         objective: messageText,
         topic: messageText,
         platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+        horizonWeeks: planTiming.horizonWeeks,
+        cadencePerWeek: planTiming.cadencePerWeek,
       },
     };
   }
@@ -293,6 +345,7 @@ export async function handleAgencyConversationMessage({
     where: { id: conversationId, tenantId },
     include: {
       messages: { orderBy: { createdAt: 'desc' }, take: 8 },
+      attachments: { orderBy: { createdAt: 'desc' }, take: 5 },
     },
   });
   if (!conversation) {
@@ -315,9 +368,51 @@ export async function handleAgencyConversationMessage({
   const hydratedDocs = attachmentIds?.length
     ? await prisma.knowledgeDocument.findMany({
         where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
-        select: { id: true, title: true, originalFilename: true, mimeType: true, extractedText: true },
+        select: {
+          id: true,
+          title: true,
+          originalFilename: true,
+          mimeType: true,
+          extractedText: true,
+          proposedFacts: true,
+        },
       })
     : [];
+
+  // Also include recent attachments uploaded earlier in this thread if no new IDs were passed
+  let threadContextAssets = hydratedAssets;
+  let threadContextDocs = hydratedDocs;
+  if (attachmentIds.length === 0 && Array.isArray(conversation.attachments) && conversation.attachments.length > 0) {
+    const assetIdsFromThread = conversation.attachments
+      .filter((a) => a.attachmentType === 'CREATIVE_ASSET')
+      .map((a) => a.targetId);
+    const docIdsFromThread = conversation.attachments
+      .filter((a) => a.attachmentType === 'KNOWLEDGE_DOCUMENT')
+      .map((a) => a.targetId);
+    const [prevAssets, prevDocs] = await Promise.all([
+      assetIdsFromThread.length
+        ? prisma.creativeAsset.findMany({
+            where: { tenantId, brandId: conversation.brandId, id: { in: assetIdsFromThread } },
+            select: { id: true, originalFilename: true, mimeType: true, rightsNotes: true, aiMetadata: true },
+          })
+        : [],
+      docIdsFromThread.length
+        ? prisma.knowledgeDocument.findMany({
+            where: { tenantId, brandId: conversation.brandId, id: { in: docIdsFromThread } },
+            select: {
+              id: true,
+              title: true,
+              originalFilename: true,
+              mimeType: true,
+              extractedText: true,
+              proposedFacts: true,
+            },
+          })
+        : [],
+    ]);
+    threadContextAssets = prevAssets;
+    threadContextDocs = prevDocs;
+  }
 
   for (const a of hydratedAssets) {
     await prisma.conversationAttachment.create({
@@ -401,6 +496,34 @@ RULES (Progressive Discovery v2.0 Section 4.3):
   let analysis = analysisRes.data;
   if (skipClarification && analysis.needsClarification) {
     analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
+  }
+
+  // Deterministic parameter backstop for explicit ad budgets/channels & plan durations
+  const explicitAd = extractAdParameters(messageText, ctx.brand.preferredChannels);
+  const explicitPlan = extractPlanTiming(messageText);
+  if (analysis.intent === 'AD_SIMULATION' || pendingClarification?.originalIntent === 'AD_SIMULATION') {
+    analysis = {
+      ...analysis,
+      extractedParams: {
+        ...(analysis.extractedParams || {}),
+        budget: explicitAd.parsedBudget ?? analysis.extractedParams?.budget ?? 1500,
+        durationDays: explicitAd.parsedDurationDays ?? analysis.extractedParams?.durationDays ?? 30,
+        channel:
+          explicitAd.explicitChannelsCount >= 2
+            ? 'MULTI_CHANNEL'
+            : explicitAd.channel || analysis.extractedParams?.channel || 'MULTI_CHANNEL',
+      },
+    };
+  }
+  if (analysis.intent === 'CONTENT_PLAN') {
+    analysis = {
+      ...analysis,
+      extractedParams: {
+        ...(analysis.extractedParams || {}),
+        horizonWeeks: explicitPlan.horizonWeeks ?? analysis.extractedParams?.horizonWeeks ?? 2,
+        cadencePerWeek: explicitPlan.cadencePerWeek ?? analysis.extractedParams?.cadencePerWeek ?? 3,
+      },
+    };
   }
 
   // Handle pending clarification flow cleanly
@@ -521,13 +644,31 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     business: ctx.business,
     confirmedFacts: ctx.confirmedFacts,
     activeStrategy: ctx.activeStrategy,
-    attachedAssets: hydratedAssets,
-    attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title, excerpt: (d.extractedText || '').slice(0, 1200) })),
+    attachedAssets: threadContextAssets.map((a) => ({
+      id: a.id,
+      originalFilename: a.originalFilename,
+      mimeType: a.mimeType,
+      rightsNotes: a.rightsNotes,
+      captionSuggestion: a.aiMetadata?.captionSuggestion || '',
+      altText: a.aiMetadata?.altText || '',
+      tagsSuggestion: a.aiMetadata?.tagsSuggestion || [],
+    })),
+    attachedDocuments: threadContextDocs.map((d) => ({
+      id: d.id,
+      title: d.title,
+      originalFilename: d.originalFilename || d.title,
+      excerpt: (d.extractedText || '').slice(0, 3500),
+      proposedFacts: Array.isArray(d.proposedFacts)
+        ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`)
+        : [],
+    })),
     platforms: analysis.extractedParams?.platforms || ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
     topic: analysis.extractedParams?.topic || effectiveObjective,
     channel: analysis.extractedParams?.channel || 'MULTI_CHANNEL',
     budget: analysis.extractedParams?.budget || 1500,
     durationDays: analysis.extractedParams?.durationDays || 30,
+    horizonWeeks: analysis.extractedParams?.horizonWeeks || 2,
+    cadencePerWeek: analysis.extractedParams?.cadencePerWeek || 3,
     researchCategory: analysis.extractedParams?.researchCategory || 'MARKET_INDUSTRY',
     targetUrls: analysis.extractedParams?.targetUrls || [],
   };

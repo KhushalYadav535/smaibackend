@@ -8,6 +8,7 @@ import { generatePerformanceInsights, importPerformanceMetrics } from '../servic
 import { runAdSimulation } from '../services/adSimulationService.js';
 import {
   activateSkillVersion,
+  deleteSkillProposal,
   evaluateProposal,
   generateSkillProposal,
   recordFeedback,
@@ -176,8 +177,14 @@ router.delete('/performance/metrics/:metricId', requireRole('OWNER', 'ADMIN', 'O
     where: { id: req.params.metricId, tenantId: req.auth.tenantId },
   });
   if (!existing) throw new NotFoundError('Performance metric not found.');
-  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
-  await prisma.performanceMetric.delete({ where: { id: existing.id } });
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  await prisma.$transaction([
+    prisma.performanceMetric.delete({ where: { id: existing.id } }),
+    // Invalidate prior PerformanceInsight snapshots whenever underlying metric records are deleted
+    prisma.performanceInsight.deleteMany({
+      where: { tenantId: req.auth.tenantId, brandId: existing.brandId },
+    }),
+  ]);
   res.json({ deleted: true });
 });
 
@@ -269,15 +276,48 @@ router.get('/agents', async (_req, res) => {
 });
 
 router.get('/skills', async (req, res) => {
-  const skills = await prisma.skillDefinition.findMany({
-    where: {
-      OR: [{ tenantId: null }, { tenantId: req.auth.tenantId }],
-    },
-    include: {
-      versions: { orderBy: { version: 'desc' } },
-    },
-    orderBy: { name: 'asc' },
-  });
+  const requestedBrandId = req.query.brandId ? String(req.query.brandId) : null;
+  const [rawSkills, activeBrands] = await Promise.all([
+    prisma.skillDefinition.findMany({
+      where: {
+        OR: [{ tenantId: null }, { tenantId: req.auth.tenantId }],
+      },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+      },
+      orderBy: [{ name: 'asc' }, { scope: 'asc' }],
+    }),
+    prisma.brand.findMany({
+      where: { tenantId: req.auth.tenantId },
+      select: { id: true },
+    }),
+  ]);
+
+  const validBrandIds = new Set(activeBrands.map((b) => b.id));
+  const eligible = rawSkills.filter((s) => !s.brandId || validBrandIds.has(s.brandId));
+
+  // Deduplicate effective skills by code for active brand (prefer matching BRAND fork > BUSINESS/TENANT > PLATFORM)
+  const rank = (s) => {
+    if (requestedBrandId && s.scope === 'BRAND' && s.brandId === requestedBrandId) return 4;
+    if (!requestedBrandId && s.scope === 'PLATFORM') return 4;
+    if (s.scope === 'BUSINESS' && s.tenantId === req.auth.tenantId) return 3;
+    if (s.scope === 'AGENT' && s.tenantId === req.auth.tenantId) return 2;
+    if (s.scope === 'PLATFORM') return 1;
+    return 0;
+  };
+
+  const bestByCode = new Map();
+  for (const skill of eligible) {
+    if (requestedBrandId && skill.scope === 'BRAND' && skill.brandId !== requestedBrandId) {
+      continue;
+    }
+    const existing = bestByCode.get(skill.code);
+    if (!existing || rank(skill) > rank(existing)) {
+      bestByCode.set(skill.code, skill);
+    }
+  }
+
+  const skills = Array.from(bestByCode.values()).sort((a, b) => a.name.localeCompare(b.name));
   res.json({ skills });
 });
 
@@ -396,6 +436,16 @@ router.post('/learning/proposals/:proposalId/approve', async (req, res) => {
     correlationId: req.correlationId,
   });
   res.json({ skill });
+});
+
+router.delete('/learning/proposals/:proposalId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const result = await deleteSkillProposal({
+    tenantId: req.auth.tenantId,
+    proposalId: req.params.proposalId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
 });
 
 router.post('/learning/skills/:skillId/rollback', async (req, res) => {

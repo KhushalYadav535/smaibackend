@@ -400,13 +400,18 @@ Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed
     });
   }
 
-  const fixtureResults = evalOutcome.data.fixtureResults;
+  const fixtureResults = evalOutcome.data.fixtureResults || [];
+  const baselineScore = baseVer?.evalScore ?? 0.88;
+  const enrichedFixtures = fixtureResults.map((f) => ({
+    ...f,
+    baselineScore,
+    candidateScore: f.score,
+  }));
   const candidateScore =
-    fixtureResults.length > 0
-      ? Number((fixtureResults.reduce((sum, f) => sum + f.score, 0) / fixtureResults.length).toFixed(3))
+    enrichedFixtures.length > 0
+      ? Number((enrichedFixtures.reduce((sum, f) => sum + f.score, 0) / enrichedFixtures.length).toFixed(3))
       : 0;
-  const baselineScore = baseVer?.evalScore || 0.88;
-  const allFixturesPassed = fixtureResults.every((f) => f.passed);
+  const allFixturesPassed = enrichedFixtures.every((f) => f.passed);
   const passed = !unsafeOverride && allFixturesPassed && candidateScore >= baselineScore;
 
   const evalSummary = {
@@ -418,11 +423,11 @@ Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed
     candidateScore,
     delta: Number((candidateScore - baselineScore).toFixed(3)),
     passed,
-    fixtureResults,
+    fixtureResults: enrichedFixtures,
   };
 
   await prisma.$transaction(async (tx) => {
-    for (const f of fixtureResults) {
+    for (const f of enrichedFixtures) {
       await tx.skillEvaluation.create({
         data: {
           tenantId,
@@ -432,7 +437,7 @@ Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed
           fixtureName: f.name,
           passed: f.passed,
           score: f.score,
-          rubricDetail: { notes: f.notes, evaluatorModel: evalOutcome.meta.modelUsed },
+          rubricDetail: { notes: f.notes, evaluatorModel: evalOutcome.meta.modelUsed, baselineScore },
         },
       });
     }
@@ -444,7 +449,7 @@ Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed
         baselineScore,
         candidateScore,
         passed,
-        fixtureResults,
+        fixtureResults: enrichedFixtures,
         evaluatorModel: evalOutcome.meta.modelUsed,
       },
     });
@@ -625,4 +630,50 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
     where: { id: skill.id },
     include: { versions: { orderBy: { version: 'desc' } } },
   });
+}
+
+export async function deleteSkillProposal({ tenantId, proposalId, userId, correlationId = null }) {
+  const proposal = await prisma.improvementProposal.findFirst({
+    where: { id: proposalId, tenantId },
+    include: { skill: { include: { versions: true } } },
+  });
+  if (!proposal) throw new NotFoundError('Improvement proposal not found.');
+
+  await prisma.$transaction(async (tx) => {
+    await tx.approval.updateMany({
+      where: {
+        tenantId,
+        objectType: 'SKILL_ACTIVATION',
+        objectId: proposal.id,
+        status: 'PENDING',
+      },
+      data: { status: 'WITHDRAWN' },
+    });
+
+    await tx.improvementProposal.delete({ where: { id: proposal.id } });
+
+    if (proposal.candidateVersion && proposal.candidateVersion !== proposal.skill.activeVersionNumber) {
+      await tx.skillVersion.deleteMany({
+        where: {
+          skillId: proposal.skillId,
+          version: proposal.candidateVersion,
+          status: { in: ['DRAFT', 'REJECTED', 'APPROVED'] },
+        },
+      });
+    }
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId: proposal.businessId,
+    brandId: proposal.brandId,
+    actorId: userId,
+    action: 'LEARNING_PROPOSAL_DELETED',
+    objectType: 'IMPROVEMENT_PROPOSAL',
+    objectId: proposal.id,
+    objectVersion: proposal.candidateVersion,
+    correlationId,
+  });
+
+  return { deleted: true, proposalId: proposal.id };
 }
