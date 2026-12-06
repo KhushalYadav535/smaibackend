@@ -17,9 +17,24 @@ import performanceLearningRoutes from './routes/performanceLearningRoutes.js';
 
 export function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
+
   const isTest = process.env.NODE_ENV === 'test';
   const authLimiter = createRateLimiter({ windowMs: 60_000, max: isTest ? 500 : 40, keyPrefix: 'auth' });
   const apiLimiter = createRateLimiter({ windowMs: 60_000, max: isTest ? 2000 : 240, keyPrefix: 'api' });
+
+  const allowedOrigins = Array.from(
+    new Set(
+      [
+        ...String(env.frontendUrl || '')
+          .split(',')
+          .map((u) => u.trim().replace(/\/+$/, ''))
+          .filter(Boolean),
+        'http://localhost:3000',
+        'http://127.0.0.1:3000',
+      ]
+    )
+  );
 
   app.use(
     helmet({
@@ -28,7 +43,12 @@ export function createApp() {
   );
   app.use(
     cors({
-      origin: [env.frontendUrl, 'http://127.0.0.1:3000'],
+      origin(origin, callback) {
+        if (!origin) return callback(null, true);
+        const clean = origin.replace(/\/+$/, '');
+        if (allowedOrigins.includes(clean)) return callback(null, true);
+        return callback(new Error(`Origin ${origin} not allowed by CORS`), false);
+      },
       credentials: true,
     })
   );

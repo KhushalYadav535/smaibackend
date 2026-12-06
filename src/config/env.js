@@ -43,5 +43,7 @@ export const env = {
     timeoutMs: Number(process.env.OPENROUTER_TIMEOUT_MS || 30000),
   },
 
-  storageDir: path.resolve(__dirname, '../../storage/uploads'),
+  storageDir: process.env.STORAGE_DIR
+    ? path.resolve(process.env.STORAGE_DIR)
+    : path.resolve(__dirname, '../../storage/uploads'),
 };
