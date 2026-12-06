@@ -4,6 +4,7 @@ import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
 import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
+import { syncAndCleanupNotifications } from '../services/auditService.js';
 import { emitActivityEvent, runWorkflow } from '../services/workflowEngine.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -185,7 +186,8 @@ router.delete('/approvals/:approvalId', requireRole('OWNER', 'ADMIN', 'APPROVER'
 });
 
 router.get('/notifications', async (req, res) => {
-  const [rawNotifications, activeBrands, pendingApprovals] = await Promise.all([
+  await syncAndCleanupNotifications(req.auth.tenantId);
+  const [rawNotifications, activeBrands] = await Promise.all([
     prisma.notification.findMany({
       where: { tenantId: req.auth.tenantId },
       orderBy: { createdAt: 'desc' },
@@ -195,24 +197,19 @@ router.get('/notifications', async (req, res) => {
       where: { tenantId: req.auth.tenantId },
       select: { id: true },
     }),
-    prisma.approval.findMany({
-      where: { tenantId: req.auth.tenantId, status: 'PENDING' },
-      select: { id: true },
-    }),
   ]);
 
   const validBrands = new Set(activeBrands.map((b) => b.id));
-  const pendingApprovalIds = new Set(pendingApprovals.map((a) => a.id));
+  const seenKeys = new Set();
+  const notifications = [];
 
-  const notifications = rawNotifications
-    .filter((n) => !n.brandId || validBrands.has(n.brandId))
-    .map((n) => {
-      const approvalId = n.metadata && typeof n.metadata === 'object' ? n.metadata.approvalId : null;
-      if (n.type === 'APPROVAL_REQUIRED' && approvalId && !pendingApprovalIds.has(approvalId)) {
-        return { ...n, isRead: true };
-      }
-      return n;
-    });
+  for (const n of rawNotifications) {
+    if (n.brandId && !validBrands.has(n.brandId)) continue;
+    const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}::${n.isRead ? '1' : '0'}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    notifications.push(n);
+  }
 
   res.json({ notifications });
 });

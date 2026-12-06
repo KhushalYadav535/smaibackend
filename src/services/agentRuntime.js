@@ -156,7 +156,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
         recommendations: res.job.recommendations,
       },
       rationale: `Completed ${ctx.researchCategory || 'MARKET_INDUSTRY'} research with ${res.findings.length} recorded finding(s).`,
-      evidenceRefs: res.findings.map((f) => `${f.sourceTitle} (${f.sourceUrl})`),
+      evidenceRefs: Array.from(new Set(res.findings.map((f) => `${f.sourceTitle} (${f.sourceUrl})`))),
       assumptions: res.job.gaps || [],
       limitations: res.findings.some((f) => !f.isVerified)
         ? ['Unverified synthesized findings are explicitly labelled with LOW confidence.']
@@ -183,9 +183,19 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
-When attachedDocuments or attachedAssets are supplied, explicitly incorporate their key facts/messages and reference visual creative direction in the strategy.
+Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
+When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
+
+    const objectiveTitleHint = String(task.objective || '')
+      .replace(/^(create|generate|build|draft)\s+(a\s+)?(new\s+)?(marketing\s+)?strategy\s*(for|to|about|on)?\s*/i, '')
+      .trim()
+      .slice(0, 56);
+    const attachedAssetLabels = (ctx.attachedAssets || [])
+      .slice(0, 4)
+      .map((a) => a.conceptTitle || a.filename || a.summary)
+      .filter(Boolean);
 
     const userPrompt = JSON.stringify({
       objective: task.objective,
@@ -213,8 +223,10 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       schema: StrategyOutputSchema,
       temperature: 0.3,
       offlineFallback: () => ({
-        title: `${brand.name} Growth & Positioning Strategy`,
-        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${task.objective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}.`,
+        title: objectiveTitleHint
+          ? `${brand.name} — ${objectiveTitleHint}`
+          : `${brand.name} Growth & Positioning Strategy`,
+        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${task.objective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
         objectives: [task.objective, 'Increase qualified audience engagement and pipeline conversion'],
         audienceSegments: [
           {
@@ -233,10 +245,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         channelRecommendations: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).map((ch) => ({
           channel: ch,
           role: 'Primary organic & demand-capture channel',
-          rationale: `Matches ${brand.name}'s confirmed audience profile and content format strengths.`,
+          rationale: `Matches ${brand.name}'s confirmed audience profile and content format strengths.${attachedAssetLabels.length ? ` Feature attached visual(s): ${attachedAssetLabels.join(', ')}.` : ''}`,
         })),
         contentPillars: ['Educational Deep-Dives', 'Customer Proof & Use Cases', 'Product & Offer Spotlights'],
-        campaignOpportunities: ['Flagship Launch & Lead Magnet Sprint (4 weeks)', 'Customer Proof Spotlight Series'],
+        campaignOpportunities: [
+          'Flagship Launch & Lead Magnet Sprint (4 weeks)',
+          'Customer Proof Spotlight Series',
+          ...(attachedAssetLabels.length ? [`Visual Spotlight featuring ${attachedAssetLabels.join(', ')}`] : []),
+        ],
         measurementFramework: [
           { kpi: 'Qualified Click-Through Rate (CTR)', targetGuidance: 'Track baseline over first 30 days before setting target lift.' },
           { kpi: 'Engagement Rate & Saves', targetGuidance: 'Monitor pillar-by-pillar resonance weekly.' },
@@ -253,6 +269,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
       { check: 'human_approval_gate', status: 'PASS', detail: 'Submitted for human review before activation.' },
     ];
+    const dedupedEvidenceRefs = Array.from(
+      new Set(researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`))
+    );
 
     const strategy = await createStrategyRecord({
       tenantId: workflow.tenantId,
@@ -263,7 +282,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       userId: workflow.createdById,
       versionPayload: {
         ...aiRes.data,
-        evidenceRefs: researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`),
+        evidenceRefs: dedupedEvidenceRefs,
         qualityChecks,
       },
       submitForApproval: true,
@@ -277,7 +296,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       deliverableType: 'MARKETING_STRATEGY',
       deliverable: { strategyId: strategy.id, title: strategy.title, version: strategy.currentVersion, status: strategy.status },
       rationale: aiRes.data.rationale,
-      evidenceRefs: researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`),
+      evidenceRefs: dedupedEvidenceRefs,
       assumptions: aiRes.data.assumptions,
       limitations: ['Strategy remains IN_REVIEW until approved by an authorised human reviewer.'],
       qualityChecks,

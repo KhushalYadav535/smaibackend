@@ -472,17 +472,38 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
   return { contentId: item.id, version: item.currentVersion, approval };
 }
 
-const ContentPlanSchema = z.object({
+const normalizePlanPlatform = (val) => {
+  const up = String(val || 'LINKEDIN').toUpperCase().trim();
+  if (up.includes('LINKEDIN')) return 'LINKEDIN';
+  if (up.includes('INSTA') || up === 'IG') return 'INSTAGRAM';
+  if (up.includes('FACE') || up === 'FB') return 'FACEBOOK';
+  if (up === 'X' || up.includes('TWITTER')) return 'X';
+  return 'LINKEDIN';
+};
+
+const normalizePlanContentType = (val) => {
+  const up = String(val || 'SINGLE_IMAGE').toUpperCase().trim();
+  if (up.includes('CAROUSEL') || up.includes('SLIDE')) return 'CAROUSEL';
+  if (up.includes('VIDEO') || up.includes('REEL') || up.includes('SHORT')) return 'SHORT_VIDEO_SCRIPT';
+  if (up.includes('CAPTION')) return 'CAPTION_VARIANTS';
+  if (up.includes('TEXT') || up.includes('THREAD') || up.includes('ARTICLE')) return 'TEXT_POST';
+  return 'SINGLE_IMAGE';
+};
+
+export const ContentPlanSchema = z.object({
   title: z.string(),
-  cadencePerWeek: z.number().int().min(1).max(21),
-  pillars: z.array(z.object({ pillar: z.string(), purpose: z.string(), formats: z.array(z.string()) })),
+  cadencePerWeek: z.preprocess((v) => Math.max(1, Math.min(21, Math.round(Number(v) || 3))), z.number().int().min(1).max(21)),
+  pillars: z.array(z.object({ pillar: z.string(), purpose: z.string(), formats: z.array(z.string()).default([]) })),
   calendarItems: z.array(
     z.object({
       dayLabel: z.string(),
-      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X']),
+      platform: z.preprocess(normalizePlanPlatform, z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])),
       pillar: z.string(),
       topic: z.string(),
-      contentType: z.enum(['TEXT_POST', 'SINGLE_IMAGE', 'CAROUSEL', 'SHORT_VIDEO_SCRIPT', 'CAPTION_VARIANTS']),
+      contentType: z.preprocess(
+        normalizePlanContentType,
+        z.enum(['TEXT_POST', 'SINGLE_IMAGE', 'CAROUSEL', 'SHORT_VIDEO_SCRIPT', 'CAPTION_VARIANTS'])
+      ),
     })
   ),
   rationale: z.string(),
@@ -554,22 +575,36 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     offlineFallback: () => {
       const cleanObjectiveTheme = String(objective || 'Editorial Growth')
         .replace(/^TEST\d*\s*[^:]*:\s*/i, '')
+        .replace(/^(?:create|build|generate|make|draft)\s+(?:a\s+)?(?:\d+[-\s]*weeks?\s+)?(?:content\s+)?(?:plan|calendar|series)\s+(?:for\s+[^,.:]+)?(?:with\s+specific\s+post\s+topics\s*)?(?:focused\s+on\s+|about\s+|on\s+|for\s+)?/i, '')
         .trim()
         .slice(0, 48);
-      const focusPhrase = cleanObjectiveTheme || 'Core Brand Value';
-      const pillars = [
-        { pillar: `${focusPhrase} Education`, purpose: `Actionable guidance tailored to ${focusPhrase}`, formats: ['CAROUSEL', 'TEXT_POST'] },
-        { pillar: 'Real-World Use Cases', purpose: `Practical proof & customer routines for ${focusPhrase}`, formats: ['SINGLE_IMAGE'] },
-        { pillar: 'Community Q&A & Tips', purpose: `Address buyer questions around ${focusPhrase}`, formats: ['CAPTION_VARIANTS', 'TEXT_POST'] },
-      ];
-      const baseAngles = [
-        `How to Get Better Results with ${focusPhrase} (Step-by-Step Guide)`,
-        `Common Mistakes to Avoid: ${focusPhrase} Best Practices`,
-        `Inside Look: Our Checklist for Everyday ${focusPhrase}`,
-        `Myth vs Fact: What Really Matters for ${focusPhrase}`,
-        `Customer Spotlight: Real Outcomes Around ${focusPhrase}`,
-        `Quick Tips & Weekly Takeaways on ${focusPhrase}`,
-      ];
+      const focusPhrase = cleanObjectiveTheme || `${ctx.brand.name} Core Offers`;
+      const isCareSeries = /care|clean|maint|reuse|usage/i.test(objective || '');
+      const pillars = isCareSeries
+        ? [
+            { pillar: 'Daily Bottle Care & Longevity', purpose: `Teach easy cleaning & care routines`, formats: ['CAROUSEL', 'SHORT_VIDEO_SCRIPT'] },
+            { pillar: 'Sustainability Habits', purpose: `Connect daily care habits to zero-waste impact`, formats: ['SINGLE_IMAGE', 'TEXT_POST'] },
+          ]
+        : [
+            { pillar: `${focusPhrase} Education`, purpose: `Actionable guidance tailored to ${focusPhrase}`, formats: ['CAROUSEL', 'TEXT_POST'] },
+            { pillar: 'Real-World Use Cases', purpose: `Practical proof & customer routines for ${focusPhrase}`, formats: ['SINGLE_IMAGE'] },
+            { pillar: 'Community Q&A & Tips', purpose: `Address buyer questions around ${focusPhrase}`, formats: ['CAPTION_VARIANTS', 'TEXT_POST'] },
+          ];
+      const baseAngles = isCareSeries
+        ? [
+            'Daily Rinse & Deep-Clean Guide: Keeping Reusable Bottles Fresh in 2 Minutes',
+            'Seal, Cap & Gasket Care Checklist to Extend Bottle Lifespan by Years',
+            'Cold Brew, Infusions & Tea: Flavor-Free Cleaning Tips After Every Refill',
+            'Travel-Ready Bottle Maintenance: Simple Hygiene Habits for Busy Teams',
+          ]
+        : [
+            `${focusPhrase} — Top 3 Practical Habits Buyers Rely On Weekly`,
+            `Customer Spotlight: Real Everyday Value with ${focusPhrase}`,
+            `Pre-Purchase Checklist: What to Look For in ${focusPhrase}`,
+            `Myth vs Reality: Breaking Down ${focusPhrase}`,
+            `Behind the Design: How ${ctx.brand.name} Delivers on Quality`,
+            `Founder Q&A: Answering Your Top Questions on ${focusPhrase}`,
+          ];
       const calendarItems = Array.from({ length: targetSlots }, (_, idx) => {
         const weekNum = Math.floor(idx / cadencePerWeek) + 1;
         const slotNum = (idx % cadencePerWeek) + 1;
@@ -580,16 +615,16 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
           dayLabel: `Week ${Math.min(weekNum, effectiveWeeks)} — Day ${slotNum * 2 - 1}`,
           platform: p,
           pillar: pillarObj.pillar,
-          topic: `${ctx.brand.name}: ${angle}`,
+          topic: angle,
           contentType: p === 'X' ? 'TEXT_POST' : idx % 3 === 0 ? 'CAROUSEL' : 'SINGLE_IMAGE',
         };
       });
       return {
-        title: `${ctx.brand.name}: ${cleanObjectiveTheme} (${effectiveWeeks}-Week Plan)`,
+        title: `${ctx.brand.name}: ${focusPhrase} (${effectiveWeeks}-Week Plan)`,
         cadencePerWeek,
         pillars,
         calendarItems,
-        rationale: `Mapped ${calendarItems.length} objective-specific posts across ${effectiveWeeks} week(s) (${cadencePerWeek}/week) for "${cleanObjectiveTheme}".`,
+        rationale: `Mapped ${calendarItems.length} objective-specific posts across ${effectiveWeeks} week(s) (${cadencePerWeek}/week) for "${focusPhrase}".`,
       };
     },
   });

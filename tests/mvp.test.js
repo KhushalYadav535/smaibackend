@@ -18,6 +18,7 @@ import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEn
 import { executeSpecialistTask } from '../src/services/agentRuntime.js';
 import { handleAgencyConversationMessage } from '../src/services/agencyManagerService.js';
 import {
+  ContentPlanSchema,
   createContentRecord,
   updateContentRecord,
   submitContentForApproval,
@@ -1167,4 +1168,246 @@ test('14. R1-R13 regressions: OWNER access during brand restriction, OAuth URL c
   assert.equal(delBrand2.status, 200);
   const delMember = await api(`/team/members/${opMembershipId}`, { method: 'DELETE', token });
   assert.equal(delMember.status, 200);
+});
+
+test('15. Run 3 QA regressions: publish routing (T2), verbatim Brain extraction (T3), mixed-case content plans (T4), archived threads (T5), business/proposal delete & rollback cleanup (T8), and notification sync (R5)', async () => {
+  const uniq = Date.now() + 299;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run3 Owner',
+      email: `run3_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run3 Tenant ${uniq}`,
+      businessName: 'Run3 Primary Biz',
+      brandName: 'Run3 Primary Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // T2: Publish intent takes precedence over "launch" keyword
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'T2/T5 Routing Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  const pubMsg = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: convId,
+    userId,
+    messageText: 'Publish the approved TEST3 launch post v1 now',
+    skipClarification: true,
+  });
+  assert.equal(pubMsg.workflow.intent, 'PUBLISH_PREP');
+  await ensureWorkflowFinished(pubMsg.workflow.id);
+
+  // T5: Archiving a thread removes it from active GET /conversations list
+  const archRes = await api(`/conversations/${convId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'ARCHIVED' },
+  });
+  assert.equal(archRes.status, 200);
+  const activeConvs = await api(`/conversations?brandId=${brandId}`, { token });
+  assert.equal(activeConvs.status, 200);
+  assert.equal(activeConvs.data.conversations.some((c) => c.id === convId), false);
+  const archivedConvs = await api(`/conversations?brandId=${brandId}&status=ARCHIVED`, { token });
+  assert.equal(archivedConvs.status, 200);
+  assert.equal(archivedConvs.data.conversations.some((c) => c.id === convId), true);
+
+  // T3: Verbatim deterministic extraction for structured Key: Value briefs with zero invented metadata
+  const kvFacts = await extractProposedFactsFromText({
+    text: [
+      'Brand Name: EcoSip Bottles',
+      'Tagline: Hydrate without single-use plastic',
+      'Target Audience: Busy commuters and outdoor hikers',
+      'Core Offer: Insulated steel bottles with 24h cold retention',
+    ].join('\n'),
+    brandName: 'EcoSip Bottles',
+    defaultScope: 'BRAND',
+  });
+  assert.ok(Array.isArray(kvFacts.facts) && kvFacts.facts.length >= 3);
+  assert.ok(kvFacts.facts.some((f) => f.value.includes('Hydrate without single-use plastic')));
+  for (const invented of ['Document Type', 'Creation Date', 'Purpose', 'Document Summary']) {
+    assert.equal(
+      kvFacts.facts.some((f) => f.title === invented),
+      false,
+      `Should not invent "${invented}" fact`
+    );
+  }
+
+  // T4: ContentPlanSchema normalizes mixed-case platforms, aliases, and cadence strings cleanly
+  const normalizedPlan = ContentPlanSchema.parse({
+    title: 'T4 Mixed Case Content Plan',
+    cadencePerWeek: '2',
+    pillars: [
+      { pillar: 'Product Education', purpose: 'Teach bottle care & hygiene', formats: ['CAROUSEL'] },
+      { pillar: 'How-To', purpose: 'Quick care walkthroughs', formats: ['SHORT_VIDEO_SCRIPT'] },
+    ],
+    calendarItems: [
+      {
+        dayLabel: 'Week 1 - Mon',
+        platform: 'LinkedIn',
+        contentType: 'Carousel',
+        pillar: 'Product Education',
+        topic: 'Daily care checklist for insulated steel bottles',
+      },
+      {
+        dayLabel: 'Week 1 - Thu',
+        platform: 'instagram',
+        contentType: 'Video',
+        pillar: 'How-To',
+        topic: 'Deep-cleaning lid seals without harsh chemicals',
+      },
+    ],
+    rationale: 'Balanced organic mix across buyer awareness and care retention.',
+  });
+  assert.equal(normalizedPlan.cadencePerWeek, 2);
+  assert.equal(normalizedPlan.calendarItems[0].platform, 'LINKEDIN');
+  assert.equal(normalizedPlan.calendarItems[0].contentType, 'CAROUSEL');
+  assert.equal(normalizedPlan.calendarItems[1].platform, 'INSTAGRAM');
+  assert.equal(normalizedPlan.calendarItems[1].contentType, 'SHORT_VIDEO_SCRIPT');
+
+  // T8: Business DELETE works on secondary businesses, blocks last business, removes ACTIVATED proposals, and rollback withdraws pending skill approvals
+  const biz2Res = await api('/businesses', {
+    method: 'POST',
+    token,
+    body: { name: 'Run3 Temp Biz', industry: 'Consumer Goods', geography: 'Global' },
+  });
+  assert.equal(biz2Res.status, 201);
+  const biz2Id = biz2Res.data.business.id;
+  const brandInBiz2Res = await api(`/businesses/${biz2Id}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Run3 Temp Brand', preferredChannels: ['LINKEDIN'] },
+  });
+  assert.equal(brandInBiz2Res.status, 201);
+  const delBiz2Res = await api(`/businesses/${biz2Id}`, { method: 'DELETE', token });
+  assert.equal(delBiz2Res.status, 200);
+  assert.equal(delBiz2Res.data.deleted, true);
+  const delLastBizRes = await api(`/businesses/${businessId}`, { method: 'DELETE', token });
+  assert.equal(delLastBizRes.status, 400);
+
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  assert.equal(skillsRes.status, 200);
+  const targetSkill = skillsRes.data.skills.find((s) => s.code === 'social_post_generation') || skillsRes.data.skills[0];
+  assert.ok(targetSkill);
+
+  const prop1Res = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: targetSkill.id, brandId, scope: 'BRAND' },
+  });
+  assert.equal(prop1Res.status, 201);
+  const prop1Id = prop1Res.data.proposal.id;
+  const eval1Res = await api(`/learning/proposals/${prop1Id}/evaluate`, { method: 'POST', token });
+  assert.equal(eval1Res.status, 200);
+  const act1Res = await api(`/learning/proposals/${prop1Id}/approve`, { method: 'POST', token });
+  assert.equal(act1Res.status, 200);
+  const forkedSkillId = act1Res.data.skill.id;
+  const activatedVersion = act1Res.data.skill.activeVersionNumber;
+  assert.equal(activatedVersion, 2);
+
+  // Deleting ACTIVATED proposal succeeds and keeps active v2 live
+  const delActivatedPropRes = await api(`/learning/proposals/${prop1Id}`, { method: 'DELETE', token });
+  assert.equal(delActivatedPropRes.status, 200);
+  const skillsAfterPropDel = await api(`/skills?brandId=${brandId}`, { token });
+  const updatedSkill = skillsAfterPropDel.data.skills.find((s) => s.id === forkedSkillId);
+  assert.equal(updatedSkill.activeVersionNumber, activatedVersion);
+
+  // Rolling back withdraws any PENDING SKILL_ACTIVATION approval tied to the skill
+  const prop2Res = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: forkedSkillId, brandId, scope: 'BRAND' },
+  });
+  assert.equal(prop2Res.status, 201);
+  const prop2Id = prop2Res.data.proposal.id;
+  await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'SKILL_ACTIVATION',
+      objectId: prop2Id,
+      objectVersion: prop2Res.data.proposal.candidateVersion || 3,
+      title: 'Pending skill v3 approval',
+      summary: 'Should be withdrawn when skill rolls back to v1',
+      status: 'PENDING',
+    },
+  });
+  const rollbackRes = await api(`/learning/skills/${forkedSkillId}/rollback`, {
+    method: 'POST',
+    token,
+    body: { targetVersion: 1 },
+  });
+  assert.equal(rollbackRes.status, 200);
+  assert.equal(rollbackRes.data.skill.activeVersionNumber, 1);
+  const remainingPendingSkillApprovals = await prisma.approval.count({
+    where: { tenantId, objectType: 'SKILL_ACTIVATION', objectId: prop2Id, status: 'PENDING' },
+  });
+  assert.equal(remainingPendingSkillApprovals, 0);
+
+  // R5: /me unread count syncs and cleans up orphaned, decided, and duplicate unread notifications
+  await prisma.notification.createMany({
+    data: [
+      {
+        tenantId,
+        brandId: 'deleted-brand-orphan',
+        type: 'DELIVERABLE_READY',
+        title: 'Orphaned notice',
+        message: 'Should be deleted on sync',
+        isRead: false,
+      },
+      {
+        tenantId,
+        brandId,
+        type: 'APPROVAL_REQUIRED',
+        title: 'Approval needed: Already Decided',
+        message: 'Stale approval alert',
+        metadata: { approvalId: 'decided-or-missing-approval-id' },
+        isRead: false,
+      },
+      {
+        tenantId,
+        brandId,
+        type: 'WORKFLOW_COMPLETED',
+        title: 'Workflow Complete',
+        message: 'Duplicate pair 1',
+        isRead: false,
+      },
+      {
+        tenantId,
+        brandId,
+        type: 'WORKFLOW_COMPLETED',
+        title: 'Workflow Complete',
+        message: 'Duplicate pair 2',
+        isRead: false,
+      },
+    ],
+  });
+  const meAfterSync = await api('/me', { token });
+  assert.equal(meAfterSync.status, 200);
+  const notifsAfterSync = await api('/notifications', { token });
+  assert.equal(notifsAfterSync.status, 200);
+  const liveUnreadCount = notifsAfterSync.data.notifications.filter((n) => !n.isRead).length;
+  assert.equal(meAfterSync.data.counts.unreadNotifications, liveUnreadCount);
+  assert.equal(
+    notifsAfterSync.data.notifications.some((n) => n.brandId === 'deleted-brand-orphan'),
+    false
+  );
+  const staleNotice = notifsAfterSync.data.notifications.find((n) => n.title === 'Approval needed: Already Decided');
+  assert.equal(staleNotice?.isRead, true);
+  assert.equal(
+    notifsAfterSync.data.notifications.filter((n) => n.title === 'Workflow Complete' && !n.isRead).length,
+    1
+  );
 });

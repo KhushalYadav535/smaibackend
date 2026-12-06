@@ -110,6 +110,66 @@ router.patch('/businesses/:businessId', requireRole('OWNER', 'ADMIN', 'OPERATOR'
   res.json({ business });
 });
 
+router.delete('/businesses/:businessId', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  await assertBusinessScope(req.auth.tenantId, req.params.businessId);
+  const business = await prisma.business.findUnique({
+    where: { id: req.params.businessId },
+    include: { brands: { select: { id: true } } },
+  });
+  if (!business) {
+    throw new ValidationError('Business not found.');
+  }
+
+  const totalBusinesses = await prisma.business.count({ where: { tenantId: req.auth.tenantId } });
+  if (totalBusinesses <= 1) {
+    throw new ValidationError('Cannot delete the only active business in your workspace.');
+  }
+
+  const remainingBrands = await prisma.brand.count({
+    where: { tenantId: req.auth.tenantId, businessId: { not: business.id } },
+  });
+  if (remainingBrands <= 0) {
+    throw new ValidationError('Cannot delete this business because it owns the last remaining brand in your workspace.');
+  }
+
+  const brandIds = business.brands.map((b) => b.id);
+  const scopeFilter = {
+    tenantId: req.auth.tenantId,
+    OR: [
+      { businessId: business.id },
+      ...(brandIds.length > 0 ? [{ brandId: { in: brandIds } }] : []),
+    ],
+  };
+
+  await prisma.$transaction([
+    prisma.approval.updateMany({
+      where: { ...scopeFilter, status: 'PENDING' },
+      data: { status: 'WITHDRAWN' },
+    }),
+    prisma.notification.deleteMany({ where: scopeFilter }),
+    prisma.improvementProposal.deleteMany({ where: scopeFilter }),
+    prisma.skillDefinition.deleteMany({ where: scopeFilter }),
+    prisma.feedback.deleteMany({ where: scopeFilter }),
+    prisma.learningSignal.deleteMany({ where: scopeFilter }),
+    prisma.knowledgeSource.deleteMany({
+      where: { tenantId: req.auth.tenantId, businessId: business.id },
+    }),
+    prisma.business.delete({ where: { id: business.id } }),
+  ]);
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'BUSINESS_DELETED',
+    objectType: 'BUSINESS',
+    objectId: business.id,
+    details: { name: business.name, deletedBrandCount: brandIds.length },
+    correlationId: req.correlationId,
+  });
+
+  res.json({ deleted: true, businessId: business.id });
+});
+
 router.get('/businesses/:businessId/brands', async (req, res) => {
   await assertBusinessScope(req.auth.tenantId, req.params.businessId);
   const brands = await prisma.brand.findMany({

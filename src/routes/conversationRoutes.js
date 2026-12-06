@@ -14,13 +14,14 @@ router.use(authenticate);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 router.get('/conversations', async (req, res) => {
-  const { brandId } = req.query;
+  const { brandId, status } = req.query;
   if (brandId) {
-    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
+    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
   }
   const conversations = await prisma.conversation.findMany({
     where: {
       tenantId: req.auth.tenantId,
+      status: status ? String(status) : 'ACTIVE',
       ...(brandId ? { brandId: String(brandId) } : {}),
     },
     include: {

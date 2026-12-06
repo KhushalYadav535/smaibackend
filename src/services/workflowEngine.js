@@ -567,25 +567,34 @@ export async function runWorkflow(workflowId, correlationId = null) {
     // Post structured recommendation summary back into originating conversation (v2.0 Section 4.2)
     if (wf.conversationId) {
       const deliverableLinks = [];
+      const seenLinks = new Set();
+      const pushDeliverableLink = (label, path, id) => {
+        const key = `${path}::${id || ''}`;
+        if (seenLinks.has(key)) return;
+        seenLinks.add(key);
+        deliverableLinks.push({ label, path, id });
+      };
       for (const out of completedOutputs) {
         if (out.deliverable_type === 'MARKETING_STRATEGY') {
-          deliverableLinks.push({ label: 'Open Marketing Strategy', path: '/strategy', id: out.deliverable?.strategyId });
+          pushDeliverableLink('Open Marketing Strategy', '/strategy', out.deliverable?.strategyId);
         } else if (out.deliverable_type === 'CAMPAIGN_BRIEF') {
-          deliverableLinks.push({ label: 'Open Campaigns', path: '/campaigns', id: out.deliverable?.campaignId });
+          pushDeliverableLink('Open Campaigns', '/campaigns', out.deliverable?.campaignId);
         } else if (out.deliverable_type === 'CONTENT_PLAN') {
-          deliverableLinks.push({ label: 'Open Content Plans', path: '/content?tab=plans', id: out.deliverable?.contentPlanId });
+          pushDeliverableLink('Open Content Plans', '/content?tab=plans', out.deliverable?.contentPlanId);
         } else if (out.deliverable_type === 'CONTENT_ITEM') {
-          deliverableLinks.push({ label: 'Open Content Studio', path: '/content', id: out.deliverable?.contentItemId });
+          pushDeliverableLink('Open Content Studio', '/content', out.deliverable?.contentItemId);
         } else if (out.deliverable_type === 'AD_SIMULATION') {
-          deliverableLinks.push({ label: 'Open Ad Simulation', path: '/performance?tab=simulation', id: out.deliverable?.simulationId });
+          pushDeliverableLink('Open Ad Simulation', '/performance?tab=simulation', out.deliverable?.simulationId);
         } else if (out.deliverable_type === 'PERFORMANCE_INSIGHT') {
-          deliverableLinks.push({ label: 'Open Performance Insights', path: '/performance', id: out.deliverable?.id });
+          pushDeliverableLink('Open Performance Insights', '/performance', out.deliverable?.id);
         } else if (out.deliverable_type === 'ENGAGEMENT_DRAFTS') {
-          deliverableLinks.push({ label: 'Open Response Management', path: '/performance?tab=inbox', id: wf.id });
+          pushDeliverableLink('Open Response Management', '/responses', wf.id);
         }
       }
 
-      const evidenceList = completedOutputs.flatMap((o) => o.evidence_refs || []).slice(0, 5);
+      const evidenceList = Array.from(
+        new Set(completedOutputs.flatMap((o) => o.evidence_refs || []).filter(Boolean))
+      ).slice(0, 5);
       const assumptionsList = completedOutputs.flatMap((o) => o.assumptions || []).slice(0, 4);
       const summaryText = `Completed **${wf.title}** for **${wf.brand.name}** (${completedOutputs.length} specialist step(s)).${
         blockedReason ? `\n\nNote: ${blockedReason}` : ''

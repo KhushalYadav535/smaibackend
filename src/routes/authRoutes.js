@@ -3,7 +3,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole, signAuthToken } from '../middleware/auth.js';
-import { recordAudit } from '../services/auditService.js';
+import { recordAudit, syncAndCleanupNotifications } from '../services/auditService.js';
 import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '../utils/errors.js';
 
 const router = Router();
@@ -231,6 +231,7 @@ router.post('/auth/login', async (req, res) => {
 });
 
 router.get('/me', authenticate, async (req, res) => {
+  await syncAndCleanupNotifications(req.auth.tenantId);
   const [tenant, businesses, unreadNotifications, pendingApprovals] = await Promise.all([
     prisma.tenant.findUnique({ where: { id: req.auth.tenantId } }),
     prisma.business.findMany({

@@ -194,6 +194,19 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     };
   }
 
+  if (
+    /\b(publish|go live|ready to publish|schedule post|export package)\b/i.test(lower) &&
+    !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|plan)\b/i.test(lower)
+  ) {
+    return {
+      intent: 'PUBLISH_PREP',
+      riskClass: 'EXTERNAL_ACTION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
   if (lower.includes('campaign') || lower.includes('launch')) {
     return {
       intent: 'CAMPAIGN',
@@ -466,6 +479,7 @@ export async function handleAgencyConversationMessage({
   const systemPrompt = `You are the Agency Manager, the central orchestrator of an AI digital marketing agency for brand "${ctx.brand.name}".
 Analyze the user's message alongside confirmed Brand Brain facts and any pending clarification state.
 RULES (Progressive Discovery v2.0 Section 4.3):
+- CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
 - Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
 - If the user provided enough context OR is answering a pending clarification question, set needsClarification: false and extract parameters cleanly.
 - Never ask for facts already confirmed in Brand Brain.`;
@@ -496,6 +510,21 @@ RULES (Progressive Discovery v2.0 Section 4.3):
   let analysis = analysisRes.data;
   if (skipClarification && analysis.needsClarification) {
     analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
+  }
+
+  // Deterministic publish-routing backstop so "publish ... approved launch post" never misroutes to CAMPAIGN or POST_GENERATION
+  if (
+    !pendingClarification &&
+    /\b(publish|export\s+(?:ready\s+)?package|ready\s+to\s+publish|go\s+live|push\s+live)\b/i.test(messageText) &&
+    !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|plan)\b/i.test(messageText)
+  ) {
+    analysis = {
+      ...analysis,
+      intent: 'PUBLISH_PREP',
+      riskClass: 'EXTERNAL_ACTION',
+      needsClarification: false,
+      clarificationQuestion: null,
+    };
   }
 
   // Deterministic parameter backstop for explicit ad budgets/channels & plan durations

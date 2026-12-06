@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { generateStructured } from './llmGateway.js';
-import { createApprovalRequest } from './approvalService.js';
+import { createApprovalRequest, resolveApprovalNotifications } from './approvalService.js';
 import { recordAudit } from './auditService.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -590,7 +590,33 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
   if (!target) throw new NotFoundError(`Skill version v${targetVersion} not found.`);
 
   const previousVer = skill.activeVersionNumber;
+  const relatedProposals = await prisma.improvementProposal.findMany({
+    where: { tenantId, skillId: skill.id },
+    select: { id: true },
+  });
+  const relatedProposalIds = relatedProposals.map((p) => p.id);
+  const pendingSkillApprovals = relatedProposalIds.length
+    ? await prisma.approval.findMany({
+        where: {
+          tenantId,
+          objectType: 'SKILL_ACTIVATION',
+          objectId: { in: relatedProposalIds },
+          status: 'PENDING',
+        },
+        select: { id: true },
+      })
+    : [];
+  const pendingApprovalIds = pendingSkillApprovals.map((a) => a.id);
+
   await prisma.$transaction([
+    ...(pendingApprovalIds.length
+      ? [
+          prisma.approval.updateMany({
+            where: { id: { in: pendingApprovalIds } },
+            data: { status: 'WITHDRAWN' },
+          }),
+        ]
+      : []),
     prisma.skillVersion.updateMany({
       where: { skillId: skill.id, status: 'ACTIVE' },
       data: { status: 'ROLLED_BACK' },
@@ -615,6 +641,14 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
       },
     }),
   ]);
+
+  if (pendingApprovalIds.length > 0) {
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId: skill.brandId || null,
+      approvalIds: pendingApprovalIds,
+    });
+  }
 
   await recordAudit({
     tenantId,
