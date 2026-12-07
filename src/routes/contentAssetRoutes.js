@@ -274,6 +274,7 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
   await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
 
   const platforms = req.body.platforms?.length ? req.body.platforms : item.platforms;
+  const existingCoreCopy = req.body.coreCopy || item.versions[0]?.coreCopy || '';
   const generated = await generatePlatformVariantsWithAI({
     tenantId: req.auth.tenantId,
     businessId: item.businessId,
@@ -282,14 +283,17 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
     objective: item.objective,
     contentType: item.contentType,
     platforms,
-    coreCopyDraft: req.body.coreCopy || item.versions[0]?.coreCopy || '',
+    coreCopyDraft: existingCoreCopy,
   });
 
   const updated = await updateContentRecord({
     tenantId: req.auth.tenantId,
     contentId: item.id,
     updates: { platforms },
-    versionPayload: generated,
+    versionPayload: {
+      ...generated,
+      coreCopy: existingCoreCopy,
+    },
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });

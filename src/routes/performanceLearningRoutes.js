@@ -364,16 +364,40 @@ router.post('/feedback', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), 
 });
 
 router.get('/learning/proposals', async (req, res) => {
-  const proposals = await prisma.improvementProposal.findMany({
-    where: { tenantId: req.auth.tenantId },
-    include: {
-      skill: {
-        include: { versions: { orderBy: { version: 'desc' } } },
+  const requestedBrandId = req.query.brandId ? String(req.query.brandId) : null;
+  if (requestedBrandId) {
+    await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId);
+  }
+  const [rawProposals, activeBrands] = await Promise.all([
+    prisma.improvementProposal.findMany({
+      where: {
+        tenantId: req.auth.tenantId,
+        ...(requestedBrandId ? { OR: [{ brandId: requestedBrandId }, { brandId: null }] } : {}),
       },
-      evaluationRuns: { orderBy: { createdAt: 'desc' }, take: 5 },
-    },
-    orderBy: { createdAt: 'desc' },
-  });
+      include: {
+        skill: {
+          include: { versions: { orderBy: { version: 'desc' } } },
+        },
+        evaluationRuns: { orderBy: { createdAt: 'desc' }, take: 5 },
+      },
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.brand.findMany({
+      where: { tenantId: req.auth.tenantId },
+      select: { id: true },
+    }),
+  ]);
+
+  const validBrands = new Set(activeBrands.map((b) => b.id));
+  const seenKeys = new Set();
+  const proposals = [];
+  for (const p of rawProposals) {
+    if (p.brandId && !validBrands.has(p.brandId)) continue;
+    const dedupeKey = `${p.skillId}::${p.brandId || ''}::${p.status}::${p.title}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+    proposals.push(p);
+  }
   res.json({ proposals });
 });
 

@@ -181,17 +181,23 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       brandId: workflow.brandId,
     });
 
+    const cleanObjectiveText = String(task.objective || '')
+      .replace(/^TEST\d*\s+objective\s*:\s*/i, '')
+      .replace(/^(?:create|generate|build|draft)\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy\s*(?:for|to|about|on)?\s*/i, '')
+      .trim();
+    const formattedObjective = cleanObjectiveText
+      ? `${cleanObjectiveText.charAt(0).toUpperCase()}${cleanObjectiveText.slice(1)}`
+      : `Grow qualified audience engagement and pipeline for ${brand.name}`;
+
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
 Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
+Write polished strategic "objectives" bullets (never copy conversational prompt wrappers or test prefixes like "TEST5" verbatim into objectives).
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
-    const objectiveTitleHint = String(task.objective || '')
-      .replace(/^(create|generate|build|draft)\s+(a\s+)?(new\s+)?(marketing\s+)?strategy\s*(for|to|about|on)?\s*/i, '')
-      .trim()
-      .slice(0, 56);
+    const objectiveTitleHint = cleanObjectiveText.slice(0, 56);
     const attachedAssetLabels = (ctx.attachedAssets || [])
       .slice(0, 4)
       .map((a) => a.conceptTitle || a.filename || a.summary)
@@ -228,8 +234,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         title: objectiveTitleHint
           ? `${brand.name} — ${objectiveTitleHint}`
           : `${brand.name} Growth & Positioning Strategy`,
-        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${task.objective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
-        objectives: [task.objective, 'Increase qualified audience engagement and pipeline conversion'],
+        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${formattedObjective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
+        objectives: [formattedObjective, 'Increase qualified audience engagement and pipeline conversion'],
         audienceSegments: [
           {
             segment: (brand.targetAudience || ['Core ICP'])[0] || 'Primary Decision Makers',
@@ -454,13 +460,21 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       attachedAssets: ctx.attachedAssets || [],
     });
 
+    const derivedTopic =
+      generated.topicTitle ||
+      String(ctx.topic || task.objective)
+        .replace(/^(?:draft|create|write|generate|build)\s+(?:a\s+|an\s+|multi-platform\s+)?posts?\s*(?:announcing|about|for|from\s+plan:)?\s*/i, '')
+        .trim()
+        .slice(0, 90) ||
+      `${brand.name} Featured Post`;
+
     const content = await createContentRecord({
       tenantId: workflow.tenantId,
       businessId: workflow.businessId,
       brandId: workflow.brandId,
       campaignId: campaignOut?.deliverable?.campaignId || ctx.campaignId || null,
       contentType: ctx.contentType || 'SINGLE_IMAGE',
-      topic: ctx.topic || task.objective.slice(0, 90),
+      topic: derivedTopic,
       objective: task.objective,
       targetAudience: (brand.targetAudience || [])[0] || null,
       platforms,

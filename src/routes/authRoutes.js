@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
@@ -56,30 +57,42 @@ const DEFAULT_ROLE_TEMPLATES = [
 ];
 
 async function ensureTenantRoles(tx, tenantId) {
+  await tx.role.createMany({
+    data: DEFAULT_ROLE_TEMPLATES.map((tpl) => ({
+      tenantId,
+      code: tpl.code,
+      name: tpl.name,
+      description: tpl.description,
+      isSystem: true,
+    })),
+    skipDuplicates: true,
+  });
+
+  const roles = await tx.role.findMany({
+    where: { tenantId },
+    select: { id: true, code: true },
+  });
+  const roleByCode = new Map(roles.map((r) => [r.code, r.id]));
+
+  const permRows = [];
   for (const tpl of DEFAULT_ROLE_TEMPLATES) {
-    const role = await tx.role.upsert({
-      where: { tenantId_code: { tenantId, code: tpl.code } },
-      update: {},
-      create: {
+    const roleId = roleByCode.get(tpl.code);
+    if (!roleId) continue;
+    for (const p of tpl.permissions) {
+      permRows.push({
         tenantId,
-        code: tpl.code,
-        name: tpl.name,
-        description: tpl.description,
-        isSystem: true,
-      },
-    });
-    if (tpl.permissions.length > 0) {
-      await tx.permission.createMany({
-        data: tpl.permissions.map((p) => ({
-          tenantId,
-          roleId: role.id,
-          resource: p.resource,
-          action: p.action,
-          allowed: true,
-        })),
-        skipDuplicates: true,
+        roleId,
+        resource: p.resource,
+        action: p.action,
+        allowed: true,
       });
     }
+  }
+  if (permRows.length > 0) {
+    await tx.permission.createMany({
+      data: permRows,
+      skipDuplicates: true,
+    });
   }
 }
 
@@ -113,69 +126,90 @@ router.post('/auth/register', async (req, res) => {
     .replace(/^-|-$/g, '') || 'workspace';
   const slug = `${slugBase}-${Date.now().toString(36)}`;
 
-  const created = await prisma.$transaction(async (tx) => {
-    const tenant = await tx.tenant.create({
-      data: { name: input.tenantName.trim(), slug },
-    });
+  const tenantId = crypto.randomUUID();
+  const userId = crypto.randomUUID();
+  const businessId = crypto.randomUUID();
+  const brandId = crypto.randomUUID();
+  const convId = crypto.randomUUID();
 
-    const user = await tx.user.create({
-      data: { name: input.name.trim(), email, passwordHash },
-    });
+  const roleRows = DEFAULT_ROLE_TEMPLATES.map((tpl) => ({
+    id: crypto.randomUUID(),
+    tenantId,
+    code: tpl.code,
+    name: tpl.name,
+    description: tpl.description,
+    isSystem: true,
+  }));
+  const roleIdByCode = new Map(roleRows.map((r) => [r.code, r.id]));
+  const permRows = DEFAULT_ROLE_TEMPLATES.flatMap((tpl) => {
+    const roleId = roleIdByCode.get(tpl.code);
+    return tpl.permissions.map((p) => ({
+      tenantId,
+      roleId,
+      resource: p.resource,
+      action: p.action,
+      allowed: true,
+    }));
+  });
 
-    await tx.tenantMembership.create({
-      data: { tenantId: tenant.id, userId: user.id, role: 'OWNER' },
-    });
+  const cleanTenantName = input.tenantName.trim();
+  const cleanBusinessName = input.businessName?.trim() || `${cleanTenantName} Operations`;
+  const cleanBrandName = input.brandName?.trim() || `${cleanTenantName} Flagship Brand`;
 
-    await ensureTenantRoles(tx, tenant.id);
-
-    const business = await tx.business.create({
+  const [tenant, user, business, brand] = await prisma.$transaction([
+    prisma.tenant.create({
+      data: { id: tenantId, name: cleanTenantName, slug },
+    }),
+    prisma.user.create({
+      data: { id: userId, name: input.name.trim(), email, passwordHash },
+    }),
+    prisma.business.create({
       data: {
-        tenantId: tenant.id,
-        name: input.businessName?.trim() || `${input.tenantName.trim()} Operations`,
+        id: businessId,
+        tenantId,
+        name: cleanBusinessName,
         objectives: ['Build brand presence and generate qualified demand'],
       },
-    });
-
-    const brand = await tx.brand.create({
+    }),
+    prisma.brand.create({
       data: {
-        tenantId: tenant.id,
-        businessId: business.id,
-        name: input.brandName?.trim() || `${input.tenantName.trim()} Flagship Brand`,
+        id: brandId,
+        tenantId,
+        businessId,
+        name: cleanBrandName,
         preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
       },
-    });
-
-    await tx.researchPermission.create({
+    }),
+    prisma.tenantMembership.create({
+      data: { tenantId, userId, role: 'OWNER' },
+    }),
+    prisma.role.createMany({ data: roleRows, skipDuplicates: true }),
+    prisma.permission.createMany({ data: permRows, skipDuplicates: true }),
+    prisma.researchPermission.create({
+      data: { tenantId, businessId, brandId },
+    }),
+    prisma.conversation.create({
       data: {
-        tenantId: tenant.id,
-        businessId: business.id,
-        brandId: brand.id,
-      },
-    });
-
-    const conv = await tx.conversation.create({
-      data: {
-        tenantId: tenant.id,
-        businessId: business.id,
-        brandId: brand.id,
+        id: convId,
+        tenantId,
+        businessId,
+        brandId,
         title: 'Agency Kickoff',
-        createdById: user.id,
+        createdById: userId,
       },
-    });
-
-    await tx.conversationMessage.create({
+    }),
+    prisma.conversationMessage.create({
       data: {
-        tenantId: tenant.id,
-        conversationId: conv.id,
+        tenantId,
+        conversationId: convId,
         role: 'AGENCY_MANAGER',
-        content: `Welcome to **${tenant.name}**! I'm your Agency Manager for **${brand.name}**. Tell me about your products, audience, or marketing goals to get started.`,
+        content: `Welcome to **${cleanTenantName}**! I'm your Agency Manager for **${cleanBrandName}**. Tell me about your products, audience, or marketing goals to get started.`,
         intent: 'GENERAL_QUESTION',
         riskClass: 'INFORMATIONAL',
       },
-    });
-
-    return { tenant, user, business, brand };
-  }, { maxWait: 10000, timeout: 30000 });
+    }),
+  ]);
+  const created = { tenant, user, business, brand };
 
   const token = signAuthToken({ userId: created.user.id, tenantId: created.tenant.id });
 

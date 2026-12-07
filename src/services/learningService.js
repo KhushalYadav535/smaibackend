@@ -193,6 +193,21 @@ export async function generateSkillProposal({
     userId,
   });
 
+  // Return an existing un-evaluated PROPOSED proposal for the exact same target skill & scope instead of piling up duplicates
+  const existingProposed = await prisma.improvementProposal.findFirst({
+    where: {
+      tenantId,
+      skillId: targetSkill.id,
+      brandId: scope === 'BRAND' ? brandId : null,
+      status: 'PROPOSED',
+    },
+    include: { skill: { include: { versions: { orderBy: { version: 'desc' } } } } },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (existingProposed) {
+    return existingProposed;
+  }
+
   const feedbackFilter = {
     tenantId,
     ...(brandId ? { brandId } : {}),

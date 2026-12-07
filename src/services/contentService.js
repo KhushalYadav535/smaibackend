@@ -16,6 +16,7 @@ export const PLATFORM_LIMITS = {
 };
 
 const GeneratedContentSchema = z.object({
+  topicTitle: z.string().optional(),
   coreCopy: z.string(),
   cta: z.string(),
   hashtags: z.array(z.string()),
@@ -31,6 +32,111 @@ const GeneratedContentSchema = z.object({
     })
   ),
 });
+
+function escapeRegExp(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeTextDashesAgainstTargets(text, targets = []) {
+  let out = String(text || '');
+  for (const target of targets) {
+    const clean = String(target || '').trim();
+    if (!clean || !/[-–—]/.test(clean)) continue;
+    const tolerantPattern = escapeRegExp(clean).replace(/[-–—]/g, '[-–—\\u2010-\\u2015]');
+    out = out.replace(new RegExp(tolerantPattern, 'gi'), clean);
+  }
+  return out;
+}
+
+function extractVerbatimKeyMessages({ confirmedFacts = [], attachedDocuments = [] }) {
+  const candidates = [];
+  for (const f of confirmedFacts || []) {
+    const title = String(f?.title || '');
+    const category = String(f?.category || '');
+    const value = String(f?.value || '').trim();
+    if (!value) continue;
+    if (
+      category === 'CLAIM' ||
+      /\b(key\s*message|slogan|tagline|mantra|core\s*message|exact\s*phrase)\b/i.test(title)
+    ) {
+      candidates.push(value);
+    }
+  }
+  for (const doc of attachedDocuments || []) {
+    const excerpt = String(doc?.excerpt || '');
+    for (const line of excerpt.split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:key\s*message|slogan|tagline)\s*:\s*(.+)$/i);
+      if (m && m[1]?.trim()) {
+        candidates.push(m[1].trim());
+      }
+    }
+    for (const pf of doc?.proposedFacts || []) {
+      const str = String(pf || '');
+      const pm = str.match(/^\s*(?:key\s*message|slogan|tagline)[^:]*:\s*(.+)$/i);
+      if (pm && pm[1]?.trim()) {
+        candidates.push(pm[1].trim());
+      }
+    }
+  }
+  return Array.from(new Set(candidates)).slice(0, 4);
+}
+
+function reconcilePlatformVariants({
+  platforms = ['LINKEDIN'],
+  variants = [],
+  coreCopyDraft = '',
+  finalCoreCopy = '',
+  keyMessages = [],
+  ctaFallback = '',
+}) {
+  const targetPlatforms = Array.isArray(platforms) && platforms.length > 0 ? platforms : ['LINKEDIN'];
+  const coreSegments = coreCopyDraft
+    ? String(coreCopyDraft)
+        .split(/\n+|(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 4 && s.length <= 180)
+    : [];
+
+  return targetPlatforms.map((platform) => {
+    const found = variants.find((v) => String(v.platform || '').toUpperCase() === platform);
+    const maxLen = PLATFORM_LIMITS[platform]?.maxChars || 3000;
+    let copy = found?.copy || finalCoreCopy || coreCopyDraft || '';
+    copy = normalizeTextDashesAgainstTargets(copy, [...keyMessages, ...coreSegments]);
+
+    if (coreCopyDraft) {
+      for (const seg of coreSegments) {
+        if (!copy.includes(seg)) {
+          const idxLower = copy.toLowerCase().indexOf(seg.toLowerCase());
+          if (idxLower !== -1) {
+            copy = `${copy.slice(0, idxLower)}${seg}${copy.slice(idxLower + seg.length)}`;
+          } else if (copy.length + seg.length + 1 <= maxLen) {
+            copy = `${copy.trim()}\n${seg}`;
+          } else if (platform === 'X' && seg.length <= 120) {
+            const room = maxLen - seg.length - 4;
+            if (room > 20) copy = `${copy.slice(0, room).trim()}... ${seg}`;
+          }
+        }
+      }
+    } else if (keyMessages.length > 0 && !copy.includes(keyMessages[0])) {
+      const primary = keyMessages[0];
+      if (copy.length + primary.length + 2 <= maxLen) {
+        copy = `${primary}\n\n${copy.trim()}`;
+      }
+    }
+
+    if (copy.length > maxLen) {
+      copy = `${copy.slice(0, maxLen - 3)}...`;
+    }
+
+    return {
+      platform,
+      copy,
+      cta: found?.cta || ctaFallback || '',
+      hashtags: Array.isArray(found?.hashtags) ? found.hashtags : [],
+      formatTip: found?.formatTip || '',
+    };
+  });
+}
 
 export function evaluateContentQuality({ platformVariants = [], coreCopy = '', cta = '', brand }) {
   const checks = [];
@@ -95,6 +201,10 @@ export async function generatePlatformVariantsWithAI({
     .filter(Boolean)
     .join(' ')
     .trim();
+  const verbatimKeyMessages = extractVerbatimKeyMessages({
+    confirmedFacts: ctx.confirmedFacts,
+    attachedDocuments,
+  });
 
   const attachedImageParts = await loadImagePartsForAssets(attachedAssets);
 
@@ -103,12 +213,13 @@ ${postSkill ? `Active Post Skill (v${postSkill.version}, ${postSkill.scope}): ${
 ${adaptSkill ? `Active Adaptation Skill (v${adaptSkill.version}, ${adaptSkill.scope}): ${adaptSkill.instructions}` : ''}
 Create authentic, high-converting, platform-adapted social copy strictly aligned with this brand's confirmed profile, tone of voice, and approved claims.
 STRICT RULES:
-- If coreCopyDraft is provided and non-empty, adapt EVERY requested platformVariant directly around coreCopyDraft while respecting platform norms (never ignore coreCopyDraft).
-- If attachedDocuments are provided, directly incorporate their exact key messages, product specifics, and wording into coreCopy and platformVariants rather than generic filler.
+- Include a concise editorial "topicTitle" (4-8 words) summarizing the post subject — never echo raw user prompt commands verbatim.
+- If coreCopyDraft is provided and non-empty, keep coreCopy identical to coreCopyDraft AND adapt EVERY requested platformVariant directly around coreCopyDraft while preserving EVERY added note, marker, tagline, or sentence verbatim across ALL platforms.
+- Whenever verbatimKeyMessages are supplied (from confirmed Brand Brain Key Messages or attached docs), quote the exact Key Message string CHARACTER-FOR-CHARACTER (keep exact ASCII hyphens '-', colons, and punctuation; NEVER replace '-' with en-dash '–' or paraphrase it).
 - If attachedAssets (and attached image pixels) are provided, incorporate their concrete visual details, mood, and creative focus directly into creativeBrief, coreCopy, and platformVariants.
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
 - Never fabricate statistics, guarantees, or unapproved product claims.
-- Return JSON with keys: coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
+- Return JSON with keys: topicTitle, coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
 
   const userPrompt = JSON.stringify({
     brandName: brand.name,
@@ -116,6 +227,7 @@ STRICT RULES:
     toneOfVoice: brand.toneOfVoice,
     positioning: brand.positioning,
     approvedClaims: brand.approvedClaims,
+    verbatimKeyMessages,
     targetAudience: brand.targetAudience,
     confirmedBrainFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
     attachedDocuments: attachedDocuments.slice(0, 4),
@@ -133,21 +245,22 @@ STRICT RULES:
     userPrompt,
     imageParts: attachedImageParts,
     schema: GeneratedContentSchema,
-    temperature: 0.5,
+    temperature: coreCopyDraft ? 0.2 : 0.45,
     offlineFallback: () => {
-      const docSnippet = attachedKeyLine ? attachedKeyLine.slice(0, 220) : '';
+      const docSnippet = verbatimKeyMessages[0] || (attachedKeyLine ? attachedKeyLine.slice(0, 220) : '');
       const baseHook = coreCopyDraft || (docSnippet ? docSnippet : `${brand.name}: ${topic}`);
       const cta = brand.offersPricing?.[0] ? `Explore ${brand.offersPricing[0]}` : `Learn more with ${brand.name}`;
       const assetCue = attachedAssets.length > 0 ? ` Visual focus: ${attachedAssets[0].originalFilename}.` : '';
       return {
-        coreCopy: `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\n${cta}`,
+        topicTitle: `${brand.name}: ${String(topic || '').slice(0, 56)}`,
+        coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\n${cta}`,
         cta,
         hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],
         creativeBrief: `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".${assetCue}`,
         rationale: `Adapted for ${platforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
         platformVariants: platforms.map((p) => {
           if (p === 'X') {
-            const lead = coreCopyDraft ? coreCopyDraft : `${topic.slice(0, 140)} — ${brand.positioning?.slice(0, 80) || brand.name}`;
+            const lead = coreCopyDraft ? coreCopyDraft : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim();
             const raw = `${lead} ${cta.slice(0, 40)}`.trim();
             return {
               platform: 'X',
@@ -160,7 +273,7 @@ STRICT RULES:
           if (p === 'INSTAGRAM') {
             return {
               platform: 'INSTAGRAM',
-              copy: `${baseHook}\n\n${brand.positioning || ''}\n\n${cta}`,
+              copy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || ''}\n\n${cta}`,
               cta,
               hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#BrandStory', '#Insights'],
               formatTip: 'Pair with a 4:5 portrait graphic or carousel.',
@@ -168,7 +281,9 @@ STRICT RULES:
           }
           return {
             platform: p,
-            copy: `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway for our audience:\n• Built around real results\n• ${cta}`,
+            copy:
+              coreCopyDraft ||
+              `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway for our audience:\n• Built around real results\n• ${cta}`,
             cta,
             hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#MarketingStrategy'],
             formatTip: p === 'LINKEDIN' ? 'Lead with a 2-line hook before the fold.' : 'Use clear visual + concise link CTA.',
@@ -178,23 +293,33 @@ STRICT RULES:
     },
   });
 
-  // Enforce X length guardrail deterministically
-  const normalizedVariants = result.data.platformVariants.map((v) => {
-    if (v.platform === 'X' && v.copy.length > 280) {
-      return { ...v, copy: `${v.copy.slice(0, 277)}...` };
-    }
-    return v;
+  // Preserve coreCopyDraft verbatim on edits/regeneration AND inject verbatim Key Messages on fresh AI generation
+  let finalCoreCopy = coreCopyDraft
+    ? String(coreCopyDraft)
+    : normalizeTextDashesAgainstTargets(result.data.coreCopy, verbatimKeyMessages);
+  if (!coreCopyDraft && verbatimKeyMessages.length > 0 && !finalCoreCopy.includes(verbatimKeyMessages[0])) {
+    finalCoreCopy = `${verbatimKeyMessages[0]}\n\n${finalCoreCopy}`;
+  }
+
+  const normalizedVariants = reconcilePlatformVariants({
+    platforms,
+    variants: result.data.platformVariants || [],
+    coreCopyDraft,
+    finalCoreCopy,
+    keyMessages: verbatimKeyMessages,
+    ctaFallback: result.data.cta,
   });
 
   const qualityChecks = evaluateContentQuality({
     platformVariants: normalizedVariants,
-    coreCopy: result.data.coreCopy,
+    coreCopy: finalCoreCopy,
     cta: result.data.cta,
     brand,
   });
 
   return {
     ...result.data,
+    coreCopy: finalCoreCopy,
     platformVariants: normalizedVariants,
     qualityChecks,
     aiMeta: result.meta,
@@ -551,6 +676,10 @@ export async function createContentPlanWithAI({
     .flatMap((p) => (Array.isArray(p.calendarItems) ? p.calendarItems.map((i) => i.topic) : []))
     .filter(Boolean)
     .slice(0, 12);
+  const planKeyMessages = extractVerbatimKeyMessages({
+    confirmedFacts: ctx.confirmedFacts,
+    attachedDocuments,
+  });
 
   const aiPlan = await generateStructured({
     capability: 'content',
@@ -561,6 +690,7 @@ Build a practical ${effectiveWeeks}-week multi-platform editorial content plan t
 STRICT RULES:
 - Give this plan a distinct title naming the objective theme (e.g. "${ctx.brand.name}: <Theme> (${effectiveWeeks}-Week Plan)") that differs from "existingPlanTitles".
 - Every calendarItem "topic" MUST be a unique, specific, publishable post angle focused on the supplied objective — NEVER repeat topics listed in "previousTopics" or generic filler.
+- Whenever verbatimKeyMessages are supplied, quote any Key Message CHARACTER-FOR-CHARACTER using exact ASCII hyphens '-' (NEVER substitute en-dash '–' or em-dash '—').
 Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpose, formats }], calendarItems: [{ dayLabel, platform, pillar, topic, contentType }], rationale }.`,
     userPrompt: JSON.stringify({
       brandName: ctx.brand.name,
@@ -571,6 +701,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
       requiredCalendarItemCount: targetSlots,
       existingPlanTitles: existingTitles,
       previousTopics,
+      verbatimKeyMessages: planKeyMessages,
       attachedDocuments: attachedDocuments.slice(0, 3),
       activeStrategy: ctx.activeStrategy?.version?.contentPillars || [],
       confirmedFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
@@ -634,17 +765,22 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     },
   });
 
+  const normalizedCalendarItems = (aiPlan.data.calendarItems || []).map((item) => ({
+    ...item,
+    topic: normalizeTextDashesAgainstTargets(item.topic, planKeyMessages),
+  }));
+
   const plan = await prisma.contentPlan.create({
     data: {
       tenantId,
       businessId,
       brandId,
       strategyId: ctx.activeStrategy?.id || null,
-      title: aiPlan.data.title,
+      title: normalizeTextDashesAgainstTargets(aiPlan.data.title, planKeyMessages),
       cadencePerWeek: aiPlan.data.cadencePerWeek,
       pillars: aiPlan.data.pillars,
-      calendarItems: aiPlan.data.calendarItems,
-      rationale: aiPlan.data.rationale,
+      calendarItems: normalizedCalendarItems,
+      rationale: normalizeTextDashesAgainstTargets(aiPlan.data.rationale, planKeyMessages),
       status: 'APPROVED',
       version: 1,
       sourceWorkflowId,

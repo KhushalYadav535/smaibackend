@@ -1611,3 +1611,153 @@ test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notifi
   const distinctBaselines = new Set(fixtures.map((f) => f.baselineScore));
   assert.ok(distinctBaselines.size >= 2, 'Expected non-uniform baselineScore across fixtures');
 });
+
+test('17. Run 5 QA regressions: variant auto-sync & regenerate marker preservation (V3/S3), verbatim Key Message in generated copy (V4), brand-scoped deduped proposals (R5/R8), and engagement reply phrasing (R9)', async () => {
+  const uniq = Date.now() + 499;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run5 Owner',
+      email: `run5_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run5 Tenant ${uniq}`,
+      businessName: 'Run5 Biz',
+      brandName: 'Run5 Brand A',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandAId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Run5 Brand B' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandBId = brandBRes.data.brand.id;
+
+  // V4: Store confirmed Key Message with ASCII hyphen and ensure AI Content Studio preserves it verbatim
+  const exactKeyMessage = 'TEST5-ONLY: refill, reuse, repeat — Dec 7 test bottles, never sold.';
+  const factRes = await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId: brandAId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'key_message',
+      title: 'Key Message',
+      value: exactKeyMessage,
+    },
+  });
+  assert.equal(factRes.status, 201);
+
+  const aiPostRes = await api(`/brands/${brandAId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'The Environmental Impact of Reusing Packaging',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(aiPostRes.status, 201);
+  const createdItem = aiPostRes.data.contentItem;
+  const v1 = createdItem.versions[0];
+  assert.ok(v1.coreCopy.includes(exactKeyMessage), 'Expected verbatim key message in coreCopy');
+  const liV1 = v1.platformVariants.find((v) => v.platform === 'LINKEDIN');
+  const igV1 = v1.platformVariants.find((v) => v.platform === 'INSTAGRAM');
+  assert.ok(liV1.copy.includes(exactKeyMessage), 'Expected verbatim key message in LINKEDIN variant');
+  assert.ok(igV1.copy.includes(exactKeyMessage), 'Expected verbatim key message in INSTAGRAM variant');
+
+  // V3 / S3: Edit with auto-sync ON propagates marker to BOTH LINKEDIN and INSTAGRAM; OFF leaves stale; Regenerate Variants preserves BOTH markers & coreCopy
+  const coreWithOnMarker = `${v1.coreCopy}\n\nTEST5 S3-ON marker.`;
+  const syncOnRes = await api(`/content/${createdItem.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: coreWithOnMarker,
+      syncVariantsFromCore: true,
+      expectedVersion: createdItem.currentVersion,
+    },
+  });
+  assert.equal(syncOnRes.status, 200);
+  const onVer = syncOnRes.data.contentItem.versions[0];
+  const liOn = onVer.platformVariants.find((v) => v.platform === 'LINKEDIN');
+  const igOn = onVer.platformVariants.find((v) => v.platform === 'INSTAGRAM');
+  assert.ok(liOn.copy.includes('TEST5 S3-ON marker.'), 'Expected S3-ON marker in LINKEDIN after auto-sync ON');
+  assert.ok(igOn.copy.includes('TEST5 S3-ON marker.'), 'Expected S3-ON marker in INSTAGRAM after auto-sync ON');
+
+  const coreWithOffMarker = `${coreWithOnMarker}\n\nTEST5 S3-OFF marker.`;
+  const syncOffRes = await api(`/content/${createdItem.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: coreWithOffMarker,
+      syncVariantsFromCore: false,
+      platformVariants: onVer.platformVariants,
+      expectedVersion: syncOnRes.data.contentItem.currentVersion,
+    },
+  });
+  assert.equal(syncOffRes.status, 200);
+  const offVer = syncOffRes.data.contentItem.versions[0];
+  assert.equal(offVer.platformVariants.find((v) => v.platform === 'INSTAGRAM').copy.includes('S3-OFF'), false);
+
+  const regenRes = await api(`/content/${createdItem.id}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: offVer.coreCopy },
+  });
+  assert.equal(regenRes.status, 200);
+  const regenVer = regenRes.data.contentItem.versions[0];
+  assert.ok(regenVer.coreCopy.includes('TEST5 S3-ON marker.'));
+  assert.ok(regenVer.coreCopy.includes('TEST5 S3-OFF marker.'));
+  for (const plat of ['LINKEDIN', 'INSTAGRAM']) {
+    const pv = regenVer.platformVariants.find((v) => v.platform === plat);
+    assert.ok(pv.copy.includes('TEST5 S3-ON marker.'), `Expected S3-ON marker in ${plat} after Regenerate Variants`);
+    assert.ok(pv.copy.includes('TEST5 S3-OFF marker.'), `Expected S3-OFF marker in ${plat} after Regenerate Variants`);
+  }
+
+  // R5 / R8: Duplicate PROPOSED skill proposals collapse & /learning/proposals?brandId isolates per brand
+  const skillsRes = await api(`/skills?brandId=${brandAId}`, { token });
+  const adSkill = skillsRes.data.skills.find((s) => s.code === 'advertising_scenario_estimation') || skillsRes.data.skills[0];
+  const p1 = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: adSkill.id, brandId: brandAId, scope: 'BRAND' },
+  });
+  const p2 = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: adSkill.id, brandId: brandAId, scope: 'BRAND' },
+  });
+  assert.equal(p1.status, 201);
+  assert.equal(p2.status, 201);
+  assert.equal(p1.data.proposal.id, p2.data.proposal.id);
+
+  const brandAList = await api(`/learning/proposals?brandId=${brandAId}`, { token });
+  const brandBList = await api(`/learning/proposals?brandId=${brandBId}`, { token });
+  assert.equal(brandAList.data.proposals.some((p) => p.id === p1.data.proposal.id), true);
+  assert.equal(brandBList.data.proposals.some((p) => p.id === p1.data.proposal.id), false);
+
+  // R9: Engagement reply does not expose raw camelCase field names like "offersPricing"
+  const intRes = await api(`/brands/${brandAId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'DM',
+      authorName: 'Jamie',
+      messageText: 'Can we order 1-litre bottles for our team of 25 next week? What is the pricing?',
+    },
+  });
+  assert.equal(intRes.status, 201);
+  const draft = intRes.data.interaction;
+  assert.equal(String(draft.draftReply || '').includes('offersPricing'), false);
+  assert.equal(String(draft.uncertaintyNotes || '').includes('offersPricing'), false);
+});
