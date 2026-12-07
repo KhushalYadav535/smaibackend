@@ -2,10 +2,10 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { generateStructured } from './llmGateway.js';
 import { executePermittedResearch } from './researchService.js';
-import { createStrategyRecord } from './strategyService.js';
+import { createStrategyRecord, submitStrategyForApproval, updateStrategyRecord } from './strategyService.js';
 import { createCampaignRecord } from './campaignService.js';
 import { createContentRecord, generatePlatformVariantsWithAI, createContentPlanWithAI } from './contentService.js';
-import { generateBrandVisualCardAsset } from './assetService.js';
+import { generateBrandVisualCardAsset, loadImagePartsForAssets } from './assetService.js';
 import { runAdSimulation } from './adSimulationService.js';
 import { generatePerformanceInsights } from './performanceService.js';
 import { generateDraftForInteraction } from './responseService.js';
@@ -124,7 +124,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       category: ctx.researchCategory || 'MARKET_INDUSTRY',
       question: task.objective,
       targetUrls: ctx.targetUrls || [],
-      brandContextSummary: `${brand.name}: ${brand.description || ''}. Audience: ${JSON.stringify(brand.targetAudience || [])}`,
+      brandContextSummary: `${business.industry || ''}. ${brand.description || ''}. Audience: ${JSON.stringify(brand.targetAudience || [])} (Brand label: ${brand.name})`,
       correlationId,
     });
 
@@ -216,10 +216,12 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       researchFindings: researchSummary.map((r) => ({ claim: r.claim, source: r.sourceUrl, confidence: r.confidence })),
     });
 
+    const strategyImageParts = await loadImagePartsForAssets(ctx.attachedAssets || []);
     const aiRes = await generateStructured({
       capability: 'default',
       systemPrompt,
       userPrompt,
+      imageParts: strategyImageParts,
       schema: StrategyOutputSchema,
       temperature: 0.3,
       offlineFallback: () => ({
@@ -273,21 +275,47 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       new Set(researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`))
     );
 
-    const strategy = await createStrategyRecord({
-      tenantId: workflow.tenantId,
-      businessId: workflow.businessId,
-      brandId: workflow.brandId,
-      title: aiRes.data.title,
-      sourceWorkflowId: workflow.id,
-      userId: workflow.createdById,
-      versionPayload: {
-        ...aiRes.data,
-        evidenceRefs: dedupedEvidenceRefs,
-        qualityChecks,
-      },
-      submitForApproval: true,
-      correlationId,
-    });
+    let strategy;
+    if (ctx.targetStrategyId) {
+      strategy = await updateStrategyRecord({
+        tenantId: workflow.tenantId,
+        strategyId: ctx.targetStrategyId,
+        title: aiRes.data.title,
+        versionPayload: {
+          ...aiRes.data,
+          evidenceRefs: dedupedEvidenceRefs,
+          qualityChecks,
+        },
+        userId: workflow.createdById,
+        correlationId,
+      });
+      await submitStrategyForApproval({
+        tenantId: workflow.tenantId,
+        strategyId: strategy.id,
+        userId: workflow.createdById,
+        correlationId,
+      });
+      strategy = await prisma.marketingStrategy.findFirst({
+        where: { id: strategy.id },
+        include: { versions: { orderBy: { version: 'desc' } } },
+      });
+    } else {
+      strategy = await createStrategyRecord({
+        tenantId: workflow.tenantId,
+        businessId: workflow.businessId,
+        brandId: workflow.brandId,
+        title: aiRes.data.title,
+        sourceWorkflowId: workflow.id,
+        userId: workflow.createdById,
+        versionPayload: {
+          ...aiRes.data,
+          evidenceRefs: dedupedEvidenceRefs,
+          qualityChecks,
+        },
+        submitForApproval: true,
+        correlationId,
+      });
+    }
 
     return buildOutputEnvelope({
       task,

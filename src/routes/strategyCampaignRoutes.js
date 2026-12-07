@@ -41,6 +41,7 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
     .object({
       generateWithAi: z.boolean().optional(),
       objective: z.string().optional(),
+      targetStrategyId: z.string().uuid().nullable().optional(),
       title: z.string().optional(),
       executiveSummary: z.string().optional(),
       positioning: z.string().optional(),
@@ -58,6 +59,7 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
       brandId: brand.id,
     });
     const objective = input.objective || `Develop comprehensive marketing strategy for ${brand.name}`;
+    const researchDomainLabel = ctx.business?.industry || brand.description || brand.name;
     const workflow = await createAndStartWorkflow({
       tenantId: req.auth.tenantId,
       businessId: brand.businessId,
@@ -70,7 +72,7 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
           weight: 35,
           assignedCapability: 'research_agent',
           skillCode: 'market_research_synthesis',
-          objective: `Research market and audience context for ${brand.name}`,
+          objective: `Research market and audience insights for ${researchDomainLabel}: ${objective}`,
           contextPackage: { ...ctx, researchCategory: 'MARKET_INDUSTRY' },
         },
         {
@@ -78,7 +80,7 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
           assignedCapability: 'marketing_strategist',
           skillCode: 'positioning_and_messaging',
           objective,
-          contextPackage: ctx,
+          contextPackage: { ...ctx, targetStrategyId: input.targetStrategyId || null },
           dependencies: ['research_agent'],
         },
       ],

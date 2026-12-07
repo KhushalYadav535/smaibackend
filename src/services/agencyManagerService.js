@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { generateStructured, generateText } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
+import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 
 const IntentAnalysisSchema = z.object({
@@ -375,7 +376,16 @@ export async function handleAgencyConversationMessage({
   const hydratedAssets = attachmentIds?.length
     ? await prisma.creativeAsset.findMany({
         where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
-        select: { id: true, originalFilename: true, mimeType: true, rightsNotes: true, aiMetadata: true },
+        select: {
+          id: true,
+          originalFilename: true,
+          mimeType: true,
+          storageKey: true,
+          width: true,
+          height: true,
+          rightsNotes: true,
+          aiMetadata: true,
+        },
       })
     : [];
   const hydratedDocs = attachmentIds?.length
@@ -406,7 +416,16 @@ export async function handleAgencyConversationMessage({
       assetIdsFromThread.length
         ? prisma.creativeAsset.findMany({
             where: { tenantId, brandId: conversation.brandId, id: { in: assetIdsFromThread } },
-            select: { id: true, originalFilename: true, mimeType: true, rightsNotes: true, aiMetadata: true },
+            select: {
+              id: true,
+              originalFilename: true,
+              mimeType: true,
+              storageKey: true,
+              width: true,
+              height: true,
+              rightsNotes: true,
+              aiMetadata: true,
+            },
           })
         : [],
       docIdsFromThread.length
@@ -641,16 +660,45 @@ RULES (Progressive Discovery v2.0 Section 4.3):
   }
 
   if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE') {
+    const assetImageParts = await loadImagePartsForAssets(threadContextAssets);
+    const attachedAssetsSummary = threadContextAssets.map((a) => ({
+      filename: a.originalFilename,
+      mimeType: a.mimeType,
+      dimensions: a.width && a.height ? `${a.width}x${a.height}` : null,
+      visualDescription: a.aiMetadata?.visualDescription || '',
+      captionSuggestion: a.aiMetadata?.captionSuggestion || '',
+      altText: a.aiMetadata?.altText || '',
+    }));
+    const attachedDocsSummary = threadContextDocs.map((d) => ({
+      title: d.title,
+      excerpt: (d.extractedText || '').slice(0, 1200),
+      facts: Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`) : [],
+    }));
+    const enrichedUserPrompt =
+      attachedAssetsSummary.length > 0 || attachedDocsSummary.length > 0
+        ? JSON.stringify({
+            question: messageText,
+            attachedImages: attachedAssetsSummary,
+            attachedDocuments: attachedDocsSummary,
+          })
+        : messageText;
+
     const textRes = await generateText({
       capability: 'default',
       systemPrompt: `You are the Agency Manager for brand "${ctx.brand.name}". Answer clearly, concisely, and helpfully for a business owner without marketing jargon. Always stay grounded in confirmed facts (${JSON.stringify(
         ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`)
-      )}). Never invent metrics or fake claims.`,
-      userPrompt: messageText,
-      offlineFallback: () =>
-        `For **${ctx.brand.name}**, I have ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
+      )}). When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly in your answer instead of claiming you cannot view images. Never invent metrics or fake claims.`,
+      userPrompt: enrichedUserPrompt,
+      imageParts: assetImageParts,
+      offlineFallback: () => {
+        if (attachedAssetsSummary.length > 0) {
+          const img = attachedAssetsSummary[0];
+          return `For **${ctx.brand.name}**, looking at attached image **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'Visual creative asset is attached and ready for campaign/post use.'}`;
+        }
+        return `For **${ctx.brand.name}**, I have ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
           ctx.activeStrategy ? ` and an active strategy ("${ctx.activeStrategy.title}")` : ''
-        }. Tell me whenever you'd like me to:\n1. Generate a marketing strategy\n2. Plan a campaign brief\n3. Draft multi-platform posts\n4. Simulate advertising costs across Meta, Google, or LinkedIn.`,
+        }. Tell me whenever you'd like me to:\n1. Generate a marketing strategy\n2. Plan a campaign brief\n3. Draft multi-platform posts\n4. Simulate advertising costs across Meta, Google, or LinkedIn.`;
+      },
     });
 
     const assistantMsg = await prisma.conversationMessage.create({
@@ -677,7 +725,9 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       id: a.id,
       originalFilename: a.originalFilename,
       mimeType: a.mimeType,
+      storageKey: a.storageKey,
       rightsNotes: a.rightsNotes,
+      visualDescription: a.aiMetadata?.visualDescription || '',
       captionSuggestion: a.aiMetadata?.captionSuggestion || '',
       altText: a.aiMetadata?.altText || '',
       tagsSuggestion: a.aiMetadata?.tagsSuggestion || [],

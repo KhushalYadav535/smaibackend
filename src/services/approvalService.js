@@ -353,26 +353,27 @@ export async function decideApproval({
     return nextApproval;
   });
 
-  await resolveApprovalNotifications({
-    tenantId,
-    brandId: approval.brandId,
-    approvalIds: [approval.id],
-    title: approval.title,
-  });
-
-  await recordAudit({
-    tenantId,
-    businessId: approval.businessId,
-    brandId: approval.brandId,
-    actorId: userId,
-    action: `APPROVAL_${decision}`,
-    objectType: approval.objectType,
-    objectId: approval.objectId,
-    objectVersion: approval.objectVersion,
-    outcome: decision,
-    details: { approvalId: approval.id, comments },
-    correlationId,
-  });
+  await Promise.all([
+    resolveApprovalNotifications({
+      tenantId,
+      brandId: approval.brandId,
+      approvalIds: [approval.id],
+      title: approval.title,
+    }),
+    recordAudit({
+      tenantId,
+      businessId: approval.businessId,
+      brandId: approval.brandId,
+      actorId: userId,
+      action: `APPROVAL_${decision}`,
+      objectType: approval.objectType,
+      objectId: approval.objectId,
+      objectVersion: approval.objectVersion,
+      outcome: decision,
+      details: { approvalId: approval.id, comments },
+      correlationId,
+    }),
+  ]);
 
   return updatedApproval;
 }

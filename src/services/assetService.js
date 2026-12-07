@@ -13,10 +13,28 @@ import { ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.
 
 const AssetSuggestionSchema = z.object({
   suggestedType: z.string(),
+  visualDescription: z.string().default(''),
   captionSuggestion: z.string(),
   altText: z.string(),
   tagsSuggestion: z.array(z.string()),
 });
+
+export async function loadImagePartsForAssets(assets = []) {
+  const parts = [];
+  for (const a of (assets || []).slice(0, 2)) {
+    const mime = String(a?.mimeType || '');
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime) || !a?.storageKey) continue;
+    try {
+      const buf = await fs.readFile(path.join(env.storageDir, a.storageKey));
+      if (buf.length > 0 && buf.length <= 4 * 1024 * 1024) {
+        parts.push({ mimeType: mime, base64: buf.toString('base64') });
+      }
+    } catch {
+      // Ephemeral disk file unavailable; aiMetadata.visualDescription remains in DB
+    }
+  }
+  return parts;
+}
 
 const CreativeConceptSchema = z.object({
   visualDirection: z.string(),
@@ -178,14 +196,38 @@ export async function saveUploadedCreativeAsset({
   }
 
   const ext = sig.detectedType === 'image/png' ? 'png' : sig.detectedType === 'image/webp' ? 'webp' : 'jpg';
+  const dims = readImageDimensions(file.buffer, sig.detectedType);
+  const checksum = sha256Buffer(file.buffer);
+
+  // Deduplicate identical image uploads per brand so attaching/uploading the same image does not create duplicate tiles
+  const existingAsset = await prisma.creativeAsset.findFirst({
+    where: { tenantId, brandId, checksum },
+    include: { variants: true },
+  });
+  if (existingAsset) {
+    const patchData = {};
+    if (contentItemId && !existingAsset.contentItemId) patchData.contentItemId = contentItemId;
+    if (campaignId && !existingAsset.campaignId) patchData.campaignId = campaignId;
+    if (conversationId && !existingAsset.conversationId) patchData.conversationId = conversationId;
+    const targetDir = path.join(env.storageDir, path.dirname(existingAsset.storageKey));
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.writeFile(path.join(env.storageDir, existingAsset.storageKey), file.buffer);
+    const updatedExisting =
+      Object.keys(patchData).length > 0
+        ? await prisma.creativeAsset.update({
+            where: { id: existingAsset.id },
+            data: patchData,
+            include: { variants: true },
+          })
+        : existingAsset;
+    return serializeAsset(updatedExisting);
+  }
+
   const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
   await fs.mkdir(targetDir, { recursive: true });
   const storageKey = `${tenantId}/${brandId}/assets/${uuidv4()}.${ext}`;
   const fullPath = path.join(env.storageDir, storageKey);
   await fs.writeFile(fullPath, file.buffer);
-
-  const dims = readImageDimensions(file.buffer, sig.detectedType);
-  const checksum = sha256Buffer(file.buffer);
 
   let aiMetadata = null;
   if (runAiAnalysis) {
@@ -193,20 +235,31 @@ export async function saveUploadedCreativeAsset({
       prisma.brand.findFirst({ where: { id: brandId, tenantId } }),
       resolveActiveSkillInstructions({ code: 'creative_quality_review', tenantId, businessId, brandId }),
     ]);
+    const imageParts =
+      file.buffer.length <= 4 * 1024 * 1024
+        ? [{ mimeType: sig.detectedType, base64: file.buffer.toString('base64') }]
+        : [];
     const suggestion = await generateStructured({
       capability: 'content',
-      systemPrompt: `You are a Creative Agent suggesting draft metadata (type, caption, alt text, tags) for an uploaded brand image.
+      systemPrompt: `You are a Vision-enabled Creative Agent analyzing the uploaded brand image for "${brand?.name || 'Brand'}".
 ${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
-Return JSON only.`,
+Inspect the actual image pixels carefully and return concrete JSON with:
+- suggestedType (e.g. SINGLE_IMAGE, PRODUCT_PHOTO, INFOGRAPHIC, QUOTE_CARD)
+- visualDescription: accurate 1-2 sentence description of visible objects, layout, colors, text, or graphics in the image
+- captionSuggestion: social caption draft aligned with brand voice
+- altText: accessible alt text describing what is visible
+- tagsSuggestion: relevant lowercase tags`,
       userPrompt: JSON.stringify({
         brandName: brand?.name || 'Brand',
         filename: file.originalname,
         dimensions: dims,
         toneOfVoice: brand?.toneOfVoice || '',
       }),
+      imageParts,
       schema: AssetSuggestionSchema,
       offlineFallback: () => ({
         suggestedType: 'SINGLE_IMAGE',
+        visualDescription: `Uploaded ${sig.detectedType.replace('image/', '').toUpperCase()} image (${dims.width}x${dims.height}px) named "${file.originalname}".`,
         captionSuggestion: `Spotlight on ${brand?.name || 'our latest update'} — crafted with clarity and purpose.`,
         altText: `${brand?.name || 'Brand'} visual creative (${file.originalname})`,
         tagsSuggestion: [brand?.name?.toLowerCase().replace(/\s+/g, '-') || 'brand', 'creative-asset'],
@@ -286,6 +339,36 @@ export async function generateBrandVisualCardAsset({
   userId = null,
   correlationId = null,
 }) {
+  const normalizedHeadline = String(headline || '').trim();
+  const existingConceptForItem = contentItemId
+    ? await prisma.creativeAsset.findFirst({
+        where: { tenantId, brandId, contentItemId, source: 'AI_GENERATED', mimeType: 'image/svg+xml' },
+        include: { variants: true },
+        orderBy: { createdAt: 'desc' },
+      })
+    : null;
+
+  if (existingConceptForItem && String(existingConceptForItem.aiMetadata?.rawHeadline || '').trim() === normalizedHeadline) {
+    return serializeAsset(existingConceptForItem);
+  }
+
+  if (!contentItemId && normalizedHeadline) {
+    const brandConcepts = await prisma.creativeAsset.findMany({
+      where: { tenantId, brandId, source: 'AI_GENERATED', mimeType: 'image/svg+xml' },
+      include: { variants: true },
+      orderBy: { createdAt: 'desc' },
+      take: 25,
+    });
+    const matchedByHeadline = brandConcepts.find(
+      (a) =>
+        String(a.aiMetadata?.rawHeadline || a.aiMetadata?.headline || '').trim().toLowerCase() ===
+        normalizedHeadline.toLowerCase()
+    );
+    if (matchedByHeadline) {
+      return serializeAsset(matchedByHeadline);
+    }
+  }
+
   const [brand, skill] = await Promise.all([
     prisma.brand.findFirst({ where: { id: brandId, tenantId } }),
     resolveActiveSkillInstructions({ code: 'creative_concept_generation', tenantId, businessId, brandId }),
@@ -317,8 +400,15 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   });
 
   const c = conceptRes.data;
-  const accent = brand.visualGuidelines?.primaryColor || '#4F46E5';
-  const esc = (s) => String(s || '').replace(/[<>&"]/g, '');
+  const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
+  const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
+  const esc = (s) =>
+    String(s || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   const safeHeadline = esc(c.cardHeadline);
   const safeSubtext = esc(c.cardSubtext);
   const safeBrand = esc(brand.name);
@@ -328,23 +418,71 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#F8FAFC"/>
-      <stop offset="100%" stop-color="#EEF2FF"/>
+      <stop offset="55%" stop-color="#EEF2FF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+    <linearGradient id="orb" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${accent}" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.10"/>
     </linearGradient>
   </defs>
   <rect width="1200" height="675" fill="url(#bg)"/>
+  <circle cx="1040" cy="140" r="220" fill="url(#orb)"/>
+  <circle cx="160" cy="590" r="160" fill="${accent}" opacity="0.08"/>
   <rect x="56" y="56" width="1088" height="563" rx="28" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
-  <rect x="96" y="100" width="180" height="36" rx="18" fill="${accent}" opacity="0.14"/>
-  <text x="186" y="124" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${safeBrand.slice(0, 22)}</text>
-  <text x="96" y="250" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${safeHeadline.slice(0, 38)}</text>
-  <text x="96" y="312" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${safeHeadline.slice(38, 76)}</text>
-  <text x="96" y="405" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${safeSubtext.slice(0, 62)}</text>
-  <text x="96" y="442" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${safeSubtext.slice(62, 120)}</text>
-  <rect x="96" y="510" width="220" height="52" rx="12" fill="${accent}"/>
-  <text x="206" y="543" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${safeCta.slice(0, 20)}</text>
-  <text x="1088" y="543" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
+  <rect x="820" y="96" width="284" height="483" rx="20" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+  <circle cx="962" cy="270" r="88" fill="${accent}" opacity="0.14"/>
+  <circle cx="962" cy="270" r="52" fill="${accent}" opacity="0.24"/>
+  <rect x="880" y="395" width="164" height="14" rx="7" fill="#CBD5E1"/>
+  <rect x="905" y="421" width="114" height="12" rx="6" fill="#E2E8F0"/>
+  <rect x="96" y="100" width="220" height="38" rx="19" fill="${accent}" opacity="0.14"/>
+  <text x="206" y="125" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${safeBrand.slice(0, 24)}</text>
+  <text x="96" y="235" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadline.slice(0, 32)}</text>
+  <text x="96" y="292" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadline.slice(32, 64)}</text>
+  <text x="96" y="375" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtext.slice(0, 52)}</text>
+  <text x="96" y="410" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtext.slice(52, 104)}</text>
+  <rect x="96" y="505" width="220" height="52" rx="12" fill="${accent}"/>
+  <text x="206" y="538" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${safeCta.slice(0, 20)}</text>
+  <text x="780" y="538" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
 </svg>`;
 
   const buffer = Buffer.from(svgContent, 'utf8');
+  const checksum = sha256Buffer(buffer);
+  const metadataPayload = {
+    provider: conceptRes.meta.modelUsed,
+    promptVersion: skill ? `v${skill.version}` : '1.0',
+    visualDirection: c.visualDirection,
+    imagePrompt: c.imagePrompt,
+    altText: c.altText,
+    captionSuggestion: c.cardSubtext || c.visualDirection,
+    rawHeadline: normalizedHeadline,
+    headline: safeHeadline,
+    subtext: safeSubtext,
+    brandName: brand.name,
+    accentColor: accent,
+    ctaText: safeCta,
+    svgContent,
+    confirmed: false,
+  };
+
+  if (existingConceptForItem) {
+    const targetDir = path.join(env.storageDir, path.dirname(existingConceptForItem.storageKey));
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.writeFile(path.join(env.storageDir, existingConceptForItem.storageKey), buffer);
+    const updatedConcept = await prisma.creativeAsset.update({
+      where: { id: existingConceptForItem.id },
+      data: {
+        sizeBytes: buffer.length,
+        checksum,
+        aiMetadata: metadataPayload,
+      },
+      include: { variants: true },
+    });
+    return serializeAsset(updatedConcept);
+  }
+
+  const brandSlug = brand.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'brand';
+  const topicSlug = normalizedHeadline.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28);
   const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
   await fs.mkdir(targetDir, { recursive: true });
   const storageKey = `${tenantId}/${brandId}/assets/${uuidv4()}.svg`;
@@ -358,28 +496,15 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
       contentItemId,
       campaignId,
       storageKey,
-      originalFilename: `${brand.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-concept.svg`,
+      originalFilename: `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-concept.svg`,
       mimeType: 'image/svg+xml',
       sizeBytes: buffer.length,
       width: 1200,
       height: 675,
-      checksum: sha256Buffer(buffer),
+      checksum,
       source: 'AI_GENERATED',
       rightsNotes: 'Generated internally as brand concept graphic; confirm before external use.',
-      aiMetadata: {
-        provider: conceptRes.meta.modelUsed,
-        promptVersion: skill ? `v${skill.version}` : '1.0',
-        visualDirection: c.visualDirection,
-        imagePrompt: c.imagePrompt,
-        altText: c.altText,
-        headline: safeHeadline,
-        subtext: safeSubtext,
-        brandName: brand.name,
-        accentColor: accent,
-        ctaText: safeCta,
-        svgContent,
-        confirmed: false,
-      },
+      aiMetadata: metadataPayload,
       uploadedById: userId,
     },
   });

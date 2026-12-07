@@ -232,7 +232,7 @@ router.post('/auth/login', async (req, res) => {
 
 router.get('/me', authenticate, async (req, res) => {
   await syncAndCleanupNotifications(req.auth.tenantId);
-  const [tenant, businesses, unreadNotifications, pendingApprovals] = await Promise.all([
+  const [tenant, businesses, unreadNotifications, pendingGroups] = await Promise.all([
     prisma.tenant.findUnique({ where: { id: req.auth.tenantId } }),
     prisma.business.findMany({
       where: { tenantId: req.auth.tenantId },
@@ -244,8 +244,21 @@ router.get('/me', authenticate, async (req, res) => {
       orderBy: { createdAt: 'asc' },
     }),
     prisma.notification.count({ where: { tenantId: req.auth.tenantId, isRead: false } }),
-    prisma.approval.count({ where: { tenantId: req.auth.tenantId, status: 'PENDING' } }),
+    prisma.approval.groupBy({
+      by: ['brandId'],
+      where: { tenantId: req.auth.tenantId, status: 'PENDING' },
+      _count: { id: true },
+    }),
   ]);
+
+  const validBrandIds = new Set(businesses.flatMap((b) => b.brands.map((br) => br.id)));
+  const pendingApprovalsByBrand = {};
+  let pendingApprovals = 0;
+  for (const g of pendingGroups) {
+    if (!g.brandId || !validBrandIds.has(g.brandId)) continue;
+    pendingApprovalsByBrand[g.brandId] = g._count.id;
+    pendingApprovals += g._count.id;
+  }
 
   res.json({
     user: {
@@ -259,6 +272,7 @@ router.get('/me', authenticate, async (req, res) => {
     counts: {
       unreadNotifications,
       pendingApprovals,
+      pendingApprovalsByBrand,
     },
   });
 });

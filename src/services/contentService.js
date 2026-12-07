@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { generateStructured } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
+import { loadImagePartsForAssets } from './assetService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { createApprovalRequest } from './approvalService.js';
 import { recordAudit } from './auditService.js';
@@ -95,6 +96,8 @@ export async function generatePlatformVariantsWithAI({
     .join(' ')
     .trim();
 
+  const attachedImageParts = await loadImagePartsForAssets(attachedAssets);
+
   const systemPrompt = `You are the Content Creator & Platform Adaptation specialist agent.
 ${postSkill ? `Active Post Skill (v${postSkill.version}, ${postSkill.scope}): ${postSkill.instructions}` : ''}
 ${adaptSkill ? `Active Adaptation Skill (v${adaptSkill.version}, ${adaptSkill.scope}): ${adaptSkill.instructions}` : ''}
@@ -102,6 +105,7 @@ Create authentic, high-converting, platform-adapted social copy strictly aligned
 STRICT RULES:
 - If coreCopyDraft is provided and non-empty, adapt EVERY requested platformVariant directly around coreCopyDraft while respecting platform norms (never ignore coreCopyDraft).
 - If attachedDocuments are provided, directly incorporate their exact key messages, product specifics, and wording into coreCopy and platformVariants rather than generic filler.
+- If attachedAssets (and attached image pixels) are provided, incorporate their concrete visual details, mood, and creative focus directly into creativeBrief, coreCopy, and platformVariants.
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
 - Never fabricate statistics, guarantees, or unapproved product claims.
 - Return JSON with keys: coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
@@ -127,6 +131,7 @@ STRICT RULES:
     capability: 'content',
     systemPrompt,
     userPrompt,
+    imageParts: attachedImageParts,
     schema: GeneratedContentSchema,
     temperature: 0.5,
     offlineFallback: () => {

@@ -51,7 +51,10 @@ export async function createStrategyRecord({
         assumptions: versionPayload.assumptions || [],
         risks: versionPayload.risks || [],
         priorities: versionPayload.priorities || [],
-        qualityChecks: versionPayload.qualityChecks || [],
+        qualityChecks: [
+          ...((versionPayload.qualityChecks || []).filter((q) => q?.check !== 'version_title')),
+          { check: 'version_title', status: 'PASS', detail: title },
+        ],
         status: initialStatus,
         createdById: userId,
       },
@@ -137,7 +140,10 @@ export async function updateStrategyRecord({
     assumptions: versionPayload.assumptions ?? latest?.assumptions ?? [],
     risks: versionPayload.risks ?? latest?.risks ?? [],
     priorities: versionPayload.priorities ?? latest?.priorities ?? [],
-    qualityChecks: versionPayload.qualityChecks ?? latest?.qualityChecks ?? [],
+    qualityChecks: [
+      ...((versionPayload.qualityChecks ?? latest?.qualityChecks ?? []).filter((q) => q?.check !== 'version_title')),
+      { check: 'version_title', status: 'PASS', detail: title ?? strategy.title },
+    ],
   };
 
   const updated = await prisma.$transaction(async (tx) => {

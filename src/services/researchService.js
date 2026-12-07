@@ -133,14 +133,31 @@ function decodeDuckDuckGoHref(rawHref) {
   }
 }
 
-async function searchPermittedWeb({ query, allowedDomains = [], specifiedWebsitesOnly = false }) {
+async function searchPermittedWeb({
+  query,
+  brandContext = '',
+  allowedDomains = [],
+  specifiedWebsitesOnly = false,
+}) {
   if (process.env.LLM_OFFLINE_MODE === 'true') return [];
-  const cleanQuery = String(query || '').trim().slice(0, 200);
-  if (!cleanQuery) return [];
+  const rawQuery = String(query || '').trim();
+  const strippedQuery = rawQuery
+    .replace(/\bTEST\d*\b/gi, '')
+    .replace(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  const domainKeywords = String(brandContext || '')
+    .replace(/\bTEST\d*\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+    .slice(0, 140);
+  const combinedQuery = [strippedQuery || rawQuery, domainKeywords].filter(Boolean).join(' — ').slice(0, 220);
+  if (!combinedQuery) return [];
 
   // Primary live web search via OpenRouter native web search plugin (avoids cloud IP scraping CAPTCHAs)
   const aiWebSources = await searchWebWithOpenRouter({
-    query: cleanQuery,
+    query: combinedQuery,
+    brandContext: domainKeywords,
     allowedDomains,
     specifiedWebsitesOnly,
     maxResults: 4,
@@ -269,6 +286,7 @@ export async function executePermittedResearch({
   ) {
     const searched = await searchPermittedWeb({
       query: question,
+      brandContext: brandContextSummary,
       allowedDomains,
       specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     });

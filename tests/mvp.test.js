@@ -11,7 +11,9 @@ import {
   upsertBrainFact,
   resolveFactConflict,
   extractProposedFactsFromText,
+  ingestKnowledgeFile,
 } from '../src/services/brainService.js';
+import { createStrategyRecord, updateStrategyRecord } from '../src/services/strategyService.js';
 import { calculateChannelScenario } from '../src/services/adSimulationService.js';
 import { resolveActiveSkillInstructions } from '../src/services/skillRuntimeService.js';
 import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEngine.js';
@@ -24,7 +26,11 @@ import {
   submitContentForApproval,
   createContentPlanWithAI,
 } from '../src/services/contentService.js';
-import { generateBrandVisualCardAsset, readAssetFile } from '../src/services/assetService.js';
+import {
+  generateBrandVisualCardAsset,
+  readAssetFile,
+  saveUploadedCreativeAsset,
+} from '../src/services/assetService.js';
 import { validateFileSignature, signAssetUrl, verifyAssetSignature } from '../src/utils/crypto.js';
 
 let server;
@@ -1405,9 +1411,203 @@ test('15. Run 3 QA regressions: publish routing (T2), verbatim Brain extraction 
     false
   );
   const staleNotice = notifsAfterSync.data.notifications.find((n) => n.title === 'Approval needed: Already Decided');
-  assert.equal(staleNotice?.isRead, true);
+  assert.equal(staleNotice, undefined);
   assert.equal(
     notifsAfterSync.data.notifications.filter((n) => n.title === 'Workflow Complete' && !n.isRead).length,
     1
   );
+});
+
+test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notification dedupe (S1/R5), multimodal image vision (R4), varied skill scores (R8), and per-version strategy titles (T6/U2)', async () => {
+  const uniq = Date.now() + 399;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run4 Owner',
+      email: `run4_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run4 Tenant ${uniq}`,
+      businessName: 'Run4 Primary Biz',
+      brandName: 'Run4 Brand A',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandAId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Run4 Brand B' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandBId = brandBRes.data.brand.id;
+
+  // S8: /me tracks pendingApprovalsByBrand accurately as approvals are decided
+  const stratA = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    title: 'Run4 Brand A Strategy v1',
+    userId,
+    versionPayload: { executiveSummary: 'Initial A v1', positioning: 'A pos v1', valueProposition: 'A vp v1' },
+    submitForApproval: true,
+  });
+  const stratB1 = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandBId,
+    title: 'Run4 Brand B Strategy 1',
+    userId,
+    versionPayload: { executiveSummary: 'Initial B1', positioning: 'B pos', valueProposition: 'B vp' },
+    submitForApproval: true,
+  });
+  const stratB2 = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandBId,
+    title: 'Run4 Brand B Strategy 2',
+    userId,
+    versionPayload: { executiveSummary: 'Initial B2', positioning: 'B2 pos', valueProposition: 'B2 vp' },
+    submitForApproval: true,
+  });
+  assert.ok(stratB1.id && stratB2.id);
+
+  const meBefore = await api('/me', { token });
+  assert.equal(meBefore.data.counts.pendingApprovalsByBrand[brandAId], 1);
+  assert.equal(meBefore.data.counts.pendingApprovalsByBrand[brandBId], 2);
+
+  const appARes = await api(`/approvals?brandId=${brandAId}&status=PENDING`, { token });
+  const appAId = appARes.data.approvals[0].id;
+  const decA = await api(`/approvals/${appAId}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approved A' },
+  });
+  assert.equal(decA.status, 200);
+  const meAfterA = await api('/me', { token });
+  assert.equal(meAfterA.data.counts.pendingApprovalsByBrand[brandAId] ?? 0, 0);
+  assert.equal(meAfterA.data.counts.pendingApprovalsByBrand[brandBId], 2);
+
+  // U2: Per-version titles preserved across strategy v1 -> v2 updates
+  const stratAUpdated = await updateStrategyRecord({
+    tenantId,
+    strategyId: stratA.id,
+    title: 'Run4 Brand A Strategy v2 Updated',
+    versionPayload: { executiveSummary: 'Updated A v2' },
+    userId,
+  });
+  const v1Obj = stratAUpdated.versions.find((v) => v.version === 1);
+  const v2Obj = stratAUpdated.versions.find((v) => v.version === 2);
+  assert.equal(v1Obj.qualityChecks.find((q) => q.check === 'version_title')?.detail, 'Run4 Brand A Strategy v1');
+  assert.equal(v2Obj.qualityChecks.find((q) => q.check === 'version_title')?.detail, 'Run4 Brand A Strategy v2 Updated');
+
+  // S1: Identical image uploads, identical visual cards, and identical TXT uploads deduplicate cleanly
+  const pngBuffer = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const up1 = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    file: { buffer: pngBuffer, mimetype: 'image/png', originalname: 'Run4-test.png', size: pngBuffer.length },
+    runAiAnalysis: true,
+    userId,
+  });
+  const up2 = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    file: { buffer: pngBuffer, mimetype: 'image/png', originalname: 'Run4-test.png', size: pngBuffer.length },
+    runAiAnalysis: true,
+    userId,
+  });
+  assert.equal(up1.id, up2.id);
+  assert.ok(up1.aiMetadata?.visualDescription && up1.aiMetadata.visualDescription.length > 5);
+
+  const postRes = await api(`/brands/${brandAId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      generateVisualCard: true,
+      topic: 'Run4 Visual Concept Post',
+      platforms: ['LINKEDIN'],
+      coreCopy: 'Run4 content body',
+    },
+  });
+  assert.equal(postRes.status, 201);
+  const itemId = postRes.data.contentItem.id;
+  const card1 = postRes.data.contentItem.assets[0];
+  const card2 = await generateBrandVisualCardAsset({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    contentItemId: itemId,
+    headline: 'Run4 Visual Concept Post',
+    userId,
+  });
+  assert.equal(card1.id, card2.id);
+
+  const txtBuf = Buffer.from('Brand: Run4\nKey Message: Deduped once only.', 'utf8');
+  const doc1 = await ingestKnowledgeFile({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    file: { buffer: txtBuf, mimetype: 'text/plain', originalname: 'Run4-upload.txt', size: txtBuf.length },
+    title: 'Run4-upload.txt',
+    userId,
+  });
+  const doc2 = await ingestKnowledgeFile({
+    tenantId,
+    businessId,
+    brandId: brandAId,
+    file: { buffer: txtBuf, mimetype: 'text/plain', originalname: 'Run4-upload.txt', size: txtBuf.length },
+    title: 'Run4-upload.txt',
+    userId,
+  });
+  assert.equal(doc1.id, doc2.id);
+
+  // R4: Image attachment in GENERAL_QUESTION chat describes image visually without refusal
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId: brandAId, title: 'R4 Image Inspection Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const msgRes = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: convRes.data.conversation.id,
+    userId,
+    messageText: 'Describe what you see in the attached image and how we could use it.',
+    attachmentIds: [up1.id],
+    skipClarification: true,
+  });
+  const replyText = String(msgRes.assistantMessage.content || '');
+  assert.ok(!/unable to view images|cannot view images|can't view images/i.test(replyText));
+  assert.ok(replyText.length > 20);
+
+  // R8: Skill evaluation produces distinct per-fixture scores rather than flat 0.88/1.00
+  const skillsRes = await api(`/skills?brandId=${brandAId}`, { token });
+  const skill = skillsRes.data.skills[0];
+  const propRes = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: skill.id, brandId: brandAId, scope: 'BRAND' },
+  });
+  assert.equal(propRes.status, 201);
+  const evalRes = await api(`/learning/proposals/${propRes.data.proposal.id}/evaluate`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(evalRes.status, 200);
+  const fixtures = evalRes.data.proposal.evaluationRuns[0].fixtureResults;
+  assert.ok(fixtures.length >= 2);
+  const distinctBaselines = new Set(fixtures.map((f) => f.baselineScore));
+  assert.ok(distinctBaselines.size >= 2, 'Expected non-uniform baselineScore across fixtures');
 });

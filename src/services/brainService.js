@@ -494,12 +494,6 @@ export async function ingestKnowledgeFile({
     throw new ValidationError('Knowledge documents support PDF, TXT, MD, CSV, and JSON files.');
   }
 
-  const targetDir = path.join(env.storageDir, tenantId, brandId || 'business');
-  await fs.mkdir(targetDir, { recursive: true });
-  const storageKey = `${tenantId}/${brandId || 'business'}/${uuidv4()}.${ext}`;
-  const fullPath = path.join(env.storageDir, storageKey);
-  await fs.writeFile(fullPath, file.buffer);
-
   let extractedText = '';
   if (ext === 'pdf') {
     const parsed = await pdfParse(file.buffer);
@@ -507,6 +501,29 @@ export async function ingestKnowledgeFile({
   } else {
     extractedText = file.buffer.toString('utf8');
   }
+  const truncatedText = extractedText.slice(0, 50000);
+
+  // Deduplicate identical file uploads within the same scope so repeated uploads/attachments never pile up duplicates
+  const existingDoc = await prisma.knowledgeDocument.findFirst({
+    where: {
+      tenantId,
+      businessId,
+      brandId,
+      originalFilename: file.originalname,
+      fileSize: file.size,
+      extractedText: truncatedText,
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (existingDoc) {
+    return existingDoc;
+  }
+
+  const targetDir = path.join(env.storageDir, tenantId, brandId || 'business');
+  await fs.mkdir(targetDir, { recursive: true });
+  const storageKey = `${tenantId}/${brandId || 'business'}/${uuidv4()}.${ext}`;
+  const fullPath = path.join(env.storageDir, storageKey);
+  await fs.writeFile(fullPath, file.buffer);
 
   const brand = brandId ? await prisma.brand.findFirst({ where: { id: brandId, tenantId } }) : null;
   const extraction = await extractProposedFactsFromText({
@@ -540,7 +557,7 @@ export async function ingestKnowledgeFile({
       mimeType: sigCheck.detectedType,
       fileSize: file.size,
       storageKey,
-      extractedText: extractedText.slice(0, 50000),
+      extractedText: truncatedText,
       extractionStatus: 'EXTRACTED',
       proposedFacts: extraction.facts,
       uploadedById: userId,

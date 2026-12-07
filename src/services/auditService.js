@@ -88,62 +88,49 @@ export async function createNotification({
 
 export async function syncAndCleanupNotifications(tenantId) {
   try {
-    const [activeBrands, pendingApprovals, unreadNotifications] = await Promise.all([
+    const [activeBrands, pendingApprovals, allNotifications] = await Promise.all([
       prisma.brand.findMany({ where: { tenantId }, select: { id: true } }),
       prisma.approval.findMany({ where: { tenantId, status: 'PENDING' }, select: { id: true } }),
       prisma.notification.findMany({
-        where: { tenantId, isRead: false },
+        where: { tenantId },
         orderBy: { createdAt: 'desc' },
-        select: { id: true, brandId: true, type: true, title: true, metadata: true },
+        select: { id: true, brandId: true, type: true, title: true, isRead: true, metadata: true },
+        take: 100,
       }),
     ]);
 
     const validBrands = new Set(activeBrands.map((b) => b.id));
     const pendingApprovalIds = new Set(pendingApprovals.map((a) => a.id));
 
-    const orphanBrandIds = Array.from(
-      new Set(
-        unreadNotifications
-          .map((n) => n.brandId)
-          .filter((bId) => bId && !validBrands.has(bId))
-      )
-    );
-    if (orphanBrandIds.length > 0) {
-      await prisma.notification.deleteMany({
-        where: { tenantId, brandId: { in: orphanBrandIds } },
-      });
-    }
+    const deleteIds = [];
+    const seenKeys = new Set();
 
-    const decidedNotificationIds = [];
-    const seenUnreadKeys = new Set();
-    const duplicateUnreadIds = [];
-
-    for (const n of unreadNotifications) {
-      if (n.brandId && !validBrands.has(n.brandId)) continue;
+    for (const n of allNotifications) {
+      if (n.brandId && !validBrands.has(n.brandId)) {
+        deleteIds.push(n.id);
+        continue;
+      }
 
       const approvalId = n.metadata && typeof n.metadata === 'object' ? n.metadata.approvalId : null;
-      if (n.type === 'APPROVAL_REQUIRED' && (!approvalId || !pendingApprovalIds.has(approvalId))) {
-        decidedNotificationIds.push(n.id);
+      const isApprovalPrompt =
+        n.type === 'APPROVAL_REQUIRED' ||
+        String(n.title || '').startsWith('Approval needed:');
+      if (isApprovalPrompt && (!approvalId || !pendingApprovalIds.has(approvalId))) {
+        deleteIds.push(n.id);
         continue;
       }
 
       const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}`;
-      if (seenUnreadKeys.has(dedupeKey)) {
-        duplicateUnreadIds.push(n.id);
+      if (seenKeys.has(dedupeKey)) {
+        deleteIds.push(n.id);
       } else {
-        seenUnreadKeys.add(dedupeKey);
+        seenKeys.add(dedupeKey);
       }
     }
 
-    if (decidedNotificationIds.length > 0) {
-      await prisma.notification.updateMany({
-        where: { id: { in: decidedNotificationIds }, tenantId },
-        data: { isRead: true },
-      });
-    }
-    if (duplicateUnreadIds.length > 0) {
+    if (deleteIds.length > 0) {
       await prisma.notification.deleteMany({
-        where: { id: { in: duplicateUnreadIds }, tenantId },
+        where: { id: { in: deleteIds }, tenantId },
       });
     }
   } catch {

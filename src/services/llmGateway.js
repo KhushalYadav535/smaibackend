@@ -76,6 +76,36 @@ async function callOpenRouter({ model, messages, temperature = 0.3, expectJson =
   }
 }
 
+function buildUserMessageContent(userPrompt, imageParts = []) {
+  if (!Array.isArray(imageParts) || imageParts.length === 0) {
+    return userPrompt;
+  }
+  const content = [{ type: 'text', text: String(userPrompt || '') }];
+  for (const img of imageParts.slice(0, 3)) {
+    if (img?.mimeType && img?.base64) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: `data:${img.mimeType};base64,${img.base64}` },
+      });
+    }
+  }
+  return content;
+}
+
+function getCandidateModels(capability, hasImages = false) {
+  const primaryModel = selectModel(capability);
+  if (hasImages) {
+    return Array.from(
+      new Set([primaryModel, 'openai/gpt-4o-mini', 'google/gemini-2.0-flash-001'].filter(Boolean))
+    );
+  }
+  const modelsToTry = [primaryModel];
+  if (env.openrouter.fallbackModel && env.openrouter.fallbackModel !== primaryModel) {
+    modelsToTry.push(env.openrouter.fallbackModel);
+  }
+  return modelsToTry;
+}
+
 /**
  * Provider-independent LLM Gateway backed by OpenRouter with automatic model fallback
  * and optional Zod schema validation.
@@ -84,6 +114,7 @@ export async function generateStructured({
   capability = 'default',
   systemPrompt,
   userPrompt,
+  imageParts = [],
   schema = null,
   temperature = 0.3,
   maxTokens = 2400,
@@ -106,17 +137,14 @@ export async function generateStructured({
   }
 
   const primaryModel = selectModel(capability);
-  const modelsToTry = [primaryModel];
-  if (env.openrouter.fallbackModel && env.openrouter.fallbackModel !== primaryModel) {
-    modelsToTry.push(env.openrouter.fallbackModel);
-  }
+  const modelsToTry = getCandidateModels(capability, Array.isArray(imageParts) && imageParts.length > 0);
 
   const messages = [
     {
       role: 'system',
       content: `${systemPrompt}\n\nIMPORTANT: Return valid JSON only. Do not include markdown prose outside the JSON object.`,
     },
-    { role: 'user', content: userPrompt },
+    { role: 'user', content: buildUserMessageContent(userPrompt, imageParts) },
   ];
 
   let lastError = null;
@@ -179,6 +207,7 @@ export async function generateText({
   capability = 'default',
   systemPrompt,
   userPrompt,
+  imageParts = [],
   temperature = 0.4,
   maxTokens = 1400,
   offlineFallback = null,
@@ -194,10 +223,10 @@ export async function generateText({
   }
 
   const primaryModel = selectModel(capability);
-  const modelsToTry = [primaryModel, env.openrouter.fallbackModel].filter(Boolean);
+  const modelsToTry = getCandidateModels(capability, Array.isArray(imageParts) && imageParts.length > 0);
   const messages = [
     { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
+    { role: 'user', content: buildUserMessageContent(userPrompt, imageParts) },
   ];
 
   for (const model of modelsToTry) {
@@ -240,6 +269,7 @@ export async function generateText({
  */
 export async function searchWebWithOpenRouter({
   query,
+  brandContext = '',
   allowedDomains = [],
   specifiedWebsitesOnly = false,
   maxResults = 4,
@@ -251,10 +281,14 @@ export async function searchWebWithOpenRouter({
   const cleanQuery = String(query || '').trim().slice(0, 220);
   if (!cleanQuery) return [];
 
+  const cleanContext = String(brandContext || '').trim().slice(0, 200);
   const domainHint =
     specifiedWebsitesOnly && allowedDomains.length > 0
       ? ` Restrict results to domains: ${allowedDomains.join(', ')}.`
       : '';
+  const groundingHint = cleanContext
+    ? ` Focus strictly on this business/product domain: ${cleanContext}. Ignore unrelated companies that happen to share generic words or test identifiers.`
+    : '';
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(env.openrouter.timeoutMs || 30000, 35000));
@@ -274,7 +308,7 @@ export async function searchWebWithOpenRouter({
         messages: [
           {
             role: 'user',
-            content: `Search current authoritative public web sources for: ${cleanQuery}.${domainHint}
+            content: `Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
 Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points.`,
           },
         ],

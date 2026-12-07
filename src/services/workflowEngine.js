@@ -169,7 +169,9 @@ export async function createAndStartWorkflow({
       },
     });
 
+    const createdTasks = [];
     const createdTasksByCapability = new Map();
+    const stepRecords = [];
     for (let i = 0; i < taskDefinitions.length; i++) {
       const def = taskDefinitions[i];
       const createdTask = await tx.workflowTask.create({
@@ -191,31 +193,40 @@ export async function createAndStartWorkflow({
           idempotencyKey: idempotencyKey ? `${idempotencyKey}_step_${i + 1}` : null,
         },
       });
+      createdTasks.push(createdTask);
       createdTasksByCapability.set(def.assignedCapability, createdTask.id);
-
-      await tx.workflowStep.create({
-        data: {
-          tenantId,
-          workflowId: wf.id,
-          stepNumber: i + 1,
-          name: `${def.assignedCapability}: ${String(def.objective || '').slice(0, 100)}`,
-          status: 'PENDING',
-        },
+      stepRecords.push({
+        tenantId,
+        workflowId: wf.id,
+        stepNumber: i + 1,
+        name: `${def.assignedCapability}: ${String(def.objective || '').slice(0, 100)}`,
+        status: 'PENDING',
       });
+    }
 
+    if (stepRecords.length > 0) {
+      await tx.workflowStep.createMany({ data: stepRecords });
+    }
+
+    const depRecords = [];
+    for (let i = 0; i < taskDefinitions.length; i++) {
+      const def = taskDefinitions[i];
+      const createdTask = createdTasks[i];
       for (const depCap of def.dependencies || []) {
         const dependsOnId = createdTasksByCapability.get(depCap);
         if (dependsOnId) {
-          await tx.taskDependency.create({
-            data: {
-              tenantId,
-              taskId: createdTask.id,
-              dependsOnId,
-              dependencyType: 'REQUIRED',
-            },
+          depRecords.push({
+            tenantId,
+            taskId: createdTask.id,
+            dependsOnId,
+            dependencyType: 'REQUIRED',
           });
         }
       }
+    }
+
+    if (depRecords.length > 0) {
+      await tx.taskDependency.createMany({ data: depRecords });
     }
 
     if (conversationId) {
@@ -225,10 +236,7 @@ export async function createAndStartWorkflow({
       });
     }
 
-    return tx.workflow.findUnique({
-      where: { id: wf.id },
-      include: { tasks: { orderBy: { stepOrder: 'asc' } } },
-    });
+    return { ...wf, tasks: createdTasks };
   });
 
   await emitActivityEvent({
