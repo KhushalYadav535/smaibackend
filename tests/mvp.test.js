@@ -54,8 +54,8 @@ after(async () => {
   await prisma.$disconnect();
 });
 
-async function api(path, { method = 'GET', token = null, body = null } = {}) {
-  const headers = {};
+async function api(path, { method = 'GET', token = null, body = null, headers: extraHeaders = {} } = {}) {
+  const headers = { ...extraHeaders };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body && !(body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
@@ -1948,4 +1948,328 @@ test('18. Run 6 QA regressions: Open Publishing Readiness link & versioned expor
   assert.equal(rbRes.status, 200);
   const propAfterRb = await api(`/learning/proposals/${propId}`, { token });
   assert.equal(propAfterRb.data.proposal.status, 'ROLLED_BACK');
+});
+
+test('19. Run 7 QA regressions: S1 chat deduplication, X1 ON_HOLD resume, X2 governance retention sync, X3 performance intent routing, W3 regenerate/redraft copy distinctness, R4 PNG attachment retention, and R8 legacy ACTIVATED proposal normalization', async () => {
+  const uniq = Date.now() + 701;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run7 Owner',
+      email: `run7_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run7 Tenant ${uniq}`,
+      businessName: 'Run7 Main Biz',
+      brandName: 'Run7 Main Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // S1: Rapid duplicate submissions & same idempotencyKey produce a single USER message and single workflow
+  const s1ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run7 S1 Dedupe' },
+  });
+  assert.equal(s1ConvRes.status, 201);
+  const s1ConvId = s1ConvRes.data.conversation.id;
+
+  const [sendA, sendB] = await Promise.all([
+    api(`/conversations/${s1ConvId}/messages`, {
+      method: 'POST',
+      token,
+      headers: { 'Idempotency-Key': `s1-key-${uniq}` },
+      body: {
+        message: 'Create a 4-week sustainability campaign with milestones',
+      },
+    }),
+    api(`/conversations/${s1ConvId}/messages`, {
+      method: 'POST',
+      token,
+      headers: { 'Idempotency-Key': `s1-key-${uniq}` },
+      body: {
+        message: 'Create a 4-week sustainability campaign with milestones',
+      },
+    }),
+  ]);
+  assert.equal(sendA.status, 201);
+  assert.equal(sendB.status, 201);
+  assert.ok([sendA.data.deduplicated, sendB.data.deduplicated].includes(true));
+
+  const sendC = await api(`/conversations/${s1ConvId}/messages`, {
+    method: 'POST',
+    token,
+    headers: { 'Idempotency-Key': `s1-key-diff-${uniq}` },
+    body: {
+      message: 'Create a 4-week sustainability campaign with milestones',
+    },
+  });
+  assert.equal(sendC.status, 201);
+  assert.equal(sendC.data.deduplicated, true);
+
+  const s1Msgs = await api(`/conversations/${s1ConvId}/messages`, { token });
+  const s1UserMsgs = (s1Msgs.data.messages || []).filter(
+    (m) => m.role === 'USER' && String(m.content || '').includes('4-week sustainability campaign')
+  );
+  assert.equal(s1UserMsgs.length, 1);
+
+  async function waitWorkflow(wfId) {
+    if (!wfId) return null;
+    for (let i = 0; i < 60; i += 1) {
+      await new Promise((r) => setTimeout(r, 350));
+      const check = await api(`/activities/${wfId}`, { token });
+      const wf = check.data?.activity;
+      if (wf && ['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(wf.status)) {
+        return wf;
+      }
+    }
+    return null;
+  }
+
+  await waitWorkflow(sendA.data.workflow?.id);
+
+  // Explicit Q&A retry with allow_duplicate: true is permitted
+  const qa1 = await api(`/conversations/${s1ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'What makes our refill program unique?', allow_duplicate: false },
+  });
+  const qa2 = await api(`/conversations/${s1ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'What makes our refill program unique?', allow_duplicate: true },
+  });
+  assert.equal(qa1.status, 201);
+  assert.equal(qa2.status, 201);
+  assert.notEqual(qa2.data.deduplicated, true);
+
+  // X3: Performance analysis prompt with channel/CTR/CPL routes to PERFORMANCE_ANALYSIS, not AD_SIMULATION
+  const x3ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run7 X3 Performance' },
+  });
+  assert.equal(x3ConvRes.status, 201);
+  const x3Res = await api(`/conversations/${x3ConvRes.data.conversation.id}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'Analyze our performance across channels and highlight the top performing channel, CTR and cost per lead.',
+    },
+  });
+  assert.equal(x3Res.status, 201);
+  assert.equal(x3Res.data.assistantMessage?.intent, 'PERFORMANCE_ANALYSIS');
+  if (x3Res.data.workflow) {
+    assert.equal(x3Res.data.workflow.intent, 'PERFORMANCE_ANALYSIS');
+    await waitWorkflow(x3Res.data.workflow.id);
+  }
+
+  // X1: Resume Preparation allowed from ON_HOLD for previously approved campaign; blocked on unapproved BRIEF_DRAFT
+  const draftCampRes = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run7 Unapproved Draft',
+      objective: 'Draft campaign cannot skip approval',
+      channels: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(draftCampRes.status, 201);
+  const blockedPrep = await api(`/campaigns/${draftCampRes.data.campaign.id}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'IN_PREPARATION' },
+  });
+  assert.equal(blockedPrep.status, 400);
+
+  const x1CampRes = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run7 Resumable Campaign',
+      objective: 'Verify ON_HOLD back to IN_PREPARATION transition',
+      channels: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(x1CampRes.status, 201);
+  const x1CampId = x1CampRes.data.campaign.id;
+  const x1Approvals = await api(`/approvals?brandId=${brandId}&status=PENDING`, { token });
+  const x1App = x1Approvals.data.approvals.find((a) => a.objectId === x1CampId);
+  assert.ok(x1App);
+  await api(`/approvals/${x1App.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approved for Run7 X1' },
+  });
+  const toPrep = await api(`/campaigns/${x1CampId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'IN_PREPARATION' },
+  });
+  assert.equal(toPrep.status, 200);
+  const toHold = await api(`/campaigns/${x1CampId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'ON_HOLD' },
+  });
+  assert.equal(toHold.status, 200);
+  const resumedPrep = await api(`/campaigns/${x1CampId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'IN_PREPARATION' },
+  });
+  assert.equal(resumedPrep.status, 200);
+  assert.equal(resumedPrep.data.campaign.status, 'IN_PREPARATION');
+
+  // X2: Tenant governance policy (communicationCadence & retentionDays) persists across /auth/me and /tenant/retention
+  const prefRes = await api('/tenant/preferences', {
+    method: 'PATCH',
+    token,
+    body: { communicationCadence: 'CONSERVATIVE', retentionDays: 30 },
+  });
+  assert.equal(prefRes.status, 200);
+  assert.equal(prefRes.data.tenant.communicationCadence, 'CONSERVATIVE');
+  assert.equal(prefRes.data.tenant.retentionDays, 30);
+
+  const meAfterPref = await api('/me', { token });
+  assert.equal(meAfterPref.data.tenant.communicationCadence, 'CONSERVATIVE');
+  assert.equal(meAfterPref.data.tenant.retentionDays, 30);
+
+  const retAfterPref = await api('/tenant/retention', { token });
+  assert.equal(retAfterPref.status, 200);
+  assert.equal(retAfterPref.data.communicationCadence, 'CONSERVATIVE');
+  assert.equal(retAfterPref.data.retentionDays, 30);
+
+  // W3: Regenerate Variants changes body copy while keeping markers verbatim; Redraft produces non-identical reply
+  const w3ContentRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Run7 Variant Marker Test',
+      objective: 'Test variant regeneration',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(w3ContentRes.status, 201);
+  const w3ItemId = w3ContentRes.data.contentItem.id;
+  await api(`/content/${w3ItemId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: 'VERIFY_MARKER_X switch to reusable steel bottles this quarter.',
+      expectedVersion: 1,
+      syncVariantsFromCore: true,
+    },
+  });
+  const genV1 = await api(`/content/${w3ItemId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { versionNumber: 2 },
+  });
+  assert.equal(genV1.status, 200);
+  const v1Variants = genV1.data.contentItem?.versions?.[0]?.platformVariants || [];
+  const beforeBodies = Object.fromEntries(v1Variants.map((v) => [v.platform, v.copy]));
+  const genV2 = await api(`/content/${w3ItemId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { versionNumber: 2 },
+  });
+  assert.equal(genV2.status, 200);
+  const v2Variants = genV2.data.contentItem?.versions?.[0]?.platformVariants || [];
+  assert.ok(v2Variants.length >= 2);
+  assert.ok(v2Variants.every((v) => String(v.copy || '').includes('VERIFY_MARKER_X')));
+  assert.ok(v2Variants.some((v) => v.copy !== beforeBodies[v.platform]));
+
+  const w3IntRes = await api(`/brands/${brandId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'DM',
+      authorName: 'Rohan',
+      messageText: 'Can you share pricing and lead time for 50 units?',
+    },
+  });
+  assert.equal(w3IntRes.status, 201);
+  const initialReply = w3IntRes.data.interaction.draftReply;
+  const redraftRes = await api(`/interactions/${w3IntRes.data.interaction.id}/draft`, {
+    method: 'POST',
+    token,
+    body: {},
+  });
+  assert.equal(redraftRes.status, 200);
+  assert.notEqual(redraftRes.data.interaction.draftReply, initialReply);
+
+  // R4: Attached PNG uploaded to conversation is linked onto generated ContentItem without spawning replacement SVG card
+  const r4ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run7 R4 Image Attachment' },
+  });
+  assert.equal(r4ConvRes.status, 201);
+  const r4ConvId = r4ConvRes.data.conversation.id;
+  const pngBuffer = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const uploadedPng = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    conversationId: r4ConvId,
+    file: {
+      buffer: pngBuffer,
+      mimetype: 'image/png',
+      originalname: 'test8_product.png',
+      size: pngBuffer.length,
+    },
+    rightsNotes: 'Approved upload',
+    runAiAnalysis: true,
+    userId,
+  });
+  const r4MsgRes = await api(`/conversations/${r4ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'Create a single-image LinkedIn post featuring our uploaded product bottle photo',
+      attachment_ids: [uploadedPng.id],
+    },
+  });
+  assert.equal(r4MsgRes.status, 201);
+  assert.ok(r4MsgRes.data.workflow);
+  assert.equal(
+    (r4MsgRes.data.workflow.tasks || []).some((t) => t.assignedCapability === 'creative_agent'),
+    false
+  );
+  await waitWorkflow(r4MsgRes.data.workflow.id);
+  const linkedAssetAfter = await prisma.creativeAsset.findUnique({ where: { id: uploadedPng.id } });
+  assert.ok(linkedAssetAfter?.contentItemId);
+
+  // R8: Legacy ACTIVATED proposal whose skill was rolled back below candidateVersion is normalized to ROLLED_BACK in GET /learning/proposals
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  const r8Skill = skillsRes.data.skills[0];
+  const r8PropRes = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: r8Skill.id, brandId, scope: 'BRAND' },
+  });
+  assert.equal(r8PropRes.status, 201);
+  const r8PropId = r8PropRes.data.proposal.id;
+  await prisma.improvementProposal.update({
+    where: { id: r8PropId },
+    data: { status: 'ACTIVATED', candidateVersion: (r8Skill.activeVersionNumber || 1) + 2 },
+  });
+  const r8List = await api(`/learning/proposals?brandId=${brandId}`, { token });
+  const normalized = r8List.data.proposals.find((p) => p.id === r8PropId);
+  assert.equal(normalized?.status, 'ROLLED_BACK');
 });

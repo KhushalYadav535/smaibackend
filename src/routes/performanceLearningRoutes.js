@@ -413,7 +413,10 @@ router.get('/learning/proposals', async (req, res) => {
     const dedupeKey = `${p.skillId}::${p.brandId || ''}::${p.status}::${p.title}`;
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
-    proposals.push(p);
+    const activeVer = p.skill?.activeVersionNumber ?? 1;
+    const normalizedStatus =
+      p.status === 'ACTIVATED' && p.candidateVersion > activeVer ? 'ROLLED_BACK' : p.status;
+    proposals.push(normalizedStatus !== p.status ? { ...p, status: normalizedStatus } : p);
   }
   res.json({ proposals });
 });

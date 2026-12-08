@@ -129,10 +129,30 @@ export async function updateCampaignRecord({
     throw new ConflictError('Campaign version changed concurrently.');
   }
 
-  // Operational state transitions on an already approved campaign
+  // Operational state transitions on an already approved campaign (including resuming from ON_HOLD)
   if (status && Object.keys(versionPayload).length === 0 && !name) {
-    if (['IN_PREPARATION', 'READY', 'COMPLETED'].includes(status) && !['APPROVED', 'IN_PREPARATION', 'READY'].includes(campaign.status)) {
-      throw new ValidationError(`Campaign must be APPROVED before moving to ${status}.`);
+    if (['IN_PREPARATION', 'READY', 'COMPLETED'].includes(status)) {
+      const statusAllowed = ['APPROVED', 'IN_PREPARATION', 'READY'].includes(campaign.status);
+      const isResumingApprovedHold =
+        campaign.status === 'ON_HOLD' &&
+        (campaign.versions.some((v) =>
+          ['APPROVED', 'IN_PREPARATION', 'READY', 'ON_HOLD', 'COMPLETED'].includes(v.status)
+        ) ||
+          Boolean(
+            await prisma.approval.findFirst({
+              where: {
+                tenantId,
+                objectType: 'CAMPAIGN',
+                objectId: campaign.id,
+                status: 'APPROVED',
+              },
+              select: { id: true },
+            })
+          ));
+
+      if (!statusAllowed && !isResumingApprovedHold) {
+        throw new ValidationError(`Campaign must be APPROVED before moving to ${status}.`);
+      }
     }
     const updatedState = await prisma.campaign.update({
       where: { id: campaign.id },

@@ -88,6 +88,8 @@ function reconcilePlatformVariants({
   finalCoreCopy = '',
   keyMessages = [],
   ctaFallback = '',
+  previousVariants = [],
+  regenerateVariation = false,
 }) {
   const targetPlatforms = Array.isArray(platforms) && platforms.length > 0 ? platforms : ['LINKEDIN'];
   const coreSegments = coreCopyDraft
@@ -99,6 +101,9 @@ function reconcilePlatformVariants({
 
   return targetPlatforms.map((platform) => {
     const found = variants.find((v) => String(v.platform || '').toUpperCase() === platform);
+    const prev = Array.isArray(previousVariants)
+      ? previousVariants.find((v) => String(v.platform || '').toUpperCase() === platform)
+      : null;
     const maxLen = PLATFORM_LIMITS[platform]?.maxChars || 3000;
     let copy = found?.copy || finalCoreCopy || coreCopyDraft || '';
     copy = normalizeTextDashesAgainstTargets(copy, [...keyMessages, ...coreSegments]);
@@ -121,6 +126,30 @@ function reconcilePlatformVariants({
       const primary = keyMessages[0];
       if (copy.length + primary.length + 2 <= maxLen) {
         copy = `${primary}\n\n${copy.trim()}`;
+      }
+    }
+
+    // On explicit "Regenerate Variants", ensure the regenerated variant is genuinely distinct from prev copy while preserving all markers & key messages
+    if (regenerateVariation && prev?.copy && copy.trim() === String(prev.copy).trim()) {
+      const altLeads = {
+        LINKEDIN: 'Why smart teams are rethinking their daily routine:',
+        INSTAGRAM: 'Quick spotlight worth saving:',
+        FACEBOOK: 'Here is how we make the everyday switch simple:',
+        X: 'Fresh angle:',
+      };
+      const altCta = found?.cta || prev.cta || ctaFallback || '';
+      const lead = altLeads[platform] || 'New perspective:';
+      const candidate =
+        copy.startsWith(lead)
+          ? `${copy.replace(lead, '').trim()}${altCta ? `\n\n${altCta}` : ''}`
+          : `${lead}\n\n${copy}`;
+      if (candidate.length <= maxLen && candidate.trim() !== String(prev.copy).trim()) {
+        copy = candidate;
+      } else if (copy.includes('\n\n')) {
+        const parts = copy.split('\n\n').filter(Boolean);
+        if (parts.length >= 2) {
+          copy = [parts[1], parts[0], ...parts.slice(2)].join('\n\n');
+        }
       }
     }
 
@@ -186,6 +215,8 @@ export async function generatePlatformVariantsWithAI({
   contentType = 'SINGLE_IMAGE',
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   coreCopyDraft = '',
+  previousVariants = [],
+  regenerateVariation = false,
   attachedDocuments = [],
   attachedAssets = [],
 }) {
@@ -216,8 +247,8 @@ Create authentic, high-converting, platform-adapted social copy strictly aligned
 STRICT RULES:
 - Include a concise editorial "topicTitle" (4-8 words) summarizing the post subject — never echo raw user prompt commands verbatim.
 - If coreCopyDraft is provided and non-empty, keep coreCopy identical to coreCopyDraft AND adapt EVERY requested platformVariant directly around coreCopyDraft while preserving EVERY added note, marker, tagline, or sentence verbatim across ALL platforms.
-- Whenever verbatimKeyMessages are supplied (from confirmed Brand Brain Key Messages or attached docs), quote the exact Key Message string CHARACTER-FOR-CHARACTER (keep exact ASCII hyphens '-', colons, and punctuation; NEVER replace '-' with en-dash '–' or paraphrase it).
-- If attachedAssets (and attached image pixels) are provided, incorporate their concrete visual details, mood, and creative focus directly into creativeBrief, coreCopy, and platformVariants.
+${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rewrite EACH platformVariant with a noticeably fresh opening hook, structure, and call to action so the body copy reads clearly different from previousVariants while keeping EVERY coreCopyDraft phrase, marker, and verbatim key message intact.\n' : ''}- Whenever verbatimKeyMessages are supplied (from confirmed Brand Brain Key Messages or attached docs), quote the exact Key Message string CHARACTER-FOR-CHARACTER (keep exact ASCII hyphens '-', colons, and punctuation; NEVER replace '-' with en-dash '–' or paraphrase it).
+- If attachedAssets (and attached image pixels) are provided, directly weave their real visual details and scene context (from the attached image pixels and visualDescription) into coreCopy, creativeBrief, and platformVariants (do NOT just say generic "Include the attached image").
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
 - Never fabricate statistics, guarantees, or unapproved product claims.
 - Return JSON with keys: topicTitle, coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
@@ -238,6 +269,7 @@ STRICT RULES:
     contentType,
     platforms: targetPlatforms,
     coreCopyDraft,
+    ...(regenerateVariation && previousVariants?.length ? { previousVariants } : {}),
   });
 
   const result = await generateStructured({
@@ -246,18 +278,23 @@ STRICT RULES:
     userPrompt,
     imageParts: attachedImageParts,
     schema: GeneratedContentSchema,
-    temperature: coreCopyDraft ? 0.2 : 0.45,
+    temperature: regenerateVariation ? 0.72 : coreCopyDraft ? 0.2 : 0.45,
     offlineFallback: () => {
       const docSnippet = verbatimKeyMessages[0] || (attachedKeyLine ? attachedKeyLine.slice(0, 220) : '');
       const baseHook = coreCopyDraft || (docSnippet ? docSnippet : `${brand.name}: ${topic}`);
       const cta = brand.offersPricing?.[0] ? `Explore ${brand.offersPricing[0]}` : `Learn more with ${brand.name}`;
-      const assetCue = attachedAssets.length > 0 ? ` Visual focus: ${attachedAssets[0].originalFilename}.` : '';
+      const primaryAsset = attachedAssets[0];
+      const visualCue = primaryAsset
+        ? ` Visual highlight (${primaryAsset.originalFilename}): ${primaryAsset.visualDescription || primaryAsset.captionSuggestion || primaryAsset.altText || 'featured brand graphic'}.`
+        : '';
       return {
         topicTitle: `${brand.name}: ${String(topic || '').slice(0, 56)}`,
-        coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\n${cta}`,
+        coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}${visualCue}\n\n${cta}`,
         cta,
         hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],
-        creativeBrief: `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".${assetCue}`,
+        creativeBrief: primaryAsset
+          ? `Feature attached visual "${primaryAsset.originalFilename}" (${primaryAsset.visualDescription || primaryAsset.captionSuggestion || 'brand visual'}) highlighting "${topic}".`
+          : `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".`,
         rationale: `Adapted for ${targetPlatforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
         platformVariants: targetPlatforms.map((p) => {
           if (p === 'X') {
@@ -309,6 +346,8 @@ STRICT RULES:
     finalCoreCopy,
     keyMessages: verbatimKeyMessages,
     ctaFallback: result.data.cta,
+    previousVariants,
+    regenerateVariation,
   });
 
   const qualityChecks = evaluateContentQuality({
@@ -340,6 +379,7 @@ export async function createContentRecord({
   scheduledFor = null,
   sourceWorkflowId = null,
   sourceConversationId = null,
+  attachedAssetIds = [],
   userId = null,
   versionPayload,
   submitForApproval = false,
@@ -379,7 +419,7 @@ export async function createContentRecord({
       },
     });
 
-    await tx.contentVersion.create({
+      await tx.contentVersion.create({
       data: {
         tenantId,
         contentItemId: created.id,
@@ -395,6 +435,13 @@ export async function createContentRecord({
         createdById: userId,
       },
     });
+
+    if (Array.isArray(attachedAssetIds) && attachedAssetIds.length > 0) {
+      await tx.creativeAsset.updateMany({
+        where: { id: { in: attachedAssetIds }, tenantId, brandId },
+        data: { contentItemId: created.id },
+      });
+    }
 
     return tx.contentItem.findUnique({
       where: { id: created.id },

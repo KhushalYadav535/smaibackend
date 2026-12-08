@@ -175,11 +175,48 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
     },
   });
 
+  const normalizeReplyTokens = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+  const isRedraftTooSimilar = (candidate, previous) => {
+    const cleanA = String(candidate || '').trim();
+    const cleanB = String(previous || '').trim();
+    if (!cleanB) return false;
+    if (cleanA === cleanB) return true;
+    const wordsA = new Set(normalizeReplyTokens(cleanA));
+    const wordsB = new Set(normalizeReplyTokens(cleanB));
+    if (wordsA.size === 0 || wordsB.size === 0) return cleanA === cleanB;
+    let overlap = 0;
+    for (const w of wordsA) {
+      if (wordsB.has(w)) overlap += 1;
+    }
+    const similarity = overlap / Math.max(wordsA.size, wordsB.size);
+    return similarity >= 0.85;
+  };
+
   let finalDraftReply = result.data.draftReply;
-  if (priorReply && finalDraftReply.trim() === priorReply.trim()) {
-    finalDraftReply = finalDraftReply.startsWith('Hi ')
-      ? `Thanks for reaching out — ${finalDraftReply.slice(3)}`
-      : `Hi ${interaction.authorName}, ${finalDraftReply}`;
+  if (priorReply && isRedraftTooSimilar(finalDraftReply, priorReply)) {
+    const lowerMsg = interaction.messageText.toLowerCase();
+    const asksCost = lowerMsg.includes('cost') || lowerMsg.includes('price') || lowerMsg.includes('team') || lowerMsg.includes('bulk') || /\b\d+\b/.test(lowerMsg);
+    const qtyMatch = interaction.messageText.match(/\b(?:team|group|order)\s+of\s+(\d+)\b|\b(\d+)\s*(?:people|users|bottles|units|seats|members|team)\b/i);
+    const qty = qtyMatch ? (qtyMatch[1] || qtyMatch[2]) : null;
+    const confirmedProduct =
+      (Array.isArray(ctx.brand.offersPricing) && ctx.brand.offersPricing[0]) ||
+      (Array.isArray(ctx.brand.approvedClaims) && ctx.brand.approvedClaims[0]) ||
+      ctx.brand.description ||
+      `${ctx.brand.name} essentials`;
+    const altGreeting = priorReply.trim().startsWith('Hi ')
+      ? `Hello ${interaction.authorName} — appreciate you reaching out to ${ctx.brand.name}!`
+      : `Hi ${interaction.authorName}, appreciate you reaching out to ${ctx.brand.name}!`;
+    finalDraftReply = asksCost
+      ? `${altGreeting} Based on our confirmed brand catalog: ${confirmedProduct}. Custom bulk pricing${qty ? ` for ${qty} people` : ''} isn't published in our standard listings yet, so please DM your timeline and preferred specs and we will follow up with exact team details.`
+      : `${altGreeting} From our confirmed listings: ${confirmedProduct}. Let us know if you have a specific configuration in mind so our team can assist further.`;
+    if (finalDraftReply.trim() === priorReply.trim()) {
+      finalDraftReply = `Following up on your question, ${interaction.authorName}: ${finalDraftReply}`;
+    }
   }
 
   const updated = await prisma.socialInteraction.update({

@@ -397,6 +397,7 @@ router.get('/tenant/retention', authenticate, async (req, res) => {
     where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: cutoff } },
   });
   res.json({
+    communicationCadence: tenant?.communicationCadence || 'BALANCED',
     retentionDays: tenant?.retentionDays || 365,
     expiredArchivedConversations: expiredArchivedCount,
   });

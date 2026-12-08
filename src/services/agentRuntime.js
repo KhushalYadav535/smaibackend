@@ -226,7 +226,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     const objectiveTitleHint = cleanObjectiveText.slice(0, 56);
     const attachedAssetLabels = (ctx.attachedAssets || [])
       .slice(0, 4)
-      .map((a) => a.conceptTitle || a.filename || a.summary)
+      .map((a) => a.originalFilename || a.conceptTitle || a.visualDescription || a.altText)
       .filter(Boolean);
 
     const userPrompt = JSON.stringify({
@@ -315,7 +315,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       .filter(Boolean);
     const polishedStratData = {
       ...rawStratData,
-      objectives: cleanedObjectives.length ? cleanedObjectives : [formattedObjective],
+      objectives: cleanedObjectives.length
+        ? cleanedObjectives.map((obj, idx) =>
+            idx === 1 && /^Increase qualified audience engagement and pipeline conversion$/i.test(obj)
+              ? `Grow measurable channel engagement and qualified inquiries for ${brand.name} across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(' & ')}`
+              : obj
+          )
+        : [formattedObjective],
     };
 
     const qualityChecks = [
@@ -557,6 +563,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         .slice(0, 90) ||
       `${brand.name} Featured Post`;
 
+    const attachedAssetIds = (ctx.attachedAssets || []).map((a) => a.id).filter(Boolean);
     const content = await createContentRecord({
       tenantId: workflow.tenantId,
       businessId: workflow.businessId,
@@ -569,6 +576,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       platforms,
       sourceWorkflowId: workflow.id,
       sourceConversationId: workflow.conversationId,
+      attachedAssetIds,
       userId: workflow.createdById,
       versionPayload: generated,
       submitForApproval: true,
@@ -590,12 +598,15 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
   if (task.assignedCapability === 'creative_agent') {
     const contentOut = upstreamOutputs.find((o) => o.deliverable_type === 'CONTENT_ITEM');
+    const cleanHeadline =
+      contentOut?.deliverable?.topic ||
+      polishStrategicObjective(ctx.topic || workflow.title, brand.name, 'strategy');
     const asset = await generateBrandVisualCardAsset({
       tenantId: workflow.tenantId,
       businessId: workflow.businessId,
       brandId: workflow.brandId,
       contentItemId: contentOut?.deliverable?.contentItemId || null,
-      headline: ctx.topic || workflow.title,
+      headline: cleanHeadline,
       subtext: brand.positioning || brand.description || '',
       userId: workflow.createdById,
       correlationId,

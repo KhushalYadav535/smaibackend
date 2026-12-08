@@ -161,7 +161,27 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     };
   }
 
-  if (lower.includes('ad') && (lower.includes('budget') || lower.includes('simulat') || lower.includes('cost') || lower.includes('spend'))) {
+  const isExplicitSimulation = /\b(simulat|forecast|project|hypothetical|what\s+if|ad\s+spend|ad\s+budget|budget\s+of|\$\s*\d+)\b/i.test(lower);
+  const isPerformanceQuestion =
+    /\b(performance|metric|metrics|analytic|insight|roi\s+report|top\s+performing\s+channel|\bctr\b|\bcpc\b|\bcpl\b|cost\s+per\s+lead|cost\s+per\s+click)\b/i.test(lower);
+
+  if (isPerformanceQuestion && !isExplicitSimulation) {
+    return {
+      intent: 'PERFORMANCE_ANALYSIS',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        objective: messageText,
+        durationDays: 30,
+      },
+    };
+  }
+
+  if (
+    (lower.includes('ad') || isExplicitSimulation) &&
+    (lower.includes('budget') || lower.includes('simulat') || lower.includes('spend') || /\$\s*\d+/.test(lower))
+  ) {
     const { parsedBudget, parsedDurationDays, channel } = extractAdParameters(
       messageText,
       ctx.brand.preferredChannels
@@ -341,20 +361,120 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
   };
 }
 
+const inFlightChatSubmissions = new Map();
+const recentChatResults = new Map();
+
+function pruneRecentChatResults() {
+  const cutoff = Date.now() - 35_000;
+  for (const [k, entry] of recentChatResults.entries()) {
+    if (entry.ts < cutoff) recentChatResults.delete(k);
+  }
+}
+
 /**
  * Agency Manager request lifecycle (v2.0 Section 7.3):
  * Resolve scope -> Retrieve Brand Brain -> Classify Intent & Risk -> Progressive Discovery -> Durable Workflow Creation
  */
-export async function handleAgencyConversationMessage({
+export async function handleAgencyConversationMessage(params) {
+  const {
+    conversationId,
+    messageText,
+    idempotencyKey = null,
+    allowDuplicate = false,
+  } = params;
+  const normalizedMsg = String(messageText || '').trim();
+  const dedupeKey = idempotencyKey
+    ? `idem:${conversationId}:${idempotencyKey}`
+    : !allowDuplicate
+    ? `msg:${conversationId}:${normalizedMsg}`
+    : null;
+
+  if (dedupeKey) {
+    pruneRecentChatResults();
+    const cached = recentChatResults.get(dedupeKey);
+    if (cached && Date.now() - cached.ts < 30_000) {
+      return { ...cached.result, deduplicated: true };
+    }
+    const existingFlight = inFlightChatSubmissions.get(dedupeKey);
+    if (existingFlight) {
+      return existingFlight.then((res) => ({ ...res, deduplicated: true }));
+    }
+  }
+
+  const runPromise = executeHandleAgencyConversationMessage(params)
+    .then((result) => {
+      if (dedupeKey) {
+        recentChatResults.set(dedupeKey, { ts: Date.now(), result });
+      }
+      return result;
+    })
+    .finally(() => {
+      if (dedupeKey) {
+        inFlightChatSubmissions.delete(dedupeKey);
+      }
+    });
+
+  if (dedupeKey) {
+    inFlightChatSubmissions.set(dedupeKey, runPromise);
+  }
+  return runPromise;
+}
+
+async function executeHandleAgencyConversationMessage({
   tenantId,
   conversationId,
   userId,
   messageText,
   attachmentIds = [],
   skipClarification = false,
+  allowDuplicate = false,
   idempotencyKey = null,
   correlationId = null,
 }) {
+  const trimmedMessage = String(messageText || '').trim();
+  if (!allowDuplicate && trimmedMessage) {
+    const recentUserMsg = await prisma.conversationMessage.findFirst({
+      where: {
+        tenantId,
+        conversationId,
+        role: 'USER',
+        content: trimmedMessage,
+        createdAt: { gte: new Date(Date.now() - 25_000) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (recentUserMsg) {
+      const [replyAfter, activeWf] = await Promise.all([
+        prisma.conversationMessage.findFirst({
+          where: {
+            tenantId,
+            conversationId,
+            role: 'AGENCY_MANAGER',
+            createdAt: { gte: recentUserMsg.createdAt },
+          },
+          orderBy: { createdAt: 'asc' },
+        }),
+        prisma.workflow.findFirst({
+          where: {
+            tenantId,
+            conversationId,
+            createdAt: { gte: new Date(recentUserMsg.createdAt.getTime() - 1000) },
+          },
+          include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+          orderBy: { createdAt: 'desc' },
+        }),
+      ]);
+      if (replyAfter || activeWf) {
+        return {
+          userMessage: recentUserMsg,
+          assistantMessage: replyAfter,
+          workflow: activeWf,
+          deduplicated: true,
+        };
+      }
+    }
+  }
+
   const conversation = await prisma.conversation.findFirst({
     where: { id: conversationId, tenantId },
     include: {
@@ -499,6 +619,7 @@ export async function handleAgencyConversationMessage({
 Analyze the user's message alongside confirmed Brand Brain facts and any pending clarification state.
 RULES (Progressive Discovery v2.0 Section 4.3):
 - CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
+- PERFORMANCE_ANALYSIS vs AD_SIMULATION RULE: Questions asking to analyze performance, identify top-performing channels, CTR, CPC, CPL, cost per lead, or imported metrics are ALWAYS intent="PERFORMANCE_ANALYSIS". Only pick "AD_SIMULATION" when the user explicitly asks to simulate, forecast, or model a hypothetical ad budget/spend scenario.
 - Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
 - If the user provided enough context OR is answering a pending clarification question, set needsClarification: false and extract parameters cleanly.
 - Never ask for facts already confirmed in Brand Brain.`;
@@ -541,6 +662,22 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       ...analysis,
       intent: 'PUBLISH_PREP',
       riskClass: 'EXTERNAL_ACTION',
+      needsClarification: false,
+      clarificationQuestion: null,
+    };
+  }
+
+  // Deterministic backstop: historical performance / CTR / CPL analysis questions must route to PERFORMANCE_ANALYSIS, not AD_SIMULATION (X3)
+  const hasExplicitSimWords = /\b(simulat|forecast|project|hypothetical|budget\s+of|\$\s*\d+)\b/i.test(messageText);
+  const asksHistoricalPerf =
+    /\b(analyze\s+(?:our\s+)?performance|performance\s+(?:insights?|analysis|metrics|report)|top\s+performing\s+channel|\bctr\b|\bcpl\b|cost\s+per\s+lead|\bcpc\b|imported\s+metrics)\b/i.test(
+      messageText
+    );
+  if (!pendingClarification && asksHistoricalPerf && !hasExplicitSimWords) {
+    analysis = {
+      ...analysis,
+      intent: 'PERFORMANCE_ANALYSIS',
+      riskClass: 'RECOMMENDATION',
       needsClarification: false,
       clarificationQuestion: null,
     };
@@ -824,24 +961,37 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       },
     ];
   } else if (effectiveIntent === 'POST_GENERATION' || effectiveIntent === 'CREATIVE') {
+    const hasUploadedPhotoAttachment = threadContextAssets.some(
+      (a) => a.mimeType && !String(a.mimeType).toLowerCase().includes('svg')
+    );
     workflowTitle = `Content Studio Batch: ${effectiveObjective.slice(0, 50)}`;
-    taskDefinitions = [
-      {
-        weight: 65,
-        assignedCapability: 'content_creator',
-        skillCode: 'platform_adaptation',
-        objective: effectiveObjective,
-        contextPackage: boundedContext,
-      },
-      {
-        weight: 35,
-        assignedCapability: 'creative_agent',
-        skillCode: 'creative_concept_generation',
-        objective: `Generate visual brand concept for: ${effectiveObjective}`,
-        contextPackage: boundedContext,
-        dependencies: ['content_creator'],
-      },
-    ];
+    taskDefinitions = hasUploadedPhotoAttachment
+      ? [
+          {
+            weight: 100,
+            assignedCapability: 'content_creator',
+            skillCode: 'platform_adaptation',
+            objective: effectiveObjective,
+            contextPackage: boundedContext,
+          },
+        ]
+      : [
+          {
+            weight: 65,
+            assignedCapability: 'content_creator',
+            skillCode: 'platform_adaptation',
+            objective: effectiveObjective,
+            contextPackage: boundedContext,
+          },
+          {
+            weight: 35,
+            assignedCapability: 'creative_agent',
+            skillCode: 'creative_concept_generation',
+            objective: `Generate visual brand concept for: ${effectiveObjective}`,
+            contextPackage: boundedContext,
+            dependencies: ['content_creator'],
+          },
+        ];
   } else if (effectiveIntent === 'PUBLISH_PREP') {
     workflowTitle = `Publishing Readiness Check: ${ctx.brand.name}`;
     taskDefinitions = [
