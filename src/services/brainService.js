@@ -34,11 +34,14 @@ const ExtractedFactsSchema = z.object({
  * Retrieves an isolated, provenance-tagged context package for a specific brand.
  * Brand A facts never bleed into Brand B; business facts are shared only when explicitly enabled.
  */
-export async function getBrandContextPackage({ tenantId, businessId, brandId }) {
-  const brand = await prisma.brand.findFirst({
-    where: { id: brandId, businessId, tenantId },
-    include: { business: true },
-  });
+export async function getBrandContextPackage({ tenantId, businessId, brandId, preloadedBrand = null }) {
+  const brand =
+    preloadedBrand && preloadedBrand.business
+      ? preloadedBrand
+      : await prisma.brand.findFirst({
+          where: { id: brandId, businessId, tenantId },
+          include: { business: true },
+        });
   if (!brand) {
     throw new NotFoundError('Brand not found in business and tenant scope.');
   }

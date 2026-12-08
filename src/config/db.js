@@ -12,7 +12,7 @@ function buildResilientDatabaseUrl(rawUrl) {
       parsed.searchParams.set('pool_timeout', '30');
     }
     if (!parsed.searchParams.has('connection_limit')) {
-      parsed.searchParams.set('connection_limit', '8');
+      parsed.searchParams.set('connection_limit', '16');
     }
     return parsed.toString();
   } catch {

@@ -189,6 +189,7 @@ export async function generatePlatformVariantsWithAI({
   attachedDocuments = [],
   attachedAssets = [],
 }) {
+  const targetPlatforms = Array.isArray(platforms) && platforms.length > 0 ? Array.from(new Set(platforms)) : ['LINKEDIN'];
   const [ctx, postSkill, adaptSkill] = await Promise.all([
     getBrandContextPackage({ tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'social_post_generation', tenantId, businessId, brandId }),
@@ -235,7 +236,7 @@ STRICT RULES:
     topic,
     objective,
     contentType,
-    platforms,
+    platforms: targetPlatforms,
     coreCopyDraft,
   });
 
@@ -257,8 +258,8 @@ STRICT RULES:
         cta,
         hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],
         creativeBrief: `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".${assetCue}`,
-        rationale: `Adapted for ${platforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
-        platformVariants: platforms.map((p) => {
+        rationale: `Adapted for ${targetPlatforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
+        platformVariants: targetPlatforms.map((p) => {
           if (p === 'X') {
             const lead = coreCopyDraft ? coreCopyDraft : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim();
             const raw = `${lead} ${cta.slice(0, 40)}`.trim();
@@ -302,7 +303,7 @@ STRICT RULES:
   }
 
   const normalizedVariants = reconcilePlatformVariants({
-    platforms,
+    platforms: targetPlatforms,
     variants: result.data.platformVariants || [],
     coreCopyDraft,
     finalCoreCopy,
@@ -769,6 +770,48 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     ...item,
     topic: normalizeTextDashesAgainstTargets(item.topic, planKeyMessages),
   }));
+
+  // Ensure multi-week plans genuinely cover Week 1 through Week N even if the AI compressed slots
+  const representedWeeks = new Set(
+    normalizedCalendarItems
+      .map((item) => {
+        const m = String(item.dayLabel || '').match(/\bweek\s*(\d+)/i);
+        return m ? Number(m[1]) : null;
+      })
+      .filter(Boolean)
+  );
+  if (effectiveWeeks > 1 && representedWeeks.size < effectiveWeeks) {
+    const missingWeeks = [];
+    for (let w = 1; w <= effectiveWeeks; w++) {
+      if (!representedWeeks.has(w)) missingWeeks.push(w);
+    }
+    if (missingWeeks.length > 0 && normalizedCalendarItems.length >= effectiveWeeks) {
+      normalizedCalendarItems.forEach((item, idx) => {
+        const targetWeek = Math.min(effectiveWeeks, Math.floor(idx / Math.max(1, cadencePerWeek)) + 1);
+        const slotInWeek = (idx % Math.max(1, cadencePerWeek)) + 1;
+        normalizedCalendarItems[idx] = {
+          ...item,
+          dayLabel: `Week ${targetWeek} — Slot ${slotInWeek}`,
+        };
+      });
+    } else {
+      for (const w of missingWeeks) {
+        const plat = platforms[(w - 1) % platforms.length] || 'LINKEDIN';
+        const pillarName = aiPlan.data.pillars?.[(w - 1) % aiPlan.data.pillars.length]?.pillar || 'Brand Education';
+        const fallbackTopic = normalizeTextDashesAgainstTargets(
+          `Week ${w} Spotlight: ${aiPlan.data.title || objective.slice(0, 48)}`,
+          planKeyMessages
+        );
+        normalizedCalendarItems.push({
+          dayLabel: `Week ${w} — Day 1`,
+          platform: plat,
+          pillar: pillarName,
+          topic: fallbackTopic,
+          contentType: plat === 'X' ? 'TEXT_POST' : 'SINGLE_IMAGE',
+        });
+      }
+    }
+  }
 
   const plan = await prisma.contentPlan.create({
     data: {

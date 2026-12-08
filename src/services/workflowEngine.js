@@ -597,16 +597,27 @@ export async function runWorkflow(workflowId, correlationId = null) {
           pushDeliverableLink('Open Performance Insights', '/performance', out.deliverable?.id);
         } else if (out.deliverable_type === 'ENGAGEMENT_DRAFTS') {
           pushDeliverableLink('Open Response Management', '/responses', wf.id);
+        } else if (out.deliverable_type === 'PUBLISHING_READINESS_REPORT') {
+          pushDeliverableLink('Open Publishing Readiness', '/content?tab=library&readiness=1', wf.id);
         }
       }
+
+      const publishReport = completedOutputs.find(
+        (o) => o.deliverable_type === 'PUBLISHING_READINESS_REPORT'
+      );
+      const isEmptyPublishCheck =
+        publishReport && Number(publishReport.deliverable?.approvedCount || 0) === 0;
+      const effectiveNextAction = isEmptyPublishCheck
+        ? 'No APPROVED or READY content versions are currently active. Open Content Studio to approve your draft (or select an approved version) before clicking Export Ready Package.'
+        : nextAction;
 
       const evidenceList = Array.from(
         new Set(completedOutputs.flatMap((o) => o.evidence_refs || []).filter(Boolean))
       ).slice(0, 5);
       const assumptionsList = completedOutputs.flatMap((o) => o.assumptions || []).slice(0, 4);
       const summaryText = `Completed **${wf.title}** for **${wf.brand.name}** (${completedOutputs.length} specialist step(s)).${
-        blockedReason ? `\n\nNote: ${blockedReason}` : ''
-      }`;
+        isEmptyPublishCheck && publishReport?.rationale ? `\n\n${publishReport.rationale}` : ''
+      }${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
 
       await prisma.conversationMessage.create({
         data: {
@@ -626,7 +637,7 @@ export async function runWorkflow(workflowId, correlationId = null) {
               assumptions: assumptionsList.length ? assumptionsList : ['Operates in MVP Assist Mode; no external publishing or spend executed.'],
               expectedOutcome: 'Structured, versioned deliverables ready for human review (not guaranteed metrics).',
               decisionRequired: approvalNeeded ? 'Review, edit if needed, and Approve or Request Changes.' : 'No mandatory approval required.',
-              nextStep: nextAction,
+              nextStep: effectiveNextAction,
             },
             links: [{ label: 'View Activity & Tasks', path: '/activities', id: wf.id }, ...deliverableLinks],
           },

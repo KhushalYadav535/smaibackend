@@ -1,5 +1,5 @@
 import { prisma } from '../config/db.js';
-import { createApprovalRequest } from './approvalService.js';
+import { createApprovalRequest, resolveApprovalNotifications } from './approvalService.js';
 import { recordAudit } from './auditService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -143,6 +143,25 @@ export async function updateCampaignRecord({
       where: { campaignId: campaign.id, version: campaign.currentVersion },
       data: { status },
     });
+    if (status === 'CANCELLED') {
+      const pendingApprovals = await prisma.approval.findMany({
+        where: { tenantId, objectType: 'CAMPAIGN', objectId: campaign.id, status: 'PENDING' },
+        select: { id: true },
+      });
+      if (pendingApprovals.length > 0) {
+        const ids = pendingApprovals.map((a) => a.id);
+        await prisma.approval.updateMany({
+          where: { id: { in: ids } },
+          data: { status: 'WITHDRAWN' },
+        });
+        await resolveApprovalNotifications({
+          tenantId,
+          brandId: campaign.brandId,
+          approvalIds: ids,
+          title: `Campaign: ${campaign.name}`,
+        });
+      }
+    }
     await recordAudit({
       tenantId,
       businessId: campaign.businessId,

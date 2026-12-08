@@ -6,7 +6,7 @@ import { assertBrandScope } from '../middleware/scope.js';
 import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
 import { syncAndCleanupNotifications } from '../services/auditService.js';
 import { emitActivityEvent, runWorkflow } from '../services/workflowEngine.js';
-import { NotFoundError, ValidationError } from '../utils/errors.js';
+import { NotFoundError, ValidationError, ForbiddenError } from '../utils/errors.js';
 
 const router = Router();
 router.use(authenticate);
@@ -231,14 +231,29 @@ router.post('/notifications/read-all', async (req, res) => {
 });
 
 router.get('/audit-logs', async (req, res) => {
-  const { brandId } = req.query;
-  const logs = await prisma.auditLog.findMany({
-    where: {
+  const { brandId, scope } = req.query;
+  let whereClause = { tenantId: req.auth.tenantId };
+
+  if (scope === 'tenant' || !brandId) {
+    if (!['OWNER', 'ADMIN'].includes(req.auth.role)) {
+      throw new ForbiddenError('Only Workspace Owners or Admins can view full tenant-wide audit logs.');
+    }
+  } else {
+    const brand = await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+    whereClause = {
       tenantId: req.auth.tenantId,
-      ...(brandId ? { brandId: String(brandId) } : {}),
-    },
+      OR: [
+        { brandId: brand.id },
+        { businessId: brand.businessId, brandId: null },
+        { businessId: null, brandId: null },
+      ],
+    };
+  }
+
+  const logs = await prisma.auditLog.findMany({
+    where: whereClause,
     orderBy: { createdAt: 'desc' },
-    take: 60,
+    take: 100,
   });
   res.json({ auditLogs: logs });
 });

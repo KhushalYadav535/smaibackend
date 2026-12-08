@@ -46,6 +46,37 @@ const CampaignOutputSchema = z.object({
   rationale: z.string(),
 });
 
+function polishStrategicObjective(rawText, brandName, mode = 'strategy') {
+  let clean = String(rawText || '')
+    .replace(/^TEST\d*\s*(?:objective|prompt|goal)?\s*:\s*/i, '')
+    .replace(/\bTEST\d+\b\s*/gi, '')
+    .trim();
+
+  if (mode === 'campaign') {
+    clean = clean
+      .replace(/^(?:plan|create|build|generate|draft|design|launch)\s+(?:a\s+|an\s+)?(?:\d+[-\s]*weeks?\s+)?(?:campaign\s*(?:brief|plan)?\s*)?(?:focused\s+on|for|to|about|on)?\s*/i, '')
+      .replace(/^(?:of|for)\s+/i, '')
+      .trim();
+  } else {
+    clean = clean
+      .replace(/^(?:create|generate|build|draft|develop|write)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:90-day\s+)?(?:marketing\s+)?(?:strategy|plan)\s*(?:focused\s+on|for|to|about|on)?\s*/i, '')
+      .trim();
+  }
+
+  if (!clean || clean.length < 6) {
+    return mode === 'campaign'
+      ? `Execute a focused launch and lead-generation campaign for ${brandName}`
+      : `Drive qualified audience growth and pipeline for ${brandName}`;
+  }
+
+  // Convert bare gerund/noun fragments into clear action-oriented strategic objectives
+  const normalized = `${clean.charAt(0).toUpperCase()}${clean.slice(1)}`;
+  if (/^(?:focused\s+on|product\s+launch|organic\s+growth)/i.test(clean)) {
+    return `Accelerate ${clean.charAt(0).toLowerCase()}${clean.slice(1)} for ${brandName}`;
+  }
+  return normalized;
+}
+
 function buildOutputEnvelope({
   task,
   agentVersion = '1.0.0',
@@ -181,18 +212,13 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       brandId: workflow.brandId,
     });
 
-    const cleanObjectiveText = String(task.objective || '')
-      .replace(/^TEST\d*\s+objective\s*:\s*/i, '')
-      .replace(/^(?:create|generate|build|draft)\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy\s*(?:for|to|about|on)?\s*/i, '')
-      .trim();
-    const formattedObjective = cleanObjectiveText
-      ? `${cleanObjectiveText.charAt(0).toUpperCase()}${cleanObjectiveText.slice(1)}`
-      : `Grow qualified audience engagement and pipeline for ${brand.name}`;
+    const cleanObjectiveText = polishStrategicObjective(task.objective, brand.name, 'strategy');
+    const formattedObjective = cleanObjectiveText;
 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
 Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
-Write polished strategic "objectives" bullets (never copy conversational prompt wrappers or test prefixes like "TEST5" verbatim into objectives).
+Write polished, measurable strategic "objectives" bullets — NEVER copy raw conversational user commands (such as "Create a marketing strategy focused on...") or test prefixes like "TEST5"/"TEST6" verbatim into objectives.
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
@@ -204,7 +230,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       .filter(Boolean);
 
     const userPrompt = JSON.stringify({
-      objective: task.objective,
+      strategicGoal: formattedObjective,
       businessName: business.name,
       industry: business.industry,
       brand: {
@@ -272,6 +298,26 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       }),
     });
 
+    const rawStratData = aiRes.data;
+    const rawTaskObjNorm = String(task.objective || '').trim().toLowerCase();
+    const cleanedObjectives = (Array.isArray(rawStratData.objectives) ? rawStratData.objectives : [])
+      .map((obj) => {
+        const str = String(obj || '').trim();
+        if (
+          !str ||
+          str.toLowerCase() === rawTaskObjNorm ||
+          /^(?:create|build|generate|draft)\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy\b/i.test(str)
+        ) {
+          return polishStrategicObjective(str || task.objective, brand.name, 'strategy');
+        }
+        return str;
+      })
+      .filter(Boolean);
+    const polishedStratData = {
+      ...rawStratData,
+      objectives: cleanedObjectives.length ? cleanedObjectives : [formattedObjective],
+    };
+
     const qualityChecks = [
       { check: 'scope_isolation', status: 'PASS', detail: `Scoped exclusively to ${brand.name}.` },
       { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
@@ -286,9 +332,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       strategy = await updateStrategyRecord({
         tenantId: workflow.tenantId,
         strategyId: ctx.targetStrategyId,
-        title: aiRes.data.title,
+        title: polishedStratData.title,
         versionPayload: {
-          ...aiRes.data,
+          ...polishedStratData,
           evidenceRefs: dedupedEvidenceRefs,
           qualityChecks,
         },
@@ -310,11 +356,11 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         tenantId: workflow.tenantId,
         businessId: workflow.businessId,
         brandId: workflow.brandId,
-        title: aiRes.data.title,
+        title: polishedStratData.title,
         sourceWorkflowId: workflow.id,
         userId: workflow.createdById,
         versionPayload: {
-          ...aiRes.data,
+          ...polishedStratData,
           evidenceRefs: dedupedEvidenceRefs,
           qualityChecks,
         },
@@ -329,9 +375,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       status: 'SUCCEEDED',
       deliverableType: 'MARKETING_STRATEGY',
       deliverable: { strategyId: strategy.id, title: strategy.title, version: strategy.currentVersion, status: strategy.status },
-      rationale: aiRes.data.rationale,
+      rationale: polishedStratData.rationale,
       evidenceRefs: dedupedEvidenceRefs,
-      assumptions: aiRes.data.assumptions,
+      assumptions: polishedStratData.assumptions,
       limitations: ['Strategy remains IN_REVIEW until approved by an authorised human reviewer.'],
       qualityChecks,
       downstreamHandoff: ['campaign_planner', 'content_strategist'],
@@ -347,23 +393,51 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       brandId: workflow.brandId,
     });
 
+    const weekMatch = String(task.objective || '').toLowerCase().match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
+    const campaignWeeks = Math.max(3, Math.min(8, Number(weekMatch ? weekMatch[1] : 4)));
+    const polishedCampaignObjective = polishStrategicObjective(task.objective, brand.name, 'campaign');
+
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
+CRITICAL RULES:
+- Rewrite the raw request into a clear, actionable strategic campaign "objective" (do NOT echo conversational prompt wrappers like "Plan a 4-week product launch campaign..." verbatim).
+- Generate concrete milestones covering EVERY week from Week 1 through Week ${campaignWeeks} (at least ${campaignWeeks} milestones: Week 1 ... Week ${campaignWeeks}).
 Return JSON matching: { name, objective, audience, coreMessage, offerCta, channels (["LINKEDIN"|"FACEBOOK"|"INSTAGRAM"|"X"]), contentRequirements (string[]), milestones ([{week, milestone}]), successMetrics (string[]), dependencies (string[]), assumptions (string[]), risks (string[]), rationale }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
     const defaultAudience = (brand.targetAudience || []).join(', ') || `${brand.name} primary target customers`;
     const defaultOffer = (brand.offersPricing || [])[0] || `Explore ${brand.name} solutions / Book a consultation`;
 
+    const buildDefaultMilestones = (weeksCount) => {
+      const base = [
+        { week: 'Week 1', milestone: 'Finalize brief approval, confirm audience messaging & prepare hero visual assets' },
+        { week: 'Week 2', milestone: 'Launch hero announcement posts and kick off educational channel series' },
+        { week: 'Week 3', milestone: 'Publish customer proof spotlight, social proof carousel & mid-campaign engagement check' },
+        { week: 'Week 4', milestone: 'Run conversion/CTA push, measure CTR & lead inquiries, and document learnings' },
+      ];
+      const out = [];
+      for (let w = 1; w <= weeksCount; w++) {
+        out.push(
+          base[w - 1] || {
+            week: `Week ${w}`,
+            milestone: `Sustain channel cadence, test top-performing CTA variation, and review Week ${w} conversion metrics`,
+          }
+        );
+      }
+      return out;
+    };
+
     const userPrompt = JSON.stringify({
       requestedCampaignName: ctx.requestedName || '',
-      requestObjective: task.objective,
+      campaignGoal: polishedCampaignObjective,
+      rawRequestContext: task.objective,
+      campaignDurationWeeks: campaignWeeks,
       requestedAudience: ctx.audience || defaultAudience,
       requestedOfferCta: ctx.offerCta || defaultOffer,
       brandName: brand.name,
       toneOfVoice: brand.toneOfVoice,
       offersPricing: brand.offersPricing,
-      preferredChannels: brand.preferredChannels,
+      preferredChannels: ctx.platforms?.length ? ctx.platforms : brand.preferredChannels,
       attachedDocuments: (ctx.attachedDocuments || []).slice(0, 3),
       attachedAssets: (ctx.attachedAssets || []).slice(0, 3),
       activeStrategy: activeStrat?.version?.executiveSummary || 'No active strategy yet — align with confirmed brand positioning.',
@@ -376,20 +450,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       schema: CampaignOutputSchema,
       temperature: 0.35,
       offlineFallback: () => ({
-        name: ctx.requestedName || `${brand.name} — ${task.objective.slice(0, 48)}`,
-        objective: task.objective,
+        name: ctx.requestedName || `${brand.name} — ${polishedCampaignObjective.slice(0, 48)}`,
+        objective: polishedCampaignObjective,
         audience: ctx.audience || defaultAudience,
         coreMessage: brand.positioning || `Discover how ${brand.name} solves key customer challenges.`,
         offerCta: ctx.offerCta || defaultOffer,
-        channels: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
+        channels: (ctx.platforms?.length ? ctx.platforms : brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
           ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
         ),
         contentRequirements: ['2 Hero launch posts', '1 Carousel / visual explainer', '1 Short-form teaser script'],
-        milestones: [
-          { week: 'Week 1', milestone: 'Finalize brief approval & hero creative assets' },
-          { week: 'Week 2', milestone: 'Publish launch announcement & educational thread' },
-          { week: 'Week 3', milestone: 'Publish proof spotlight & review initial CTR/engagement' },
-        ],
+        milestones: buildDefaultMilestones(campaignWeeks),
         successMetrics: ['Engagement rate', 'Qualified click-throughs', 'Lead / demo inquiries'],
         dependencies: ['Human brief approval', 'Content batch approval in Content Studio'],
         assumptions: ['Creative assets and landing link are ready prior to Week 2 launch.'],
@@ -400,11 +470,30 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       }),
     });
 
+    const rawCampObj = String(aiRes.data.objective || '').trim();
+    const cleanedCampObj =
+      !rawCampObj ||
+      rawCampObj.toLowerCase() === String(task.objective || '').trim().toLowerCase() ||
+      /^(?:plan|create|build|generate)\s+(?:a\s+)?(?:\d+[-\s]*weeks?\s+)?campaign\b/i.test(rawCampObj)
+        ? polishedCampaignObjective
+        : rawCampObj;
+
+    const existingMilestones = Array.isArray(aiRes.data.milestones) ? [...aiRes.data.milestones] : [];
+    const fallbackMilestones = buildDefaultMilestones(campaignWeeks);
+    for (let w = 1; w <= campaignWeeks; w++) {
+      const hasWeek = existingMilestones.some((m) => new RegExp(`\\bweek\\s*${w}\\b`, 'i').test(String(m?.week || '')));
+      if (!hasWeek && fallbackMilestones[w - 1]) {
+        existingMilestones.push(fallbackMilestones[w - 1]);
+      }
+    }
+
     const finalCampaignData = {
       ...aiRes.data,
       name: ctx.requestedName || aiRes.data.name,
+      objective: cleanedCampObj,
       audience: (aiRes.data.audience || '').trim() || ctx.audience || defaultAudience,
       offerCta: (aiRes.data.offerCta || '').trim() || ctx.offerCta || defaultOffer,
+      milestones: existingMilestones,
       optionalBudget: ctx.optionalBudget ?? undefined,
     };
 
@@ -602,10 +691,17 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   }
 
   if (task.assignedCapability === 'publishing_assistant') {
-    const [approvedItems, unapprovedItems, connectedAccounts] = await Promise.all([
+    const [allCandidateItems, unapprovedItems, connectedAccounts] = await Promise.all([
       prisma.contentItem.findMany({
-        where: { tenantId: workflow.tenantId, brandId: workflow.brandId, status: { in: ['APPROVED', 'READY'] } },
-        include: { versions: { orderBy: { version: 'desc' }, take: 1 }, assets: true },
+        where: {
+          tenantId: workflow.tenantId,
+          brandId: workflow.brandId,
+          OR: [
+            { status: { in: ['APPROVED', 'READY'] } },
+            { versions: { some: { status: { in: ['APPROVED', 'READY'] } } } },
+          ],
+        },
+        include: { versions: { orderBy: { version: 'desc' } }, assets: true },
         orderBy: { updatedAt: 'desc' },
         take: 10,
       }),
@@ -618,22 +714,35 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     ]);
 
     const connectedPlatforms = new Set(connectedAccounts.map((a) => a.platform));
-    const checklist = approvedItems.map((item) => {
-      const latest = item.versions[0];
+    const eligibleItems = [];
+    for (const item of allCandidateItems) {
+      const exportableVersion = item.versions.find((v) => ['APPROVED', 'READY'].includes(v.status));
+      if (!exportableVersion) continue;
+      eligibleItems.push({ item, exportableVersion });
+    }
+
+    const checklist = eligibleItems.map(({ item, exportableVersion }) => {
       const missingChannels = (item.platforms || []).filter((p) => !connectedPlatforms.has(p));
       return {
         contentItemId: item.id,
         topic: item.topic,
-        version: item.currentVersion,
-        status: item.status,
+        version: exportableVersion.version,
+        currentVersion: item.currentVersion,
+        isSupersededByNewerDraft: exportableVersion.version < item.currentVersion,
+        status: exportableVersion.status,
         platforms: item.platforms,
         hasCreativeAsset: item.assets.length > 0,
-        hasPlatformCopy: Boolean(latest?.platformVariants),
+        hasPlatformCopy: Boolean(exportableVersion?.platformVariants),
         missingConnectedChannels: missingChannels,
-        readyForManualExport: Boolean(latest?.platformVariants),
-        exportEndpoint: `/api/v1/content/${item.id}/export`,
+        readyForManualExport: Boolean(exportableVersion?.platformVariants),
+        exportEndpoint: `/api/v1/content/${item.id}/export?version=${exportableVersion.version}`,
       };
     });
+
+    const readinessAssumption =
+      eligibleItems.length > 0
+        ? 'MVP Assist Mode: open Content Studio -> select any APPROVED or READY version -> click Export Ready Package to download formatted copy & assets for manual publishing.'
+        : 'MVP Assist Mode: no APPROVED or READY version is available yet — submit and approve a content item in Content Studio or Approvals to enable Export Ready Package.';
 
     return buildOutputEnvelope({
       task,
@@ -642,16 +751,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       deliverableType: 'PUBLISHING_READINESS_REPORT',
       deliverable: {
         mode: 'ASSIST_MODE_NO_AUTO_PUBLISH',
-        approvedCount: approvedItems.length,
+        approvedCount: eligibleItems.length,
         pendingApprovalOrDraftCount: unapprovedItems,
         connectedPlatforms: Array.from(connectedPlatforms),
         checklist,
       },
       rationale:
-        approvedItems.length > 0
-          ? `Prepared ${approvedItems.length} approved/READY content item(s) for manual export from Content Studio. Automated social publishing is disabled in MVP Assist Mode${unapprovedItems > 0 ? ` (${unapprovedItems} item(s) still awaiting approval)` : ''}.`
-          : `No APPROVED or READY content items are eligible for export yet (${unapprovedItems} draft/in-review item(s) must be human-approved first).`,
-      assumptions: ['MVP Assist Mode: open Content Studio -> Export Ready Package to download formatted copy & assets for manual publishing.'],
+        eligibleItems.length > 0
+          ? `Prepared ${eligibleItems.length} approved/READY content version(s) for manual export from Content Studio. Automated social publishing is disabled in MVP Assist Mode${unapprovedItems > 0 ? ` (${unapprovedItems} item(s) still have newer drafts/reviews pending)` : ''}.`
+          : `No APPROVED or READY content versions are eligible for export yet (${unapprovedItems} draft/in-review item(s) must be human-approved first).`,
+      assumptions: [readinessAssumption],
       qualityChecks: [
         { check: 'approval_before_publish', status: 'PASS', detail: 'Verified strict approval gate — only APPROVED/READY versions are exportable; zero unapproved posts published.' },
       ],

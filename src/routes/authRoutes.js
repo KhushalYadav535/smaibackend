@@ -3,8 +3,8 @@ import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
-import { authenticate, requireRole, signAuthToken } from '../middleware/auth.js';
-import { recordAudit, syncAndCleanupNotifications } from '../services/auditService.js';
+import { authenticate, invalidateAuthCache, requireRole, signAuthToken } from '../middleware/auth.js';
+import { recordAudit } from '../services/auditService.js';
 import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '../utils/errors.js';
 
 const router = Router();
@@ -233,6 +233,84 @@ router.post('/auth/register', async (req, res) => {
   });
 });
 
+async function loadWorkspacePayload(tenantId, knownTenant = null) {
+  const [tenantRow, businesses, pendingApprovalsList, rawNotifications] = await Promise.all([
+    knownTenant ? Promise.resolve(knownTenant) : prisma.tenant.findUnique({ where: { id: tenantId } }),
+    prisma.business.findMany({
+      where: { tenantId },
+      include: {
+        brands: {
+          orderBy: { createdAt: 'asc' },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+    }),
+    prisma.approval.findMany({
+      where: { tenantId, status: 'PENDING' },
+      select: { id: true, brandId: true },
+    }),
+    prisma.notification.findMany({
+      where: { tenantId },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, brandId: true, type: true, title: true, isRead: true, metadata: true },
+      take: 100,
+    }),
+  ]);
+
+  const validBrandIds = new Set(businesses.flatMap((b) => b.brands.map((br) => br.id)));
+  const pendingApprovalIds = new Set(pendingApprovalsList.map((a) => a.id));
+
+  const deleteIds = [];
+  const seenKeys = new Set();
+  let unreadNotifications = 0;
+
+  for (const n of rawNotifications) {
+    if (n.brandId && !validBrandIds.has(n.brandId)) {
+      deleteIds.push(n.id);
+      continue;
+    }
+    const approvalId = n.metadata && typeof n.metadata === 'object' ? n.metadata.approvalId : null;
+    const isApprovalPrompt =
+      n.type === 'APPROVAL_REQUIRED' ||
+      String(n.title || '').startsWith('Approval needed:');
+    if (isApprovalPrompt && (!approvalId || !pendingApprovalIds.has(approvalId))) {
+      deleteIds.push(n.id);
+      continue;
+    }
+    const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}`;
+    if (seenKeys.has(dedupeKey)) {
+      deleteIds.push(n.id);
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+    if (!n.isRead) unreadNotifications += 1;
+  }
+
+  if (deleteIds.length > 0) {
+    prisma.notification
+      .deleteMany({ where: { id: { in: deleteIds }, tenantId } })
+      .catch(() => {});
+  }
+
+  const pendingApprovalsByBrand = {};
+  let pendingApprovals = 0;
+  for (const a of pendingApprovalsList) {
+    if (!a.brandId || !validBrandIds.has(a.brandId)) continue;
+    pendingApprovalsByBrand[a.brandId] = (pendingApprovalsByBrand[a.brandId] || 0) + 1;
+    pendingApprovals += 1;
+  }
+
+  return {
+    tenant: tenantRow,
+    businesses,
+    counts: {
+      unreadNotifications,
+      pendingApprovals,
+      pendingApprovalsByBrand,
+    },
+  };
+}
+
 router.post('/auth/login', async (req, res) => {
   const input = LoginSchema.parse(req.body);
   const email = input.email.toLowerCase().trim();
@@ -256,43 +334,19 @@ router.post('/auth/login', async (req, res) => {
 
   const membership = user.memberships[0];
   const token = signAuthToken({ userId: user.id, tenantId: membership.tenantId });
+  const workspace = await loadWorkspacePayload(membership.tenantId, membership.tenant);
 
   res.json({
     token,
     user: { id: user.id, name: user.name, email: user.email, role: membership.role },
-    tenant: membership.tenant,
+    tenant: workspace.tenant,
+    businesses: workspace.businesses,
+    counts: workspace.counts,
   });
 });
 
 router.get('/me', authenticate, async (req, res) => {
-  await syncAndCleanupNotifications(req.auth.tenantId);
-  const [tenant, businesses, unreadNotifications, pendingGroups] = await Promise.all([
-    prisma.tenant.findUnique({ where: { id: req.auth.tenantId } }),
-    prisma.business.findMany({
-      where: { tenantId: req.auth.tenantId },
-      include: {
-        brands: {
-          orderBy: { createdAt: 'asc' },
-        },
-      },
-      orderBy: { createdAt: 'asc' },
-    }),
-    prisma.notification.count({ where: { tenantId: req.auth.tenantId, isRead: false } }),
-    prisma.approval.groupBy({
-      by: ['brandId'],
-      where: { tenantId: req.auth.tenantId, status: 'PENDING' },
-      _count: { id: true },
-    }),
-  ]);
-
-  const validBrandIds = new Set(businesses.flatMap((b) => b.brands.map((br) => br.id)));
-  const pendingApprovalsByBrand = {};
-  let pendingApprovals = 0;
-  for (const g of pendingGroups) {
-    if (!g.brandId || !validBrandIds.has(g.brandId)) continue;
-    pendingApprovalsByBrand[g.brandId] = g._count.id;
-    pendingApprovals += g._count.id;
-  }
+  const workspace = await loadWorkspacePayload(req.auth.tenantId);
 
   res.json({
     user: {
@@ -301,13 +355,9 @@ router.get('/me', authenticate, async (req, res) => {
       name: req.auth.name,
       role: req.auth.role,
     },
-    tenant,
-    businesses,
-    counts: {
-      unreadNotifications,
-      pendingApprovals,
-      pendingApprovalsByBrand,
-    },
+    tenant: workspace.tenant,
+    businesses: workspace.businesses,
+    counts: workspace.counts,
   });
 });
 
@@ -371,12 +421,19 @@ router.post('/tenant/retention/purge', authenticate, requireRole('OWNER', 'ADMIN
 });
 
 router.get('/team/roles', authenticate, async (req, res) => {
-  await ensureTenantRoles(prisma, req.auth.tenantId);
-  const roles = await prisma.role.findMany({
+  let roles = await prisma.role.findMany({
     where: { tenantId: req.auth.tenantId },
     include: { permissions: true },
     orderBy: { code: 'asc' },
   });
+  if (roles.length === 0) {
+    await ensureTenantRoles(prisma, req.auth.tenantId);
+    roles = await prisma.role.findMany({
+      where: { tenantId: req.auth.tenantId },
+      include: { permissions: true },
+      orderBy: { code: 'asc' },
+    });
+  }
   res.json({ roles });
 });
 
@@ -459,6 +516,7 @@ router.patch('/team/members/:membershipId', authenticate, requireRole('OWNER', '
     data: { role: input.role },
     include: { user: { select: { id: true, name: true, email: true, isActive: true } } },
   });
+  invalidateAuthCache({ tenantId: req.auth.tenantId, userId: existing.userId });
 
   await recordAudit({
     tenantId: req.auth.tenantId,
@@ -486,6 +544,17 @@ router.delete('/team/members/:membershipId', authenticate, requireRole('OWNER', 
     prisma.brandMembership.deleteMany({ where: { tenantId: req.auth.tenantId, userId: existing.userId } }),
     prisma.tenantMembership.delete({ where: { id: existing.id } }),
   ]);
+  invalidateAuthCache({ tenantId: req.auth.tenantId, userId: existing.userId });
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    actorId: req.auth.userId,
+    action: 'TEAM_MEMBER_REMOVED',
+    objectType: 'TENANT_MEMBERSHIP',
+    objectId: existing.id,
+    details: { removedUserId: existing.userId, previousRole: existing.role },
+    correlationId: req.correlationId,
+  });
 
   res.json({ removed: true });
 });

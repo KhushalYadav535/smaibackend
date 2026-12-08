@@ -183,6 +183,7 @@ export async function executePermittedResearch({
   question,
   targetUrls = [],
   brandContextSummary = '',
+  userId = null,
   correlationId = null,
 }) {
   const perm = await getOrCreateResearchPermission({ tenantId, businessId, brandId });
@@ -386,6 +387,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       completedAt: new Date(),
     },
     include: { findings: true },
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: userId,
+    actorType: userId ? 'USER' : 'AGENT',
+    action: 'RESEARCH_JOB_EXECUTED',
+    objectType: 'RESEARCH_JOB',
+    objectId: completedJob.id,
+    details: { category, findingsCount: createdFindings.length },
+    correlationId,
   });
 
   return { allowed: true, job: completedJob, findings: createdFindings };

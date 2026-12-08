@@ -7,6 +7,23 @@ export function signAuthToken(payload) {
   return jwt.sign(payload, env.jwtSecret, { expiresIn: env.jwtExpiresIn });
 }
 
+const AUTH_CACHE_TTL_MS = 1500;
+const authContextCache = new Map();
+
+export function invalidateAuthCache({ tenantId = null, userId = null } = {}) {
+  if (!tenantId && !userId) {
+    authContextCache.clear();
+    return;
+  }
+  for (const [key, entry] of authContextCache.entries()) {
+    const matchTenant = !tenantId || entry.tenantId === tenantId;
+    const matchUser = !userId || entry.userId === userId;
+    if (matchTenant && matchUser) {
+      authContextCache.delete(key);
+    }
+  }
+}
+
 export async function authenticate(req, _res, next) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
@@ -21,12 +38,30 @@ export async function authenticate(req, _res, next) {
     throw new UnauthorizedError('Invalid or expired session token.');
   }
 
+  const useCache = process.env.NODE_ENV !== 'test';
+  const cacheKey = `${decoded.userId}::${decoded.tenantId}`;
+  if (useCache) {
+    const cached = authContextCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      req.auth = cached.auth;
+      return next();
+    }
+  }
+
   const user = await prisma.user.findUnique({
     where: { id: decoded.userId },
-    include: {
+    select: {
+      id: true,
+      email: true,
+      name: true,
+      isActive: true,
       memberships: {
         where: { tenantId: decoded.tenantId },
-        include: { tenant: true },
+        select: {
+          tenantId: true,
+          role: true,
+          tenant: { select: { name: true } },
+        },
       },
     },
   });
@@ -36,7 +71,7 @@ export async function authenticate(req, _res, next) {
   }
 
   const membership = user.memberships[0];
-  req.auth = {
+  const authObj = {
     userId: user.id,
     email: user.email,
     name: user.name,
@@ -44,6 +79,15 @@ export async function authenticate(req, _res, next) {
     tenantName: membership.tenant.name,
     role: membership.role,
   };
+  if (useCache) {
+    authContextCache.set(cacheKey, {
+      auth: authObj,
+      tenantId: membership.tenantId,
+      userId: user.id,
+      expiresAt: Date.now() + AUTH_CACHE_TTL_MS,
+    });
+  }
+  req.auth = authObj;
 
   next();
 }

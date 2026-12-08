@@ -676,6 +676,15 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
       where: { id: skill.id },
       data: { activeVersionNumber: target.version },
     }),
+    prisma.improvementProposal.updateMany({
+      where: {
+        tenantId,
+        skillId: skill.id,
+        status: 'ACTIVATED',
+        candidateVersion: { gt: target.version },
+      },
+      data: { status: 'ROLLED_BACK' },
+    }),
     prisma.activationRecord.create({
       data: {
         tenantId,

@@ -24,9 +24,14 @@ router.use(authenticate);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 router.get('/brands/:brandId/brain', async (req, res) => {
-  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
   const [ctx, documents, researchJobs] = await Promise.all([
-    getBrandContextPackage({ tenantId: req.auth.tenantId, businessId: brand.businessId, brandId: brand.id }),
+    getBrandContextPackage({
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      preloadedBrand: brand,
+    }),
     prisma.knowledgeDocument.findMany({
       where: {
         tenantId: req.auth.tenantId,
@@ -371,6 +376,7 @@ router.post('/brands/:brandId/research-jobs', requireRole('OWNER', 'ADMIN', 'OPE
     question: input.question,
     targetUrls: input.targetUrls || [],
     brandContextSummary: `${brand.name}: ${brand.description || ''}`,
+    userId: req.auth.userId,
     correlationId: req.correlationId,
   });
 

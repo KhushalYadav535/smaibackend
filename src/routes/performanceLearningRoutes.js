@@ -67,6 +67,7 @@ router.post('/interactions/:interactionId/draft', requireRole('OWNER', 'ADMIN', 
   const interaction = await generateDraftForInteraction({
     tenantId: req.auth.tenantId,
     interactionId: req.params.interactionId,
+    previousDraft: existing.draftReply || null,
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
@@ -277,6 +278,9 @@ router.get('/agents', async (_req, res) => {
 
 router.get('/skills', async (req, res) => {
   const requestedBrandId = req.query.brandId ? String(req.query.brandId) : null;
+  const requestedBrand = requestedBrandId
+    ? await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId, req.auth.role)
+    : null;
   const [rawSkills, activeBrands] = await Promise.all([
     prisma.skillDefinition.findMany({
       where: {
@@ -296,11 +300,11 @@ router.get('/skills', async (req, res) => {
   const validBrandIds = new Set(activeBrands.map((b) => b.id));
   const eligible = rawSkills.filter((s) => !s.brandId || validBrandIds.has(s.brandId));
 
-  // Deduplicate effective skills by code for active brand (prefer matching BRAND fork > BUSINESS/TENANT > PLATFORM)
+  // Deduplicate effective skills by code for active brand (prefer matching BRAND fork > BUSINESS > AGENT > PLATFORM)
   const rank = (s) => {
     if (requestedBrandId && s.scope === 'BRAND' && s.brandId === requestedBrandId) return 4;
     if (!requestedBrandId && s.scope === 'PLATFORM') return 4;
-    if (s.scope === 'BUSINESS' && s.tenantId === req.auth.tenantId) return 3;
+    if (s.scope === 'BUSINESS' && s.tenantId === req.auth.tenantId && (!requestedBrand || !s.businessId || s.businessId === requestedBrand.businessId)) return 3;
     if (s.scope === 'AGENT' && s.tenantId === req.auth.tenantId) return 2;
     if (s.scope === 'PLATFORM') return 1;
     return 0;
@@ -309,6 +313,9 @@ router.get('/skills', async (req, res) => {
   const bestByCode = new Map();
   for (const skill of eligible) {
     if (requestedBrandId && skill.scope === 'BRAND' && skill.brandId !== requestedBrandId) {
+      continue;
+    }
+    if (requestedBrand && skill.scope === 'BUSINESS' && skill.businessId && skill.businessId !== requestedBrand.businessId) {
       continue;
     }
     const existing = bestByCode.get(skill.code);
@@ -365,14 +372,24 @@ router.post('/feedback', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), 
 
 router.get('/learning/proposals', async (req, res) => {
   const requestedBrandId = req.query.brandId ? String(req.query.brandId) : null;
-  if (requestedBrandId) {
-    await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId);
-  }
+  const requestedBrand = requestedBrandId
+    ? await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId, req.auth.role)
+    : null;
   const [rawProposals, activeBrands] = await Promise.all([
     prisma.improvementProposal.findMany({
       where: {
         tenantId: req.auth.tenantId,
-        ...(requestedBrandId ? { OR: [{ brandId: requestedBrandId }, { brandId: null }] } : {}),
+        ...(requestedBrandId
+          ? {
+              OR: [
+                { brandId: requestedBrandId },
+                {
+                  brandId: null,
+                  OR: [{ businessId: requestedBrand.businessId }, { businessId: null }],
+                },
+              ],
+            }
+          : {}),
       },
       include: {
         skill: {

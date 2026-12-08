@@ -615,6 +615,17 @@ router.post('/brands/:brandId/members', requireRole('OWNER', 'ADMIN'), async (re
     data: { tenantId: req.auth.tenantId, brandId: brand.id, userId: input.userId, role: input.role },
     include: { user: { select: { id: true, name: true, email: true } } },
   });
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    actorId: req.auth.userId,
+    action: 'BRAND_MEMBER_ASSIGNED',
+    objectType: 'BRAND_MEMBERSHIP',
+    objectId: member.id,
+    details: { assignedUserId: input.userId, role: input.role },
+    correlationId: req.correlationId,
+  });
   res.status(201).json({ member });
 });
 
@@ -622,6 +633,17 @@ router.delete('/brands/:brandId/members/:userId', requireRole('OWNER', 'ADMIN'),
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   await prisma.brandMembership.deleteMany({
     where: { tenantId: req.auth.tenantId, brandId: brand.id, userId: req.params.userId },
+  });
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    actorId: req.auth.userId,
+    action: 'BRAND_MEMBER_REMOVED',
+    objectType: 'BRAND_MEMBERSHIP',
+    objectId: req.params.userId,
+    details: { removedUserId: req.params.userId },
+    correlationId: req.correlationId,
   });
   res.json({ removed: true });
 });

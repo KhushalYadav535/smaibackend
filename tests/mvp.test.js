@@ -1761,3 +1761,191 @@ test('17. Run 5 QA regressions: variant auto-sync & regenerate marker preservati
   assert.equal(String(draft.draftReply || '').includes('offersPricing'), false);
   assert.equal(String(draft.uncertaintyNotes || '').includes('offersPricing'), false);
 });
+
+test('18. Run 6 QA regressions: Open Publishing Readiness link & versioned export (W1), strict platform filter (W2), distinct Redraft (W3), complete audit log (W4), 4-week campaign milestones (S9/T4), and rollback proposal status (R8)', async () => {
+  const uniq = Date.now() + 599;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run6 Owner',
+      email: `run6_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run6 Tenant ${uniq}`,
+      businessName: 'Run6 Main Biz',
+      brandName: 'Run6 Main Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // T1: /auth/login returns full workspace payload (businesses & counts) in 1 round-trip
+  const loginRes = await api('/auth/login', {
+    method: 'POST',
+    body: { email: `run6_${uniq}@test.local`, password: 'Password123!' },
+  });
+  assert.equal(loginRes.status, 200);
+  assert.ok(Array.isArray(loginRes.data.businesses) && loginRes.data.businesses.length >= 1);
+  assert.ok(loginRes.data.counts && typeof loginRes.data.counts.pendingApprovals === 'number');
+
+  // W2: Create / Generate Post strictly honours chosen platforms without leaking unchecked X
+  const w2Post = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Run6 Sustainable Refill Bottle Guide',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(w2Post.status, 201);
+  const item = w2Post.data.contentItem;
+  assert.deepEqual(item.platforms, ['LINKEDIN', 'INSTAGRAM']);
+  assert.equal(item.versions[0].platformVariants.some((v) => v.platform === 'X'), false);
+
+  // Approve v1 -> Edit v2 DRAFT -> Export v1?version=1 succeeds while v2?version=2 is blocked (W1)
+  const appRes = await api(`/approvals?brandId=${brandId}&status=PENDING`, { token });
+  const appId = appRes.data.approvals[0].id;
+  await api(`/approvals/${appId}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approved v1 for Run6' },
+  });
+  const editedV2 = await api(`/content/${item.id}`, {
+    method: 'PATCH',
+    token,
+    body: { coreCopy: 'Updated v2 draft copy for Run6', expectedVersion: 1, syncVariantsFromCore: true },
+  });
+  assert.equal(editedV2.status, 200);
+  assert.equal(editedV2.data.contentItem.currentVersion, 2);
+
+  const exportV1 = await api(`/content/${item.id}/export?version=1`, { token });
+  assert.equal(exportV1.status, 200);
+  assert.equal(exportV1.data.exportPackage.version, 1);
+
+  const exportV2 = await api(`/content/${item.id}/export?version=2`, { token });
+  assert.equal(exportV2.status, 400);
+
+  // W1: Publish Prep workflow emits "Open Publishing Readiness" link in chat completion card
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run6 Publish Link Thread' },
+  });
+  const pubMsg = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: convRes.data.conversation.id,
+    userId,
+    messageText: 'Publish the approved Run6 post now',
+    skipClarification: true,
+  });
+  assert.equal(pubMsg.workflow.intent, 'PUBLISH_PREP');
+  await ensureWorkflowFinished(pubMsg.workflow.id);
+  const msgsRes = await api(`/conversations/${convRes.data.conversation.id}/messages`, { token });
+  const recMsg = msgsRes.data.messages.find((m) => m.structuredPayload?.type === 'RECOMMENDATION_CARD');
+  assert.ok(recMsg);
+  const links = recMsg.structuredPayload.links || [];
+  assert.ok(
+    links.some((l) => l.label === 'Open Publishing Readiness' && String(l.path).includes('/content')),
+    `Expected Open Publishing Readiness link, got ${JSON.stringify(links)}`
+  );
+
+  // W3: Redraft interaction produces a distinct draftReply
+  const createdInt = await api(`/brands/${brandId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'DM',
+      authorName: 'Taylor',
+      messageText: 'Can you share bottle durability info for 25 team members?',
+    },
+  });
+  assert.equal(createdInt.status, 201);
+  const firstDraft = createdInt.data.interaction.draftReply;
+  const redrafted = await api(`/interactions/${createdInt.data.interaction.id}/draft`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(redrafted.status, 200);
+  assert.notEqual(redrafted.data.interaction.draftReply.trim(), firstDraft.trim());
+
+  // S9 / T4: 4-week campaign covers Week 1..Week 4 milestones without raw imperative echo
+  const rawPrompt = 'Plan a 4-week product launch campaign across LinkedIn and Instagram';
+  const campTaskOut = await executeSpecialistTask({
+    task: {
+      id: 'camp-4wk-test',
+      assignedCapability: 'campaign_planner',
+      objective: rawPrompt,
+      contextPackage: {
+        brand: { id: brandId, name: 'Run6 Main Brand', preferredChannels: ['LINKEDIN', 'INSTAGRAM'], targetAudience: ['Eco buyers'], offersPricing: ['Refill Starter Kit'] },
+        business: { name: 'Run6 Main Biz' },
+        confirmedFacts: [],
+        platforms: ['LINKEDIN', 'INSTAGRAM'],
+      },
+    },
+    workflow: { id: null, tenantId, businessId, brandId, createdById: userId },
+  });
+  assert.equal(campTaskOut.deliverable_type, 'CAMPAIGN_BRIEF');
+  const createdCamp = await api(`/brands/${brandId}/campaigns`, { token });
+  const campVer = createdCamp.data.campaigns[0].versions[0];
+  assert.notEqual(campVer.objective.trim(), rawPrompt);
+  const weekLabels = campVer.milestones.map((m) => String(m.week));
+  assert.ok(weekLabels.some((w) => /week\s*4/i.test(w)), `Expected Week 4 milestone in ${JSON.stringify(weekLabels)}`);
+
+  // W4: Create second Business + Brand, add member, execute research -> verify all appear in Audit Log without leaking Brand B private facts
+  const biz2Res = await api('/businesses', {
+    method: 'POST',
+    token,
+    body: { name: 'Run6 Secondary Biz' },
+  });
+  assert.equal(biz2Res.status, 201);
+  const biz2BrandRes = await api(`/businesses/${biz2Res.data.business.id}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Run6 Secondary Brand' },
+  });
+  const biz2BrandId = biz2BrandRes.data.brand.id;
+  await api('/team/members', {
+    method: 'POST',
+    token,
+    body: { name: 'Run6 Invitee', email: `run6_m_${uniq}@test.local`, password: 'Password123!', role: 'OPERATOR' },
+  });
+  await api(`/brands/${biz2BrandId}/research-jobs`, {
+    method: 'POST',
+    token,
+    body: { category: 'COMPETITOR', question: 'What eco refill benchmarks exist?' },
+  });
+
+  const auditRes = await api(`/audit-logs?brandId=${biz2BrandId}`, { token });
+  const actions = auditRes.data.auditLogs.map((l) => l.action);
+  assert.ok(actions.includes('BUSINESS_CREATED'));
+  assert.ok(actions.includes('TEAM_MEMBER_ADDED'));
+  assert.ok(actions.includes('RESEARCH_JOB_EXECUTED'));
+
+  // R8: Rollback skill transitions ACTIVATED proposal status to ROLLED_BACK
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  const skill = skillsRes.data.skills[0];
+  const pRes = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: skill.id, brandId, scope: 'BRAND' },
+  });
+  const propId = pRes.data.proposal.id;
+  const targetSkillId = pRes.data.proposal.skill.id;
+  await api(`/learning/proposals/${propId}/evaluate`, { method: 'POST', token });
+  await api(`/learning/proposals/${propId}/approve`, { method: 'POST', token });
+  const rbRes = await api(`/learning/skills/${targetSkillId}/rollback`, {
+    method: 'POST',
+    token,
+    body: { targetVersion: 1 },
+  });
+  assert.equal(rbRes.status, 200);
+  const propAfterRb = await api(`/learning/proposals/${propId}`, { token });
+  assert.equal(propAfterRb.data.proposal.status, 'ROLLED_BACK');
+});

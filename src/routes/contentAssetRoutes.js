@@ -155,6 +155,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
     })
     .parse(req.body);
 
+  const selectedPlatforms = Array.from(new Set(input.platforms));
   let versionPayload;
   if (input.generateWithAi) {
     versionPayload = await generatePlatformVariantsWithAI({
@@ -164,7 +165,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
       topic: input.topic,
       objective: input.objective || input.topic,
       contentType: input.contentType,
-      platforms: input.platforms,
+      platforms: selectedPlatforms,
       coreCopyDraft: input.coreCopy || '',
     });
   } else {
@@ -175,7 +176,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
       creativeBrief: input.creativeBrief || '',
       platformVariants:
         input.platformVariants ||
-        input.platforms.map((p) => ({
+        selectedPlatforms.map((p) => ({
           platform: p,
           copy: input.coreCopy || input.topic,
           cta: input.cta || '',
@@ -195,7 +196,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
     topic: input.topic,
     objective: input.objective || input.topic,
     targetAudience: input.targetAudience || null,
-    platforms: input.platforms,
+    platforms: selectedPlatforms,
     scheduledFor: input.scheduledFor || null,
     userId: req.auth.userId,
     versionPayload,
@@ -335,34 +336,46 @@ router.post('/content/:contentId/submit', requireRole('OWNER', 'ADMIN', 'OPERATO
 });
 
 router.get('/content/:contentId/export', async (req, res) => {
+  const requestedVersion = req.query.version ? Number(req.query.version) : null;
   const item = await prisma.contentItem.findFirst({
     where: { id: req.params.contentId, tenantId: req.auth.tenantId },
     include: {
-      versions: { orderBy: { version: 'desc' }, take: 1 },
+      versions: { orderBy: { version: 'desc' } },
       assets: true,
       brand: { select: { id: true, name: true } },
     },
   });
   if (!item) throw new NotFoundError('Content item not found.');
   await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
-  if (!['APPROVED', 'READY'].includes(item.status)) {
-    throw new ValidationError('Only APPROVED or READY content items can be exported as ready packages.');
+
+  const targetVersion = requestedVersion
+    ? item.versions.find((v) => v.version === requestedVersion)
+    : item.versions.find((v) => v.version === item.currentVersion) ||
+      item.versions.find((v) => ['APPROVED', 'READY'].includes(v.status)) ||
+      item.versions[0];
+  if (!targetVersion) {
+    throw new NotFoundError('Requested content version not found.');
   }
 
-  const latest = item.versions[0];
+  const isVersionReady = ['APPROVED', 'READY'].includes(targetVersion.status);
+  const isItemReadyWithoutRequestedVer = !requestedVersion && ['APPROVED', 'READY'].includes(item.status);
+  if (!isVersionReady && !isItemReadyWithoutRequestedVer) {
+    throw new ValidationError('Only APPROVED or READY content versions can be exported as ready packages.');
+  }
+
   res.json({
     exportPackage: {
       exportedAt: new Date().toISOString(),
       publishingStatus: 'READY_FOR_MANUAL_PUBLISHING_NOT_PUBLISHED',
       brand: item.brand.name,
       topic: item.topic,
-      version: item.currentVersion,
+      version: targetVersion.version,
       platforms: item.platforms,
-      coreCopy: latest?.coreCopy,
-      platformVariants: latest?.platformVariants,
-      hashtags: latest?.hashtags,
-      cta: latest?.cta,
-      creativeBrief: latest?.creativeBrief,
+      coreCopy: targetVersion.coreCopy,
+      platformVariants: targetVersion.platformVariants,
+      hashtags: targetVersion.hashtags,
+      cta: targetVersion.cta,
+      creativeBrief: targetVersion.creativeBrief,
       assets: item.assets.map((a) => ({
         id: a.id,
         filename: a.originalFilename,
