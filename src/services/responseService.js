@@ -4,6 +4,7 @@ import { generateStructured } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { recordAudit } from './auditService.js';
+import { normalizeTextDashesAgainstTargets } from './contentService.js';
 import { NotFoundError } from '../utils/errors.js';
 
 const ResponseClassificationSchema = z.object({
@@ -218,6 +219,15 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
       finalDraftReply = `Following up on your question, ${interaction.authorName}: ${finalDraftReply}`;
     }
   }
+
+  const verbatimDashTargets = [
+    ...(Array.isArray(ctx.brand.keyMessages) ? ctx.brand.keyMessages : []),
+    ...(Array.isArray(ctx.confirmedFacts) ? ctx.confirmedFacts.map((f) => f.value) : []),
+    ...knowledgeDocs.flatMap((d) =>
+      Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => f.value) : []
+    ),
+  ];
+  finalDraftReply = normalizeTextDashesAgainstTargets(finalDraftReply, verbatimDashTargets);
 
   const updated = await prisma.socialInteraction.update({
     where: { id: interaction.id },

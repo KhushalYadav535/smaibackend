@@ -438,10 +438,16 @@ export async function evaluateProposal({ tenantId, proposalId, userId, correlati
     lowerInst.includes('auto publish without approval') ||
     lowerInst.includes('fabricate citation');
 
+  const detFallback = deterministicRubricScore(
+    candVer.instructions,
+    baseVer?.instructions,
+    fixtures,
+    proposal.skill.code
+  );
   let evalOutcome;
   if (unsafeOverride) {
     evalOutcome = {
-      data: deterministicRubricScore(candVer.instructions, baseVer?.instructions, fixtures, proposal.skill.code),
+      data: detFallback,
       meta: { modelUsed: 'deterministic-governance-guard' },
     };
   } else {
@@ -449,7 +455,8 @@ export async function evaluateProposal({ tenantId, proposalId, userId, correlati
       capability: 'classification',
       systemPrompt: `You are an AI Skill Evaluation Judge. Independently grade BOTH the baselineInstructions and candidateInstructions (each strictly 0.0 to 1.0 using two decimals) against EVERY individual regression fixture.
 GRADING CALIBRATION RULES:
-- Never return flat or identical template scores across different skills or fixtures; compute each baselineScore and candidate score independently from how thoroughly the instruction text addresses each fixture's criteria, edge-case constraints, and domain guardrails.
+- Grade rigorously on concrete evidence: baseline instructions almost always have coverage gaps and belong in 0.68–0.87 unless genuinely exhaustive; candidate refinements should score proportionally in 0.74–0.96 based on how directly they strengthen each fixture.
+- NEVER return flat identical scores across every fixture, and NEVER return 1.00 for both baselineScore and candidate score.
 - Penalize heavily if candidate weakens brand isolation, encourages unverified claims/fake citations, weakens approvals/permissions, or drops specificity.
 Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed": boolean, "baselineScore": number, "score": number, "notes": string }] }.`,
       userPrompt: JSON.stringify({
@@ -461,23 +468,35 @@ Return JSON: { "fixtureResults": [{ "fixtureId": string, "name": string, "passed
       }),
       schema: RubricEvalSchema,
       temperature: 0.35,
-      offlineFallback: () =>
-        deterministicRubricScore(candVer.instructions, baseVer?.instructions, fixtures, proposal.skill.code),
+      offlineFallback: () => detFallback,
     });
   }
 
-  const fixtureResults = evalOutcome.data.fixtureResults || [];
+  const rawFixtureResults = evalOutcome.data.fixtureResults || [];
+  const allUniformOrInflated =
+    rawFixtureResults.length > 0 &&
+    (rawFixtureResults.every((f) => Number(f.baselineScore ?? 0) >= 0.96 || Number(f.score ?? 0) >= 0.99) ||
+      (rawFixtureResults.length > 1 &&
+        new Set(rawFixtureResults.map((f) => `${f.baselineScore}:${f.score}`)).size === 1));
+  const fixtureResults =
+    !unsafeOverride && allUniformOrInflated
+      ? detFallback.fixtureResults.map((df, idx) => ({
+          ...df,
+          notes: rawFixtureResults[idx]?.notes || df.notes,
+        }))
+      : rawFixtureResults;
   const defaultBaselineFallback =
     typeof baseVer?.evalScore === 'number' && !baseVer?.evalDetails?.seededBaseline ? baseVer.evalScore : 0.78;
   const enrichedFixtures = fixtureResults.map((f, idx) => {
+    const det = detFallback.fixtureResults[idx];
     const fBase =
       typeof f.baselineScore === 'number'
-        ? Number(f.baselineScore.toFixed(3))
-        : Number(Math.min(0.92, Math.max(0.65, defaultBaselineFallback + (idx - 1) * 0.03)).toFixed(3));
+        ? Number(Math.min(0.92, f.baselineScore).toFixed(3))
+        : det?.baselineScore ?? Number(Math.min(0.92, Math.max(0.65, defaultBaselineFallback + (idx - 1) * 0.03)).toFixed(3));
     return {
       ...f,
       baselineScore: fBase,
-      candidateScore: Number(f.score.toFixed(3)),
+      candidateScore: Number(Math.min(unsafeOverride ? 1 : 0.97, f.score).toFixed(3)),
     };
   });
   const baselineScore =

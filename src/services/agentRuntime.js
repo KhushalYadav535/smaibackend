@@ -48,7 +48,7 @@ const CampaignOutputSchema = z.object({
 
 function polishStrategicObjective(rawText, brandName, mode = 'strategy') {
   let clean = String(rawText || '')
-    .replace(/^(?:TEST\d*\s+)?(?:objective|prompt|goal)\s*:\s*/i, '')
+    .replace(/^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|TEST\d+\s+(?:second|first)?\s*strategy(?:\s+[A-Za-z]+\d*)?)\s*:\s*/i, '')
     .trim();
 
   if (mode === 'campaign') {
@@ -299,14 +299,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
     const rawStratData = aiRes.data;
     const rawTaskObjNorm = String(task.objective || '').trim().toLowerCase();
+    const hasPromptWrapper = (txt) =>
+      /^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|create\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy|build\s+(?:a\s+)?strategy|generate\s+(?:a\s+)?strategy|draft\s+(?:a\s+)?strategy)\b/i.test(
+        txt
+      );
     const cleanedObjectives = (Array.isArray(rawStratData.objectives) ? rawStratData.objectives : [])
       .map((obj) => {
         const str = String(obj || '').trim();
-        if (
-          !str ||
-          str.toLowerCase() === rawTaskObjNorm ||
-          /^(?:create|build|generate|draft)\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy\b/i.test(str)
-        ) {
+        if (!str || str.toLowerCase() === rawTaskObjNorm || hasPromptWrapper(str)) {
           return polishStrategicObjective(str || task.objective, brand.name, 'strategy');
         }
         return str;

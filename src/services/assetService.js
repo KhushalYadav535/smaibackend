@@ -420,8 +420,8 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
     offlineFallback: () => ({
       visualDirection: `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent and crisp slate typography.`,
       imagePrompt: `Minimalist sunlit product & editorial brand visual for ${brand.name} highlighting "${String(headline).slice(0, 60)}"`,
-      cardHeadline: String(headline || brand.name).slice(0, 72),
-      cardSubtext: String(subtext || brand.positioning || '').slice(0, 110),
+      cardHeadline: wrapSvgLines(headline || brand.name, 96, 1)[0] || String(headline || brand.name).slice(0, 96),
+      cardSubtext: wrapSvgLines(subtext || brand.positioning || '', 110, 1)[0] || String(subtext || brand.positioning || '').slice(0, 110),
       ctaText: 'Learn More',
       altText: `${brand.name} concept graphic: ${String(headline).slice(0, 60)}`,
     }),
@@ -430,12 +430,16 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   const c = conceptRes.data;
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
-  const headlineLines = wrapSvgLines(c.cardHeadline, 30, 2);
+  const headlineLines = wrapSvgLines(c.cardHeadline, 30, 3);
   const subtextLines = wrapSvgLines(c.cardSubtext, 50, 2);
   const safeHeadline = escapeSvgText(c.cardHeadline);
   const safeSubtext = escapeSvgText(c.cardSubtext);
   const safeHeadlineLine1 = escapeSvgText(headlineLines[0] || '');
   const safeHeadlineLine2 = escapeSvgText(headlineLines[1] || '');
+  const safeHeadlineLine3 = escapeSvgText(headlineLines[2] || '');
+  const headlineFontSize = headlineLines.length >= 3 ? 34 : 42;
+  const headlineY1 = headlineLines.length >= 3 ? 215 : 235;
+  const headlineY2 = headlineLines.length >= 3 ? 262 : 292;
   const safeSubtextLine1 = escapeSvgText(subtextLines[0] || '');
   const safeSubtextLine2 = escapeSvgText(subtextLines[1] || '');
   const safeBrand = escapeSvgText(brand.name);
@@ -464,8 +468,9 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   <rect x="905" y="421" width="114" height="12" rx="6" fill="#E2E8F0"/>
   <rect x="96" y="100" width="220" height="38" rx="19" fill="${accent}" opacity="0.14"/>
   <text x="206" y="125" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${safeBrand.slice(0, 24)}</text>
-  <text x="96" y="235" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadlineLine1}</text>
-  <text x="96" y="292" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadlineLine2}</text>
+  <text x="96" y="${headlineY1}" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine1}</text>
+  <text x="96" y="${headlineY2}" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine2}</text>
+  ${safeHeadlineLine3 ? `<text x="96" y="309" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine3}</text>` : ''}
   <text x="96" y="375" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine1}</text>
   <text x="96" y="410" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine2}</text>
   <rect x="96" y="505" width="220" height="52" rx="12" fill="${accent}"/>

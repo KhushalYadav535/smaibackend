@@ -128,6 +128,9 @@ export async function updateCampaignRecord({
   if (expectedVersion && campaign.currentVersion !== expectedVersion) {
     throw new ConflictError('Campaign version changed concurrently.');
   }
+  if (['CANCELLED', 'COMPLETED'].includes(campaign.status)) {
+    throw new ValidationError(`Campaign is ${campaign.status} and cannot be edited or reopened.`);
+  }
 
   // Operational state transitions on an already approved campaign (including resuming from ON_HOLD)
   if (status && Object.keys(versionPayload).length === 0 && !name) {
@@ -263,6 +266,9 @@ export async function submitCampaignForApproval({ tenantId, campaignId, userId, 
     include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
   });
   if (!campaign) throw new NotFoundError('Campaign not found.');
+  if (['CANCELLED', 'COMPLETED'].includes(campaign.status)) {
+    throw new ValidationError(`Campaign is ${campaign.status} and cannot be submitted for approval.`);
+  }
 
   await prisma.$transaction([
     prisma.campaign.update({ where: { id: campaign.id }, data: { status: 'IN_REVIEW' } }),

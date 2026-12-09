@@ -2437,3 +2437,212 @@ test('20. Run 8 QA regressions: Y1 strategy TEST9 preservation, V2 non-duplicati
     false
   );
 });
+
+test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live research intent routing, T4 prompt wrapper polish keeping TEST10, V3 CTA propagation, W3 redraft hyphen preservation, R8 non-inflated scores, and 2-decimal CPL rounding', async () => {
+  const uniq = Date.now() + 901;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run9 Owner',
+      email: `run9_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run9 Tenant ${uniq}`,
+      businessName: 'Run9 Main Biz',
+      brandName: 'TEST10 Brand Dec9',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Add verbatim key message to Brain
+  await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'key_message',
+      title: 'Key message',
+      value: 'TEST10-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
+      provenance: 'USER_CONFIRMED',
+    },
+  });
+
+  // Z1: CANCELLED campaign cannot be edited into BRIEF_DRAFT or re-submitted
+  const campRes = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'TEST10 Cancel Dec9',
+      objective: 'Verify cancelled campaign immutability',
+      channels: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(campRes.status, 201);
+  const campId = campRes.data.campaign.id;
+
+  const cancelRes = await api(`/campaigns/${campId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'CANCELLED' },
+  });
+  assert.equal(cancelRes.status, 200);
+  assert.equal(cancelRes.data.campaign.status, 'CANCELLED');
+
+  const editCancelledRes = await api(`/campaigns/${campId}`, {
+    method: 'PATCH',
+    token,
+    body: { audience: 'Test users only', objective: 'Try resurrect' },
+  });
+  assert.equal(editCancelledRes.status, 400);
+
+  const submitCancelledRes = await api(`/campaigns/${campId}/submit`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(submitCancelledRes.status, 400);
+
+  // S2: Live news / sources query in chat routes to RESEARCH (not GENERAL_QUESTION)
+  const s2ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run9 S2 Live Research' },
+  });
+  assert.equal(s2ConvRes.status, 201);
+  const s2Msg = await api(`/conversations/${s2ConvRes.data.conversation.id}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'What are the latest headlines about refillable and reusable packaging trends for home care brands? Give me live sources with links.',
+    },
+  });
+  assert.equal(s2Msg.status, 201);
+  assert.equal(s2Msg.data.assistantMessage?.intent, 'RESEARCH');
+  assert.ok(s2Msg.data.workflow?.id);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 350));
+    const check = await api(`/activities/${s2Msg.data.workflow.id}`, { token });
+    if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+
+  // T4 + Y1: Prompt header "TEST10 objective Dec9:" stripped while "TEST10 Brand Dec9" and "TEST10-ONLY" remain verbatim
+  const t4StratGen = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      objective:
+        'TEST10 objective Dec9: grow awareness for TEST10 Brand Dec9 refillable test bottles (never sold) using TEST10-ONLY',
+    },
+  });
+  assert.equal(t4StratGen.status, 202);
+  const t4WfId = t4StratGen.data.workflow?.id;
+  assert.ok(t4WfId);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 350));
+    const check = await api(`/activities/${t4WfId}`, { token });
+    if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+  const t4StratRes = await api(`/brands/${brandId}/strategies`, { token });
+  const t4Obj0 = String(t4StratRes.data.strategies?.[0]?.versions?.[0]?.objectives?.[0] || '');
+  assert.ok(t4Obj0.length > 0);
+  assert.equal(/^TEST10 objective Dec9:/i.test(t4Obj0), false);
+  assert.ok(t4Obj0.includes('TEST10 Brand Dec9'));
+  assert.ok(t4Obj0.includes('TEST10-ONLY'));
+
+  // V3: CTA field edit propagates into platformVariants cta & copy when syncVariantsFromCore is checked
+  const v3Post = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Run9 CTA Propagation Test',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(v3Post.status, 201);
+  const v3Id = v3Post.data.contentItem.id;
+  const v3Patch = await api(`/content/${v3Id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      cta: 'Refill with us!',
+      expectedVersion: 1,
+      syncVariantsFromCore: true,
+    },
+  });
+  assert.equal(v3Patch.status, 200);
+  const v3Variants = v3Patch.data.contentItem.versions[0].platformVariants || [];
+  assert.ok(v3Variants.every((v) => v.cta === 'Refill with us!' && String(v.copy || '').includes('Refill with us!')));
+
+  // W3: Redraft preserves ASCII hyphen inside "TEST10-ONLY"
+  const w3Int = await api(`/brands/${brandId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'DM',
+      authorName: 'Maya',
+      messageText: 'Can you confirm the TEST10-ONLY slogan and availability?',
+    },
+  });
+  assert.equal(w3Int.status, 201);
+  const w3Redraft = await api(`/interactions/${w3Int.data.interaction.id}/draft`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(w3Redraft.status, 200);
+  assert.equal(String(w3Redraft.data.interaction.draftReply || '').includes('TEST10–ONLY'), false);
+
+  // R8: Evaluation does not collapse to 100% vs Baseline 100%
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  const evalSkill = skillsRes.data.skills[0];
+  const r8Prop = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: evalSkill.id, brandId, scope: 'BRAND' },
+  });
+  assert.equal(r8Prop.status, 201);
+  const r8Eval = await api(`/learning/proposals/${r8Prop.data.proposal.id}/evaluate`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(r8Eval.status, 200);
+  assert.ok((r8Eval.data.proposal.evaluationSummary?.baselineScore ?? 1) < 0.96);
+
+  // Performance CPL rounding (250 / 22 => 11.36, not 11.3636)
+  const impRes = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      periodStart: '2026-12-01',
+      periodEnd: '2026-12-09',
+      rows: [
+        {
+          platform: 'INSTAGRAM',
+          label: 'Run9 IG Row',
+          impressions: 8000,
+          engagements: 900,
+          clicks: 360,
+          leads: 22,
+          spend: 250,
+        },
+      ],
+    },
+  });
+  assert.equal(impRes.status, 201);
+  assert.equal(impRes.data.metrics[0].derivedCpl, 11.36);
+});

@@ -38,10 +38,10 @@ export function computeDerivedMetrics(row) {
   const leads = toOptionalInt(row.leads);
   const spend = toOptionalFloat(row.spend);
 
-  const derivedCtr = impressions && impressions > 0 && clicks !== null ? Number(((clicks / impressions) * 100).toFixed(4)) : null;
-  const derivedCpm = impressions && impressions > 0 && spend !== null ? Number(((spend / impressions) * 1000).toFixed(4)) : null;
-  const derivedCpc = clicks && clicks > 0 && spend !== null ? Number((spend / clicks).toFixed(4)) : null;
-  const derivedCpl = leads && leads > 0 && spend !== null ? Number((spend / leads).toFixed(4)) : null;
+  const derivedCtr = impressions && impressions > 0 && clicks !== null ? Number(((clicks / impressions) * 100).toFixed(2)) : null;
+  const derivedCpm = impressions && impressions > 0 && spend !== null ? Number(((spend / impressions) * 1000).toFixed(2)) : null;
+  const derivedCpc = clicks && clicks > 0 && spend !== null ? Number((spend / clicks).toFixed(2)) : null;
+  const derivedCpl = leads && leads > 0 && spend !== null ? Number((spend / leads).toFixed(2)) : null;
 
   return { derivedCtr, derivedCpm, derivedCpc, derivedCpl };
 }

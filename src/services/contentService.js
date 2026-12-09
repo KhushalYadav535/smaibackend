@@ -37,7 +37,7 @@ function escapeRegExp(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function normalizeTextDashesAgainstTargets(text, targets = []) {
+export function normalizeTextDashesAgainstTargets(text, targets = []) {
   let out = String(text || '');
   for (const target of targets) {
     const clean = String(target || '').trim();
@@ -88,6 +88,8 @@ function reconcilePlatformVariants({
   finalCoreCopy = '',
   keyMessages = [],
   ctaFallback = '',
+  ctaOverride = null,
+  previousCta = '',
   previousVariants = [],
   regenerateVariation = false,
 }) {
@@ -153,6 +155,20 @@ function reconcilePlatformVariants({
       }
     }
 
+    const activeCta =
+      ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()
+        ? String(ctaOverride).trim()
+        : found?.cta || ctaFallback || '';
+    if (ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()) {
+      const prevCtaStr = String(previousCta || '').trim();
+      const targetCtaStr = String(ctaOverride).trim();
+      if (prevCtaStr && prevCtaStr !== targetCtaStr && copy.includes(prevCtaStr)) {
+        copy = copy.split(prevCtaStr).join(targetCtaStr);
+      } else if (!copy.includes(targetCtaStr) && copy.length + targetCtaStr.length + 2 <= maxLen) {
+        copy = `${copy.trimEnd()}\n\n${targetCtaStr}`;
+      }
+    }
+
     if (copy.length > maxLen) {
       copy = `${copy.slice(0, maxLen - 3)}...`;
     }
@@ -160,7 +176,7 @@ function reconcilePlatformVariants({
     return {
       platform,
       copy,
-      cta: found?.cta || ctaFallback || '',
+      cta: activeCta,
       hashtags: Array.isArray(found?.hashtags) ? found.hashtags : [],
       formatTip: found?.formatTip || '',
     };
@@ -215,6 +231,8 @@ export async function generatePlatformVariantsWithAI({
   contentType = 'SINGLE_IMAGE',
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   coreCopyDraft = '',
+  ctaOverride = null,
+  previousCta = '',
   previousVariants = [],
   regenerateVariation = false,
   attachedDocuments = [],
@@ -269,6 +287,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     contentType,
     platforms: targetPlatforms,
     coreCopyDraft,
+    ...(ctaOverride ? { explicitCta: ctaOverride } : {}),
     ...(regenerateVariation && previousVariants?.length ? { previousVariants } : {}),
   });
 
@@ -345,20 +364,24 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     coreCopyDraft,
     finalCoreCopy,
     keyMessages: verbatimKeyMessages,
-    ctaFallback: result.data.cta,
+    ctaFallback: ctaOverride || result.data.cta,
+    ctaOverride,
+    previousCta,
     previousVariants,
     regenerateVariation,
   });
 
+  const resolvedCta = ctaOverride || result.data.cta;
   const qualityChecks = evaluateContentQuality({
     platformVariants: normalizedVariants,
     coreCopy: finalCoreCopy,
-    cta: result.data.cta,
+    cta: resolvedCta,
     brand,
   });
 
   return {
     ...result.data,
+    cta: resolvedCta,
     coreCopy: finalCoreCopy,
     platformVariants: normalizedVariants,
     qualityChecks,
@@ -516,11 +539,12 @@ export async function updateContentRecord({
   const creativeBrief = versionPayload.creativeBrief !== undefined ? versionPayload.creativeBrief : latest?.creativeBrief ?? null;
   const rationale = versionPayload.rationale !== undefined ? versionPayload.rationale : latest?.rationale ?? null;
 
-  // Keep platformVariants synchronized if coreCopy changed without manual variant edits
+  // Keep platformVariants synchronized if coreCopy or CTA changed without manual variant edits
   const coreChanged = versionPayload.coreCopy !== undefined && versionPayload.coreCopy !== latest?.coreCopy;
+  const ctaChanged = versionPayload.cta !== undefined && versionPayload.cta !== latest?.cta;
   const shouldSyncVariants =
     Boolean(versionPayload.syncVariantsFromCore) ||
-    (!versionPayload.platformVariants && coreChanged);
+    (!versionPayload.platformVariants && (coreChanged || ctaChanged));
 
   let platformVariants = versionPayload.platformVariants;
   if (shouldSyncVariants) {
@@ -534,6 +558,8 @@ export async function updateContentRecord({
       contentType: item.contentType,
       platforms: targetPlatforms,
       coreCopyDraft: coreCopy,
+      ctaOverride: versionPayload.cta !== undefined ? cta : null,
+      previousCta: latest?.cta || '',
     });
     platformVariants = synced.platformVariants;
   } else if (!platformVariants) {

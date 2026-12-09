@@ -621,6 +621,7 @@ async function executeHandleAgencyConversationMessage({
   const systemPrompt = `You are the Agency Manager, the central orchestrator of an AI digital marketing agency for brand "${ctx.brand.name}".
 Analyze the user's message alongside confirmed Brand Brain facts and any pending clarification state.
 RULES (Progressive Discovery v2.0 Section 4.3):
+- RESEARCH ROUTING RULE: Any request asking for latest/recent news, current headlines, live web sources/links, citations, competitor analysis, or market/industry trends MUST be classified as intent="RESEARCH" (riskClass="RECOMMENDATION") with extractedParams.researchCategory set appropriately — NEVER classify these as GENERAL_QUESTION.
 - CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
 - PERFORMANCE_ANALYSIS vs AD_SIMULATION RULE: Questions asking to analyze performance, identify top-performing channels, CTR, CPC, CPL, cost per lead, or imported metrics are ALWAYS intent="PERFORMANCE_ANALYSIS". Only pick "AD_SIMULATION" when the user explicitly asks to simulate, forecast, or model a hypothetical ad budget/spend scenario.
 - Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
@@ -694,6 +695,40 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       riskClass: 'RECOMMENDATION',
       needsClarification: false,
       clarificationQuestion: null,
+    };
+  }
+
+  // Deterministic backstop: requests for live sources, web links, latest headlines, or market/competitor research must route to RESEARCH (S2)
+  const asksLiveWebResearch =
+    /\b(live\s+sources?|latest\s+(?:news|headlines|trends|reports?|updates?)|recent\s+(?:news|headlines|trends)|current\s+(?:headlines|trends|market)|give\s+me\s+(?:live\s+)?sources?|with\s+links|cite\s+sources?|market\s+research|competitor\s+research|industry\s+trends)\b/i.test(
+      messageText
+    );
+  if (
+    !regenerateReply &&
+    !pendingClarification &&
+    asksLiveWebResearch &&
+    analysis.intent !== 'PUBLISH_PREP' &&
+    analysis.intent !== 'PERFORMANCE_ANALYSIS' &&
+    analysis.intent !== 'AD_SIMULATION' &&
+    !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|content\s+plan)\b/i.test(
+      messageText
+    )
+  ) {
+    analysis = {
+      ...analysis,
+      intent: 'RESEARCH',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        ...(analysis.extractedParams || {}),
+        objective: messageText,
+        researchCategory: /\bcompetitor/i.test(messageText)
+          ? 'COMPETITOR'
+          : /\b(market|industry|packaging|trends|headlines)\b/i.test(messageText)
+          ? 'MARKET_INDUSTRY'
+          : 'GENERAL_WEB',
+      },
     };
   }
 
