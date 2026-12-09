@@ -532,47 +532,8 @@ export async function runWorkflow(workflowId, correlationId = null) {
       ? 'Review and approve the generated deliverable in Approvals or its dedicated workspace.'
       : 'Review outputs in the corresponding workspace.';
 
-    const updatedWorkflow = await prisma.workflow.update({
-      where: { id: wf.id },
-      data: {
-        status: finalStatus,
-        progressPct: approvalNeeded ? 90 : 100,
-        currentStep: approvalNeeded ? 'Awaiting your review & approval' : 'Completed',
-        nextAction,
-        completedAt: finalStatus === 'COMPLETED' ? new Date() : null,
-      },
-      include: { tasks: { orderBy: { stepOrder: 'asc' } } },
-    });
-
-    await emitActivityEvent({
-      tenantId: wf.tenantId,
-      businessId: wf.businessId,
-      brandId: wf.brandId,
-      workflowId: wf.id,
-      conversationId: wf.conversationId,
-      eventType: finalStatus === 'COMPLETED' ? 'WORKFLOW_COMPLETED' : 'WORKFLOW_WAITING_APPROVAL',
-      title: finalStatus === 'COMPLETED' ? `Completed: ${wf.title}` : `Ready for your review: ${wf.title}`,
-      detail: nextAction,
-      actorType: 'AGENCY_MANAGER',
-      correlationId,
-    });
-
-    // createApprovalRequest already creates the unread APPROVAL_REQUIRED bell item when approvalNeeded is true;
-    // only notify on completed non-gated workflows to prevent duplicate notifications per deliverable.
-    if (!approvalNeeded) {
-      await createNotification({
-        tenantId: wf.tenantId,
-        businessId: wf.businessId,
-        brandId: wf.brandId,
-        type: 'WORKFLOW_COMPLETED',
-        title: `Completed: ${wf.title}`,
-        message: nextAction,
-        linkPath: '/activities',
-        metadata: { workflowId: wf.id },
-      });
-    }
-
-    // Post structured recommendation summary back into originating conversation (v2.0 Section 4.2)
+    // Post structured recommendation summary back into originating conversation BEFORE marking the
+    // workflow terminal, so polling clients never observe COMPLETED without the deliverable links (v2.0 Section 4.2 / Z2).
     if (wf.conversationId) {
       const deliverableLinks = [];
       const seenLinks = new Set();
@@ -600,6 +561,9 @@ export async function runWorkflow(workflowId, correlationId = null) {
         } else if (out.deliverable_type === 'PUBLISHING_READINESS_REPORT') {
           pushDeliverableLink('Open Publishing Readiness', '/content?tab=library&readiness=1', wf.id);
         }
+      }
+      if (wf.intent === 'AD_SIMULATION' && !deliverableLinks.some((l) => l.label === 'Open Ad Simulation')) {
+        pushDeliverableLink('Open Ad Simulation', '/performance?tab=simulation', wf.id);
       }
 
       const publishReport = completedOutputs.find(
@@ -643,6 +607,46 @@ export async function runWorkflow(workflowId, correlationId = null) {
           },
           correlationId,
         },
+      });
+    }
+
+    const updatedWorkflow = await prisma.workflow.update({
+      where: { id: wf.id },
+      data: {
+        status: finalStatus,
+        progressPct: approvalNeeded ? 90 : 100,
+        currentStep: approvalNeeded ? 'Awaiting your review & approval' : 'Completed',
+        nextAction,
+        completedAt: finalStatus === 'COMPLETED' ? new Date() : null,
+      },
+      include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+    });
+
+    await emitActivityEvent({
+      tenantId: wf.tenantId,
+      businessId: wf.businessId,
+      brandId: wf.brandId,
+      workflowId: wf.id,
+      conversationId: wf.conversationId,
+      eventType: finalStatus === 'COMPLETED' ? 'WORKFLOW_COMPLETED' : 'WORKFLOW_WAITING_APPROVAL',
+      title: finalStatus === 'COMPLETED' ? `Completed: ${wf.title}` : `Ready for your review: ${wf.title}`,
+      detail: nextAction,
+      actorType: 'AGENCY_MANAGER',
+      correlationId,
+    });
+
+    // createApprovalRequest already creates the unread APPROVAL_REQUIRED bell item when approvalNeeded is true;
+    // only notify on completed non-gated workflows to prevent duplicate notifications per deliverable.
+    if (!approvalNeeded) {
+      await createNotification({
+        tenantId: wf.tenantId,
+        businessId: wf.businessId,
+        brandId: wf.brandId,
+        type: 'WORKFLOW_COMPLETED',
+        title: `Completed: ${wf.title}`,
+        message: nextAction,
+        linkPath: '/activities',
+        metadata: { workflowId: wf.id },
       });
     }
 

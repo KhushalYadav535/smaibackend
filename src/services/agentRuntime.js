@@ -46,7 +46,7 @@ const CampaignOutputSchema = z.object({
   rationale: z.string(),
 });
 
-function polishStrategicObjective(rawText, brandName, mode = 'strategy') {
+function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferredChannels = ['LINKEDIN', 'INSTAGRAM']) {
   let clean = String(rawText || '')
     .replace(/^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|TEST\d+\s+(?:second|first)?\s*strategy(?:\s+[A-Za-z]+\d*)?)\s*:\s*/i, '')
     .trim();
@@ -66,6 +66,31 @@ function polishStrategicObjective(rawText, brandName, mode = 'strategy') {
     return mode === 'campaign'
       ? `Execute a focused launch and lead-generation campaign for ${brandName}`
       : `Drive qualified audience growth and pipeline for ${brandName}`;
+  }
+
+  if (mode === 'strategy') {
+    // Strip trailing tagline/key-message instructions or parenthetical test annotations so Objectives bullets synthesize cleanly instead of restating prompts verbatim (T4)
+    const strippedMeta = clean
+      .replace(/\s+(?:using|with|highlighting|featuring)\s+(?:the\s+)?(?:exact\s+)?(?:key\s*message|tagline|slogan)\b[\s\S]*$/i, '')
+      .replace(/\s*\((?:never\s+sold|test[-\s]?only|for\s+testing[^)]*)\)/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    const coreClause = strippedMeta || clean;
+    const channelList = (preferredChannels?.length ? preferredChannels : ['LINKEDIN', 'INSTAGRAM']).join(' and ');
+    if (/\b(?:grow|build|increase|drive)\s+awareness\b/i.test(coreClause)) {
+      const subject = coreClause
+        .replace(/^(?:grow|build|increase|drive)\s+awareness\s+(?:of|for|about|around)?\s*/i, '')
+        .trim();
+      const targetSubject = subject && !subject.toLowerCase().includes(brandName.toLowerCase()) ? `${brandName} ${subject}` : subject || brandName;
+      return `Build sustained brand awareness and product visibility for ${targetSubject} across ${channelList}`;
+    }
+    if (/\b(?:qualif(?:ied)?\s+leads?|lead\s+gen|signups?|pipeline|conversions?)\b/i.test(coreClause)) {
+      const hasBrand = coreClause.toLowerCase().includes(brandName.toLowerCase());
+      return `Increase qualified demand, conversions, and pipeline contribution${hasBrand ? '' : ` for ${brandName}`} via ${channelList}`;
+    }
+    const baseClean = `${coreClause.charAt(0).toUpperCase()}${coreClause.slice(1)}`;
+    const hasBrand = baseClean.toLowerCase().includes(brandName.toLowerCase());
+    return hasBrand ? baseClean : `Advance ${baseClean.charAt(0).toLowerCase()}${baseClean.slice(1)} for ${brandName}`;
   }
 
   // Convert bare gerund/noun fragments into clear action-oriented strategic objectives
@@ -211,13 +236,18 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       brandId: workflow.brandId,
     });
 
-    const cleanObjectiveText = polishStrategicObjective(task.objective, brand.name, 'strategy');
+    const cleanObjectiveText = polishStrategicObjective(
+      task.objective,
+      brand.name,
+      'strategy',
+      brand.preferredChannels
+    );
     const formattedObjective = cleanObjectiveText;
 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
 Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
-Write polished, measurable strategic "objectives" bullets — rewrite raw imperative framing (such as "Create a marketing strategy focused on...") into concrete outcome-oriented goals, while ALWAYS preserving exact brand names, filenames, key messages, and identifiers verbatim (never strip tokens like "TEST9").
+Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
@@ -299,15 +329,32 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
     const rawStratData = aiRes.data;
     const rawTaskObjNorm = String(task.objective || '').trim().toLowerCase();
+    const rawPromptTokens = new Set(
+      rawTaskObjNorm
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3)
+    );
+    const hasHighPromptOverlap = (txt) => {
+      if (!txt || rawPromptTokens.size === 0) return false;
+      const candTokens = String(txt)
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 3);
+      if (candTokens.length === 0) return false;
+      const matches = candTokens.filter((w) => rawPromptTokens.has(w)).length;
+      return matches / Math.max(candTokens.length, rawPromptTokens.size) >= 0.68 || /(?:using|with)\s+(?:the\s+)?key\s+message|\(never\s+sold\)/i.test(txt);
+    };
     const hasPromptWrapper = (txt) =>
       /^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|create\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy|build\s+(?:a\s+)?strategy|generate\s+(?:a\s+)?strategy|draft\s+(?:a\s+)?strategy)\b/i.test(
         txt
       );
     const cleanedObjectives = (Array.isArray(rawStratData.objectives) ? rawStratData.objectives : [])
-      .map((obj) => {
+      .map((obj, idx) => {
         const str = String(obj || '').trim();
-        if (!str || str.toLowerCase() === rawTaskObjNorm || hasPromptWrapper(str)) {
-          return polishStrategicObjective(str || task.objective, brand.name, 'strategy');
+        if (!str || str.toLowerCase() === rawTaskObjNorm || hasPromptWrapper(str) || (idx === 0 && hasHighPromptOverlap(str))) {
+          return polishStrategicObjective(str || task.objective, brand.name, 'strategy', brand.preferredChannels);
         }
         return str;
       })

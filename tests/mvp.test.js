@@ -2646,3 +2646,224 @@ test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live rese
   assert.equal(impRes.status, 201);
   assert.equal(impRes.data.metrics[0].derivedCpl, 11.36);
 });
+
+test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2 Research Retry citation persistence, S3 Regenerate Variants CTA retention, S7 SVG complete-word headline, and T4 synthesized strategy objective', async () => {
+  const uniq = Date.now() + 1001;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run10 Owner',
+      email: `run10_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run10 Tenant ${uniq}`,
+      businessName: 'Run10 Main Biz',
+      brandName: 'TEST11 Brand Dec9',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Add confirmed key message to Brand Brain
+  await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'key_message',
+      title: 'Key message',
+      value: 'TEST11-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
+      provenance: 'USER_CONFIRMED',
+    },
+  });
+
+  // Z2: AD_SIMULATION workflow must create RECOMMENDATION_CARD + Open Ad Simulation link before status hits COMPLETED
+  const z2ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run10 Z2 Ad Sim Thread' },
+  });
+  assert.equal(z2ConvRes.status, 201);
+  const z2ConvId = z2ConvRes.data.conversation.id;
+  const z2Send = await api(`/conversations/${z2ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'Simulate a $2,500 ad budget over 30 days across Meta, Google, and LinkedIn Ads',
+    },
+  });
+  assert.equal(z2Send.status, 201);
+  const z2WfId = z2Send.data.workflow?.id;
+  assert.ok(z2WfId);
+
+  let z2PollSnapshot = null;
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const msgRes = await api(`/conversations/${z2ConvId}/messages`, { token });
+    const wf = (msgRes.data.conversation?.workflows || []).find((w) => w.id === z2WfId);
+    if (wf && ['COMPLETED', 'WAITING_FOR_USER', 'FAILED'].includes(wf.status)) {
+      z2PollSnapshot = { wf, messages: msgRes.data.messages || [] };
+      break;
+    }
+  }
+  assert.ok(z2PollSnapshot, 'Z2 workflow should complete');
+  assert.equal(z2PollSnapshot.wf.status, 'COMPLETED');
+  const z2RecCard = z2PollSnapshot.messages.find(
+    (m) => m.structuredPayload?.type === 'RECOMMENDATION_CARD' && m.structuredPayload?.workflowId === z2WfId
+  );
+  assert.ok(z2RecCard, 'RECOMMENDATION_CARD must already exist the instant AD_SIMULATION workflow reaches COMPLETED');
+  assert.ok(
+    (z2RecCard.structuredPayload?.links || []).some(
+      (l) => l.label === 'Open Ad Simulation' && l.path === '/performance?tab=simulation'
+    ),
+    'RECOMMENDATION_CARD must include Open Ad Simulation deep link'
+  );
+
+  // S2 Retry: Clicking Retry (regenerate_reply=true) on a RESEARCH query keeps RESEARCH intent & live citations without duplicate workflows
+  const s2ConvRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run10 S2 Research Retry' },
+  });
+  assert.equal(s2ConvRes.status, 201);
+  const s2ConvId = s2ConvRes.data.conversation.id;
+  const headlinesPrompt =
+    'What are the latest headlines about refillable and reusable packaging trends for home care brands? Give me live sources with links.';
+
+  // Seed a verified HTTP ResearchJob finding (simulating completed research job before Retry)
+  const seedJob = await api(`/brands/${brandId}/research-jobs`, {
+    method: 'POST',
+    token,
+    body: {
+      category: 'MARKET_INDUSTRY',
+      question: headlinesPrompt,
+      targetUrls: ['https://example.com'],
+    },
+  });
+  assert.ok([200, 201].includes(seedJob.status));
+
+  const s2Initial = await api(`/conversations/${s2ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: headlinesPrompt },
+  });
+  assert.equal(s2Initial.status, 201);
+  assert.equal(s2Initial.data.assistantMessage?.intent, 'RESEARCH');
+  const initialWfId = s2Initial.data.workflow?.id;
+  assert.ok(initialWfId);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const check = await api(`/activities/${initialWfId}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+
+  const wfCountBeforeRetry = (await api(`/activities?brandId=${brandId}`, { token })).data.activities.length;
+  const s2Retry = await api(`/conversations/${s2ConvId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: headlinesPrompt,
+      skip_clarification: true,
+      allow_duplicate: true,
+      regenerate_reply: true,
+    },
+  });
+  assert.equal(s2Retry.status, 201);
+  assert.equal(s2Retry.data.assistantMessage?.intent, 'RESEARCH');
+  assert.equal(s2Retry.data.workflow, null);
+  const wfCountAfterRetry = (await api(`/activities?brandId=${brandId}`, { token })).data.activities.length;
+  assert.equal(wfCountAfterRetry, wfCountBeforeRetry, 'Retry must not spawn duplicate workflows');
+  const retryText = String(s2Retry.data.assistantMessage?.content || '');
+  assert.equal(/(?:don't|do not|cannot|can't)\s+(?:have\s+access\s+to\s+live|provide\s+live)/i.test(retryText), false);
+  assert.ok(/https?:\/\//i.test(retryText), 'Retry live research reply should include live HTTP source URL(s)');
+
+  // S3: Regenerate Variants preserves previously saved edited CTA ("Refill with us!")
+  const s3Post = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Run10 CTA Retention Check',
+      coreCopy: 'Refill daily and cut single-use plastic across your office.',
+      cta: 'Learn more today',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(s3Post.status, 201);
+  const s3Id = s3Post.data.contentItem.id;
+  const s3Edit = await api(`/content/${s3Id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      cta: 'Refill with us!',
+      expectedVersion: 1,
+      syncVariantsFromCore: true,
+    },
+  });
+  assert.equal(s3Edit.status, 200);
+  const s3Regen = await api(`/content/${s3Id}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: s3Edit.data.contentItem.versions[0].coreCopy },
+  });
+  assert.equal(s3Regen.status, 200);
+  const regenVer = s3Regen.data.contentItem.versions[0];
+  assert.equal(regenVer.cta, 'Refill with us!');
+  assert.ok(
+    (regenVer.platformVariants || []).every(
+      (v) => v.cta === 'Refill with us!' && String(v.copy || '').includes('Refill with us!')
+    ),
+    'All regenerated variants must preserve saved CTA'
+  );
+
+  // S7: Visual card SVG headline wraps cleanly with complete words and never truncates mid-word with ellipsis
+  const longTopic = 'TEST11 Content Dec9: Refill, reuse, repeat — Dec 9 test bottles, never sold.';
+  const s7Asset = await api('/assets/generate-concept', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      headline: longTopic,
+      subtext: 'Refill with us!',
+    },
+  });
+  assert.equal(s7Asset.status, 201);
+  const svgMetaHeadline = String(s7Asset.data.asset?.aiMetadata?.headline || '');
+  assert.equal(/(?:\.\.\.|…)$/.test(svgMetaHeadline), false);
+  assert.equal(/Dec 9 tes(?:…|\.\.\.)/i.test(svgMetaHeadline), false);
+
+  // T4 + Y1: Strategy objective bullet synthesizes instead of restating raw prompt with "(never sold) using the key message"
+  const t4StratGen = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      objective:
+        'TEST11 objective Dec9: grow awareness for TEST11 Brand Dec9 refillable test bottles (never sold) using the key message TEST11-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
+    },
+  });
+  assert.equal(t4StratGen.status, 202);
+  const t4WfId = t4StratGen.data.workflow?.id;
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const check = await api(`/activities/${t4WfId}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+  const t4Strats = await api(`/brands/${brandId}/strategies`, { token });
+  const t4Obj0 = String(t4Strats.data.strategies?.[0]?.versions?.[0]?.objectives?.[0] || '');
+  assert.ok(t4Obj0.length > 0);
+  assert.ok(t4Obj0.includes('TEST11 Brand Dec9'));
+  assert.equal(/using the key message/i.test(t4Obj0), false);
+  assert.equal(/^TEST11 objective Dec9:/i.test(t4Obj0), false);
+});

@@ -274,9 +274,11 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
   if (!item) throw new NotFoundError('Content item not found.');
   await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
 
+  const previousVersion = item.versions[0];
   const platforms = req.body.platforms?.length ? req.body.platforms : item.platforms;
-  const existingCoreCopy = req.body.coreCopy || item.versions[0]?.coreCopy || '';
-  const previousVariants = item.versions[0]?.platformVariants || [];
+  const existingCoreCopy = req.body.coreCopy || previousVersion?.coreCopy || '';
+  const existingCta = req.body.cta !== undefined ? String(req.body.cta) : String(previousVersion?.cta || '');
+  const previousVariants = previousVersion?.platformVariants || [];
   const generated = await generatePlatformVariantsWithAI({
     tenantId: req.auth.tenantId,
     businessId: item.businessId,
@@ -286,6 +288,8 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
     contentType: item.contentType,
     platforms,
     coreCopyDraft: existingCoreCopy,
+    ctaOverride: existingCta.trim() ? existingCta.trim() : null,
+    previousCta: String(previousVersion?.cta || ''),
     previousVariants,
     regenerateVariation: true,
   });

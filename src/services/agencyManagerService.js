@@ -4,6 +4,7 @@ import { generateStructured, generateText } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
+import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
 
 const IntentAnalysisSchema = z.object({
   intent: z.enum([
@@ -732,6 +733,71 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     };
   }
 
+  let retryResearchFindings = [];
+  let retryLinkedResearchWorkflowId = null;
+  if (regenerateReply) {
+    const recentResearchWf = await prisma.workflow.findFirst({
+      where: { tenantId, conversationId: conversation.id, intent: 'RESEARCH' },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, intent: true },
+    });
+    if (recentResearchWf || asksLiveWebResearch) {
+      retryLinkedResearchWorkflowId = recentResearchWf?.id || null;
+      analysis = {
+        ...analysis,
+        intent: 'RESEARCH',
+        riskClass: 'RECOMMENDATION',
+      };
+      const recentJobs = await prisma.researchJob.findMany({
+        where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
+        include: { findings: true },
+        orderBy: { createdAt: 'desc' },
+        take: 4,
+      });
+      const prioritizedJobs = recentResearchWf
+        ? [
+            ...recentJobs.filter((j) => j.workflowId === recentResearchWf.id),
+            ...recentJobs.filter((j) => j.workflowId !== recentResearchWf.id),
+          ]
+        : recentJobs;
+      const existingHttpFindings = prioritizedJobs
+        .flatMap((j) => j.findings || [])
+        .filter((f) => f?.sourceUrl && /^https?:\/\//i.test(f.sourceUrl));
+
+      if (existingHttpFindings.length > 0) {
+        retryResearchFindings = existingHttpFindings.slice(0, 5).map((f) => ({
+          claim: f.claim,
+          summary: f.summary,
+          publisher: f.publisher,
+          sourceUrl: f.sourceUrl,
+          confidence: f.confidence || 'HIGH',
+        }));
+      } else {
+        const perm = await getOrCreateResearchPermission({
+          tenantId,
+          businessId: conversation.businessId,
+          brandId: conversation.brandId,
+        });
+        const allowWeb = perm.generalWeb || perm.marketIndustry || perm.audienceTrends || perm.competitorResearch;
+        if (allowWeb) {
+          const liveSources = await searchPermittedWeb({
+            query: messageText,
+            brandContext: `${ctx.business?.industry || ''}. ${ctx.brand.description || ''} (${ctx.brand.name})`,
+            allowedDomains: perm.allowedDomains || [],
+            specifiedWebsitesOnly: Boolean(perm.specifiedWebsitesOnly),
+          });
+          retryResearchFindings = liveSources.map((s) => ({
+            claim: s.title || s.hostname,
+            summary: String(s.excerpt || '').slice(0, 260),
+            publisher: s.hostname,
+            sourceUrl: s.url,
+            confidence: 'HIGH',
+          }));
+        }
+      }
+    }
+  }
+
   // Deterministic parameter backstop for explicit ad budgets/channels & plan durations
   const explicitAd = extractAdParameters(messageText, ctx.brand.preferredChannels);
   const explicitPlan = extractPlanTiming(messageText);
@@ -793,7 +859,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
   }
 
   // Clear pending clarification if resolved
-  if (pendingClarification) {
+  if (pendingClarification && !regenerateReply) {
     await prisma.conversation.update({
       where: { id: conversation.id },
       data: { pendingClarification: null },
@@ -801,10 +867,13 @@ RULES (Progressive Discovery v2.0 Section 4.3):
   }
 
   const effectiveObjective =
-    pendingClarification?.originalRequest
+    !regenerateReply && pendingClarification?.originalRequest
       ? `${pendingClarification.originalRequest} — User details: ${messageText}`
       : analysis.extractedParams?.objective || messageText;
-  const effectiveIntent = pendingClarification?.originalIntent || analysis.intent;
+  const effectiveIntent =
+    !regenerateReply && pendingClarification?.originalIntent
+      ? pendingClarification.originalIntent
+      : analysis.intent;
 
   // 3. Handle immediate informational / status queries directly
   if (effectiveIntent === 'ACTIVITY_STATUS') {
@@ -845,7 +914,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     return { userMessage, assistantMessage: assistantMsg, workflow: null };
   }
 
-  if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE') {
+  if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE' || (regenerateReply && effectiveIntent === 'RESEARCH')) {
     const assetImageParts = await loadImagePartsForAssets(threadContextAssets);
     const attachedAssetsSummary = threadContextAssets.map((a) => ({
       filename: a.originalFilename,
@@ -875,10 +944,12 @@ RULES (Progressive Discovery v2.0 Section 4.3):
             question: messageText,
             ...(attachedAssetsSummary.length ? { attachedImages: attachedAssetsSummary } : {}),
             ...(attachedDocsSummary.length ? { attachedDocuments: attachedDocsSummary } : {}),
+            ...(retryResearchFindings.length ? { liveResearchFindings: retryResearchFindings } : {}),
             ...(regenerateReply
               ? {
-                  retryInstruction:
-                    'Provide a fresh, distinct restatement or next-step recommendation without launching duplicate workflows.',
+                  retryInstruction: retryResearchFindings.length
+                    ? 'Provide a fresh, distinct research synthesis citing the supplied liveResearchFindings URLs and publishers without launching duplicate workflows. NEVER say you lack access to live sources.'
+                    : 'Provide a fresh, distinct restatement or next-step recommendation without launching duplicate workflows.',
                   previousReply: latestAssistant?.content?.slice(0, 600) || '',
                   recentWorkflows: recentBrandWorkflows,
                 }
@@ -886,19 +957,31 @@ RULES (Progressive Discovery v2.0 Section 4.3):
           })
         : messageText;
 
+    const formatResearchFallback = () => {
+      const bullets = retryResearchFindings
+        .map((f, idx) => `${idx + 1}. **${f.claim}** (${f.publisher}) — ${f.summary}\n   Source: ${f.sourceUrl}`)
+        .join('\n\n');
+      return `Alternative live research synthesis for **${ctx.brand.name}** (${retryResearchFindings.length} verified source(s)):\n\n${bullets}\n\nNext step: apply these findings in Brand Brain Research History or launch an updated strategy draft.`;
+    };
+
     const textRes = await generateText({
       capability: 'default',
       temperature: allowDuplicate || regenerateReply ? 0.65 : 0.35,
       systemPrompt: `You are the Agency Manager for brand "${ctx.brand.name}". Answer clearly, concisely, and helpfully for a business owner without marketing jargon. Always stay grounded in confirmed facts (${JSON.stringify(
         ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`)
       )}).${
-        regenerateReply
+        retryResearchFindings.length
+          ? ' CRITICAL RESEARCH RULE: liveResearchFindings contains real, verified public web sources already fetched by the Research Agent. Synthesize them using a fresh framing and include the exact https:// source URLs and publishers verbatim. NEVER claim that you lack access to live news sources, real-time updates, or links.'
+          : regenerateReply
           ? ' Write a fresh, varied response angle and actionable next-step guidance based on existing workflows and Brand Brain context without duplicating prior phrasing.'
           : ''
       } When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly in your answer instead of claiming you cannot view images. Never invent metrics or fake claims.`,
       userPrompt: enrichedUserPrompt,
       imageParts: assetImageParts,
       offlineFallback: () => {
+        if (retryResearchFindings.length > 0) {
+          return formatResearchFallback();
+        }
         if (regenerateReply) {
           const wfSummary = recentBrandWorkflows[0]
             ? ` Latest activity "${recentBrandWorkflows[0].title}" is ${recentBrandWorkflows[0].status}.`
@@ -920,14 +1003,29 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       },
     });
 
+    const finalReplyText =
+      retryResearchFindings.length > 0 &&
+      /(?:don't|do not|cannot|can't|unable to)\s+(?:have\s+access\s+to\s+live|provide\s+live|access\s+real-time)/i.test(textRes.text)
+        ? formatResearchFallback()
+        : textRes.text;
+
     const assistantMsg = await prisma.conversationMessage.create({
       data: {
         tenantId,
         conversationId: conversation.id,
         role: 'AGENCY_MANAGER',
-        content: textRes.text,
+        content: finalReplyText,
         intent: effectiveIntent,
-        riskClass: 'INFORMATIONAL',
+        riskClass: effectiveIntent === 'RESEARCH' ? 'RECOMMENDATION' : 'INFORMATIONAL',
+        ...(retryLinkedResearchWorkflowId
+          ? {
+              structuredPayload: {
+                type: 'WORKFLOW_LAUNCHED',
+                workflowId: retryLinkedResearchWorkflowId,
+                links: [{ label: 'View Activity & Tasks', path: '/activities', id: retryLinkedResearchWorkflowId }],
+              },
+            }
+          : {}),
         correlationId,
       },
     });

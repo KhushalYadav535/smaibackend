@@ -337,7 +337,10 @@ const escapeSvgText = (s) =>
     .replace(/'/g, '&#39;');
 
 function wrapSvgLines(text, maxChars, maxLines) {
-  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const cleanText = String(text || '')
+    .replace(/(?:\.\.\.|…)+$/g, '')
+    .trim();
+  const words = cleanText.split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
   const lines = [];
   let current = '';
@@ -354,6 +357,27 @@ function wrapSvgLines(text, maxChars, maxLines) {
   }
   if (lines.length < maxLines && current) lines.push(current);
   return lines.slice(0, maxLines);
+}
+
+function sanitizeCardHeadline(candidateHeadline, rawTopicHeadline, fallbackName) {
+  const cleanedCandidate = String(candidateHeadline || '').replace(/(?:\.\.\.|…)+\s*$/g, '').trim();
+  const normalizedTopic = String(rawTopicHeadline || '')
+    .replace(/(?:\.\.\.|…)+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const looksTruncated =
+    /(?:\.\.\.|…)\s*$/.test(String(candidateHeadline || '')) ||
+    (normalizedTopic &&
+      cleanedCandidate.length < normalizedTopic.length &&
+      normalizedTopic.toLowerCase().startsWith(cleanedCandidate.toLowerCase()) &&
+      normalizedTopic.charAt(cleanedCandidate.length) &&
+      /[a-z0-9]/i.test(normalizedTopic.charAt(cleanedCandidate.length)));
+
+  const sourceText =
+    !cleanedCandidate || looksTruncated
+      ? normalizedTopic || cleanedCandidate || String(fallbackName || 'Brand Concept')
+      : cleanedCandidate;
+  return wrapSvgLines(sourceText, 32, 3).join(' ').trim() || String(fallbackName || 'Brand Concept');
 }
 
 export async function generateBrandVisualCardAsset({
@@ -407,7 +431,8 @@ export async function generateBrandVisualCardAsset({
     capability: 'content',
     systemPrompt: `You are the Creative Agent for "${brand.name}".
 ${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
-Generate concrete visual direction, an image-generation prompt, concise SVG card headline/subtext, CTA text, and accessible alt text. Return JSON only.`,
+Generate concrete visual direction, an image-generation prompt, complete SVG card headline/subtext, CTA text, and accessible alt text.
+STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 characters without EVER truncating mid-word or ending with "..." / "…". Return JSON only.`,
     userPrompt: JSON.stringify({
       brandName: brand.name,
       toneOfVoice: brand.toneOfVoice,
@@ -420,19 +445,20 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
     offlineFallback: () => ({
       visualDirection: `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent and crisp slate typography.`,
       imagePrompt: `Minimalist sunlit product & editorial brand visual for ${brand.name} highlighting "${String(headline).slice(0, 60)}"`,
-      cardHeadline: wrapSvgLines(headline || brand.name, 96, 1)[0] || String(headline || brand.name).slice(0, 96),
-      cardSubtext: wrapSvgLines(subtext || brand.positioning || '', 110, 1)[0] || String(subtext || brand.positioning || '').slice(0, 110),
+      cardHeadline: sanitizeCardHeadline(headline, headline, brand.name),
+      cardSubtext: wrapSvgLines(subtext || brand.positioning || '', 50, 2).join(' ') || String(subtext || brand.positioning || '').slice(0, 100),
       ctaText: 'Learn More',
       altText: `${brand.name} concept graphic: ${String(headline).slice(0, 60)}`,
     }),
   });
 
   const c = conceptRes.data;
+  const resolvedHeadline = sanitizeCardHeadline(c.cardHeadline, normalizedHeadline, brand.name);
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
-  const headlineLines = wrapSvgLines(c.cardHeadline, 30, 3);
+  const headlineLines = wrapSvgLines(resolvedHeadline, 32, 3);
   const subtextLines = wrapSvgLines(c.cardSubtext, 50, 2);
-  const safeHeadline = escapeSvgText(c.cardHeadline);
+  const safeHeadline = escapeSvgText(resolvedHeadline);
   const safeSubtext = escapeSvgText(c.cardSubtext);
   const safeHeadlineLine1 = escapeSvgText(headlineLines[0] || '');
   const safeHeadlineLine2 = escapeSvgText(headlineLines[1] || '');

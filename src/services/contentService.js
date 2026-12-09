@@ -558,7 +558,7 @@ export async function updateContentRecord({
       contentType: item.contentType,
       platforms: targetPlatforms,
       coreCopyDraft: coreCopy,
-      ctaOverride: versionPayload.cta !== undefined ? cta : null,
+      ctaOverride: cta || null,
       previousCta: latest?.cta || '',
     });
     platformVariants = synced.platformVariants;

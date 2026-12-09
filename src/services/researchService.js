@@ -133,7 +133,7 @@ function decodeDuckDuckGoHref(rawHref) {
   }
 }
 
-async function searchPermittedWeb({
+export async function searchPermittedWeb({
   query,
   brandContext = '',
   allowedDomains = [],
