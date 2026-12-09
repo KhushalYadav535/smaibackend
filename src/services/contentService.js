@@ -758,7 +758,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     temperature: 0.45,
     offlineFallback: () => {
       const cleanObjectiveTheme = String(objective || 'Editorial Growth')
-        .replace(/^TEST\d*\s*[^:]*:\s*/i, '')
+        .replace(/^(?:TEST\d*\s+)?(?:second\s+plan|first\s+plan|plan|objective|prompt|goal)\s*[^:]*:\s*/i, '')
         .replace(/^(?:create|build|generate|make|draft)\s+(?:a\s+)?(?:\d+[-\s]*weeks?\s+)?(?:content\s+)?(?:plan|calendar|series)\s+(?:for\s+[^,.:]+)?(?:with\s+specific\s+post\s+topics\s*)?(?:focused\s+on\s+|about\s+|on\s+|for\s+)?/i, '')
         .trim()
         .slice(0, 48);

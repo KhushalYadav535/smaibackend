@@ -2273,3 +2273,167 @@ test('19. Run 7 QA regressions: S1 chat deduplication, X1 ON_HOLD resume, X2 gov
   const normalized = r8List.data.proposals.find((p) => p.id === r8PropId);
   assert.equal(normalized?.status, 'ROLLED_BACK');
 });
+
+test('20. Run 8 QA regressions: Y1 strategy TEST9 preservation, V2 non-duplicating chat Retry, W4 business creation audit details, S7 word-boundary SVG wrap, and R8 varied skill fixture scoring & brand proposal isolation', async () => {
+  const uniq = Date.now() + 801;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run8 Owner',
+      email: `run8_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run8 Tenant ${uniq}`,
+      businessName: 'Run8 Main Biz',
+      brandName: 'TEST9 Brand Dec9',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // S7: Word-boundary SVG text wrapping never splits words mid-word
+  const svgAsset = await generateBrandVisualCardAsset({
+    tenantId,
+    businessId,
+    brandId,
+    headline: 'TEST9 Refill Reuse Repeat Bottles Everyday',
+    subtext: 'Sustainable refillable steel bottles built for distributed workplace teams',
+    userId,
+  });
+  const svgXml = String(svgAsset.aiMetadata?.svgContent || '');
+  assert.ok(svgXml.includes('TEST9 Refill Reuse Repeat</text>'));
+  assert.ok(svgXml.includes('Bottles Everyday</text>'));
+
+  // Y1 + V2: Strategy generator preserves TEST9 tokens verbatim; chat regenerate_reply appends fresh guidance without duplicating workflows
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run8 Y1 V2 Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+
+  const pngBuf = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const imgAsset = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    conversationId: convId,
+    file: {
+      buffer: pngBuf,
+      mimetype: 'image/png',
+      originalname: 'TEST9-image-Dec9.png',
+      size: pngBuf.length,
+    },
+    rightsNotes: 'Run8 test image',
+    runAiAnalysis: true,
+    userId,
+  });
+
+  const stratPrompt = 'Create a marketing strategy for TEST9 Brand Dec9 to promote TEST9-ONLY refill bottles';
+  const stratMsg = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: stratPrompt, attachment_ids: [imgAsset.id] },
+  });
+  assert.equal(stratMsg.status, 201);
+  const stratWfId = stratMsg.data.workflow?.id;
+  assert.ok(stratWfId);
+
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 350));
+    const check = await api(`/activities/${stratWfId}`, { token });
+    if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+
+  const stratRes = await api(`/brands/${brandId}/strategies`, { token });
+  assert.ok((stratRes.data.strategies || []).length >= 1);
+  const latestVer = stratRes.data.strategies[0].versions[0];
+  assert.ok(String(latestVer.executiveSummary || '').includes('TEST9 Brand Dec9'));
+  assert.ok(String(latestVer.executiveSummary || '').includes('TEST9-ONLY'));
+  assert.ok(String(latestVer.executiveSummary || '').includes('TEST9-image-Dec9.png'));
+  assert.ok((latestVer.objectives || []).some((o) => String(o).includes('TEST9-ONLY')));
+
+  // V2: Retry on a completed workflow message generates a fresh conversational reply with zero duplicate workflow
+  const retryReplyRes = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: stratPrompt,
+      allow_duplicate: true,
+      regenerate_reply: true,
+    },
+  });
+  assert.equal(retryReplyRes.status, 201);
+  assert.equal(retryReplyRes.data.workflow, null);
+  assert.notEqual(
+    retryReplyRes.data.assistantMessage?.content,
+    stratMsg.data.assistantMessage?.content
+  );
+  const actsAfterRetry = await api(`/activities?brandId=${brandId}`, { token });
+  assert.equal((actsAfterRetry.data.activities || []).length, 1);
+
+  // W4: Creating a second Business & Brand writes BUSINESS_CREATED with name details visible in tenant audit logs
+  const biz2Res = await api('/businesses', {
+    method: 'POST',
+    token,
+    body: { name: 'TEST9 Business Dec9', industry: 'CleanTech' },
+  });
+  assert.equal(biz2Res.status, 201);
+  const biz2BrandRes = await api(`/businesses/${biz2Res.data.business.id}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'TEST9 Secondary Brand' },
+  });
+  assert.equal(biz2BrandRes.status, 201);
+  const biz2BrandId = biz2BrandRes.data.brand.id;
+
+  const tenantAuditRes = await api('/audit-logs?scope=tenant', { token });
+  assert.equal(tenantAuditRes.status, 200);
+  const createdBizAudit = (tenantAuditRes.data.auditLogs || []).find(
+    (l) => l.action === 'BUSINESS_CREATED' && l.objectId === biz2Res.data.business.id
+  );
+  assert.ok(createdBizAudit);
+  assert.equal(createdBizAudit.details?.name, 'TEST9 Business Dec9');
+
+  // R8: Different skills produce domain-specific fixture scores and cross-brand proposals stay isolated
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  const adSkill = skillsRes.data.skills.find((s) => s.code === 'advertising_scenario_estimation');
+  const postSkill = skillsRes.data.skills.find((s) => s.code === 'social_post_generation');
+  assert.ok(adSkill && postSkill);
+
+  const [pAd, pPost, pOtherBrand] = await Promise.all([
+    api('/learning/proposals', { method: 'POST', token, body: { skillId: adSkill.id, brandId, scope: 'BRAND' } }),
+    api('/learning/proposals', { method: 'POST', token, body: { skillId: postSkill.id, brandId, scope: 'BRAND' } }),
+    api('/learning/proposals', { method: 'POST', token, body: { skillId: postSkill.id, brandId: biz2BrandId, scope: 'BRAND' } }),
+  ]);
+  assert.equal(pAd.status, 201);
+  assert.equal(pPost.status, 201);
+  assert.equal(pOtherBrand.status, 201);
+
+  const [evAd, evPost] = await Promise.all([
+    api(`/learning/proposals/${pAd.data.proposal.id}/evaluate`, { method: 'POST', token }),
+    api(`/learning/proposals/${pPost.data.proposal.id}/evaluate`, { method: 'POST', token }),
+  ]);
+  assert.equal(evAd.status, 200);
+  assert.equal(evPost.status, 200);
+  const adFixtures = evAd.data.proposal.evaluationSummary?.fixtureResults || [];
+  const postFixtures = evPost.data.proposal.evaluationSummary?.fixtureResults || [];
+  assert.notEqual(adFixtures[0]?.fixtureId, postFixtures[0]?.fixtureId);
+  assert.notEqual(JSON.stringify(adFixtures), JSON.stringify(postFixtures));
+
+  const primaryProps = await api(`/learning/proposals?brandId=${brandId}`, { token });
+  assert.equal(
+    (primaryProps.data.proposals || []).some((p) => p.id === pOtherBrand.data.proposal.id),
+    false
+  );
+});

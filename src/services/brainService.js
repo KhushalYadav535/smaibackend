@@ -100,7 +100,11 @@ export async function getBrandContextPackage({ tenantId, businessId, brandId, pr
           version: activeStrategy.versions[0] || null,
         }
       : null,
-    researchPermissions,
+    researchPermissions:
+      researchPermissions ||
+      (await prisma.researchPermission.create({
+        data: { tenantId, businessId, brandId },
+      })),
     recentResearch,
   };
 }

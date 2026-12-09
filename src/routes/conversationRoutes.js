@@ -130,6 +130,7 @@ router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADM
       attachment_ids: z.array(z.string()).optional(),
       skip_clarification: z.boolean().optional(),
       allow_duplicate: z.boolean().optional(),
+      regenerate_reply: z.boolean().optional(),
     })
     .parse(req.body);
 
@@ -142,6 +143,7 @@ router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADM
     attachmentIds: input.attachment_ids || [],
     skipClarification: Boolean(input.skip_clarification),
     allowDuplicate: Boolean(input.allow_duplicate),
+    regenerateReply: Boolean(input.regenerate_reply),
     idempotencyKey,
     correlationId: req.correlationId,
   });

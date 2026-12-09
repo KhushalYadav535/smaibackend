@@ -73,6 +73,7 @@ router.post('/businesses', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req
     action: 'BUSINESS_CREATED',
     objectType: 'BUSINESS',
     objectId: business.id,
+    details: { name: business.name },
     correlationId: req.correlationId,
   });
 
@@ -222,6 +223,7 @@ router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPE
     action: 'BRAND_CREATED',
     objectType: 'BRAND',
     objectId: brand.id,
+    details: { name: brand.name },
     correlationId: req.correlationId,
   });
 

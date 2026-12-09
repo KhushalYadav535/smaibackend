@@ -48,8 +48,7 @@ const CampaignOutputSchema = z.object({
 
 function polishStrategicObjective(rawText, brandName, mode = 'strategy') {
   let clean = String(rawText || '')
-    .replace(/^TEST\d*\s*(?:objective|prompt|goal)?\s*:\s*/i, '')
-    .replace(/\bTEST\d+\b\s*/gi, '')
+    .replace(/^(?:TEST\d*\s+)?(?:objective|prompt|goal)\s*:\s*/i, '')
     .trim();
 
   if (mode === 'campaign') {
@@ -218,7 +217,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
 Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
-Write polished, measurable strategic "objectives" bullets — NEVER copy raw conversational user commands (such as "Create a marketing strategy focused on...") or test prefixes like "TEST5"/"TEST6" verbatim into objectives.
+Write polished, measurable strategic "objectives" bullets — rewrite raw imperative framing (such as "Create a marketing strategy focused on...") into concrete outcome-oriented goals, while ALWAYS preserving exact brand names, filenames, key messages, and identifiers verbatim (never strip tokens like "TEST9").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;

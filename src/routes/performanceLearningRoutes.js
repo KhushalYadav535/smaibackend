@@ -410,6 +410,9 @@ router.get('/learning/proposals', async (req, res) => {
   const proposals = [];
   for (const p of rawProposals) {
     if (p.brandId && !validBrands.has(p.brandId)) continue;
+    if (requestedBrandId && p.skill?.scope === 'BRAND' && p.skill?.brandId && p.skill.brandId !== requestedBrandId) {
+      continue;
+    }
     const dedupeKey = `${p.skillId}::${p.brandId || ''}::${p.status}::${p.title}`;
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);

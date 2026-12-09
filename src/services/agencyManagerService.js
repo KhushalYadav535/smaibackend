@@ -381,11 +381,13 @@ export async function handleAgencyConversationMessage(params) {
     messageText,
     idempotencyKey = null,
     allowDuplicate = false,
+    regenerateReply = false,
   } = params;
   const normalizedMsg = String(messageText || '').trim();
+  const bypassDedupe = allowDuplicate || regenerateReply;
   const dedupeKey = idempotencyKey
     ? `idem:${conversationId}:${idempotencyKey}`
-    : !allowDuplicate
+    : !bypassDedupe
     ? `msg:${conversationId}:${normalizedMsg}`
     : null;
 
@@ -428,11 +430,12 @@ async function executeHandleAgencyConversationMessage({
   attachmentIds = [],
   skipClarification = false,
   allowDuplicate = false,
+  regenerateReply = false,
   idempotencyKey = null,
   correlationId = null,
 }) {
   const trimmedMessage = String(messageText || '').trim();
-  if (!allowDuplicate && trimmedMessage) {
+  if (!allowDuplicate && !regenerateReply && trimmedMessage) {
     const recentUserMsg = await prisma.conversationMessage.findFirst({
       where: {
         tenantId,
@@ -638,14 +641,24 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     recentHistory: conversation.messages.slice(0, 4).reverse().map((m) => ({ role: m.role, content: m.content.slice(0, 200) })),
   });
 
-  const analysisRes = await generateStructured({
-    capability: 'classification',
-    systemPrompt,
-    userPrompt,
-    schema: IntentAnalysisSchema,
-    temperature: 0.1,
-    offlineFallback: () => heuristicIntentClassification(messageText, ctx, pendingClarification),
-  });
+  const analysisRes = regenerateReply
+    ? {
+        data: {
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          needsClarification: false,
+          clarificationQuestion: null,
+          extractedParams: {},
+        },
+      }
+    : await generateStructured({
+        capability: 'classification',
+        systemPrompt,
+        userPrompt,
+        schema: IntentAnalysisSchema,
+        temperature: 0.1,
+        offlineFallback: () => heuristicIntentClassification(messageText, ctx, pendingClarification),
+      });
 
   let analysis = analysisRes.data;
   if (skipClarification && analysis.needsClarification) {
@@ -654,6 +667,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
 
   // Deterministic publish-routing backstop so "publish ... approved launch post" never misroutes to CAMPAIGN or POST_GENERATION
   if (
+    !regenerateReply &&
     !pendingClarification &&
     /\b(publish|export\s+(?:ready\s+)?package|ready\s+to\s+publish|go\s+live|push\s+live)\b/i.test(messageText) &&
     !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|plan)\b/i.test(messageText)
@@ -673,7 +687,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     /\b(analyze\s+(?:our\s+)?performance|performance\s+(?:insights?|analysis|metrics|report)|top\s+performing\s+channel|\bctr\b|\bcpl\b|cost\s+per\s+lead|\bcpc\b|imported\s+metrics)\b/i.test(
       messageText
     );
-  if (!pendingClarification && asksHistoricalPerf && !hasExplicitSimWords) {
+  if (!regenerateReply && !pendingClarification && asksHistoricalPerf && !hasExplicitSimWords) {
     analysis = {
       ...analysis,
       intent: 'PERFORMANCE_ANALYSIS',
@@ -811,26 +825,59 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       excerpt: (d.extractedText || '').slice(0, 1200),
       facts: Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`) : [],
     }));
+    const latestAssistant = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER');
+    const recentBrandWorkflows = regenerateReply
+      ? await prisma.workflow.findMany({
+          where: { tenantId, brandId: conversation.brandId },
+          orderBy: { updatedAt: 'desc' },
+          select: { title: true, intent: true, status: true, nextAction: true },
+          take: 3,
+        })
+      : [];
     const enrichedUserPrompt =
-      attachedAssetsSummary.length > 0 || attachedDocsSummary.length > 0
+      attachedAssetsSummary.length > 0 || attachedDocsSummary.length > 0 || regenerateReply
         ? JSON.stringify({
             question: messageText,
-            attachedImages: attachedAssetsSummary,
-            attachedDocuments: attachedDocsSummary,
+            ...(attachedAssetsSummary.length ? { attachedImages: attachedAssetsSummary } : {}),
+            ...(attachedDocsSummary.length ? { attachedDocuments: attachedDocsSummary } : {}),
+            ...(regenerateReply
+              ? {
+                  retryInstruction:
+                    'Provide a fresh, distinct restatement or next-step recommendation without launching duplicate workflows.',
+                  previousReply: latestAssistant?.content?.slice(0, 600) || '',
+                  recentWorkflows: recentBrandWorkflows,
+                }
+              : {}),
           })
         : messageText;
 
     const textRes = await generateText({
       capability: 'default',
+      temperature: allowDuplicate || regenerateReply ? 0.65 : 0.35,
       systemPrompt: `You are the Agency Manager for brand "${ctx.brand.name}". Answer clearly, concisely, and helpfully for a business owner without marketing jargon. Always stay grounded in confirmed facts (${JSON.stringify(
         ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`)
-      )}). When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly in your answer instead of claiming you cannot view images. Never invent metrics or fake claims.`,
+      )}).${
+        regenerateReply
+          ? ' Write a fresh, varied response angle and actionable next-step guidance based on existing workflows and Brand Brain context without duplicating prior phrasing.'
+          : ''
+      } When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly in your answer instead of claiming you cannot view images. Never invent metrics or fake claims.`,
       userPrompt: enrichedUserPrompt,
       imageParts: assetImageParts,
       offlineFallback: () => {
+        if (regenerateReply) {
+          const wfSummary = recentBrandWorkflows[0]
+            ? ` Latest activity "${recentBrandWorkflows[0].title}" is ${recentBrandWorkflows[0].status}.`
+            : '';
+          return `Alternative summary for **${ctx.brand.name}** (${ctx.confirmedFacts.length} confirmed Brand Brain facts):${wfSummary} Next steps: review pending approvals in Agency Activities or refine deliverables directly in Strategy, Campaigns, or Content Studio.`;
+        }
         if (attachedAssetsSummary.length > 0) {
           const img = attachedAssetsSummary[0];
           return `For **${ctx.brand.name}**, looking at attached image **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'Visual creative asset is attached and ready for campaign/post use.'}`;
+        }
+        if (allowDuplicate && latestAssistant?.content) {
+          return `Fresh perspective for **${ctx.brand.name}**: with ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
+            ctx.activeStrategy ? ` and active strategy "${ctx.activeStrategy.title}"` : ''
+          }, focus your next step on approving queued deliverables or testing channel-specific variants.`;
         }
         return `For **${ctx.brand.name}**, I have ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
           ctx.activeStrategy ? ` and an active strategy ("${ctx.activeStrategy.title}")` : ''

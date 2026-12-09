@@ -253,7 +253,7 @@ router.get('/audit-logs', async (req, res) => {
   const logs = await prisma.auditLog.findMany({
     where: whereClause,
     orderBy: { createdAt: 'desc' },
-    take: 100,
+    take: scope === 'tenant' || !brandId ? 200 : 100,
   });
   res.json({ auditLogs: logs });
 });

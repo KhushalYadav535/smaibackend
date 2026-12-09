@@ -328,6 +328,34 @@ Inspect the actual image pixels carefully and return concrete JSON with:
  * Uses the Creative Agent + active creative_concept_generation skill to generate LLM art direction,
  * image-generation prompt, and an immutable SVG brand concept preview + AssetVariant thumbnail.
  */
+const escapeSvgText = (s) =>
+  String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+function wrapSvgLines(text, maxChars, maxLines) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
+  const lines = [];
+  let current = '';
+  for (const word of words) {
+    if (!current) {
+      current = word.length > maxChars ? word.slice(0, maxChars) : word;
+    } else if (`${current} ${word}`.length <= maxChars) {
+      current = `${current} ${word}`;
+    } else {
+      lines.push(current);
+      if (lines.length >= maxLines) break;
+      current = word.length > maxChars ? word.slice(0, maxChars) : word;
+    }
+  }
+  if (lines.length < maxLines && current) lines.push(current);
+  return lines.slice(0, maxLines);
+}
+
 export async function generateBrandVisualCardAsset({
   tenantId,
   businessId,
@@ -402,17 +430,16 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   const c = conceptRes.data;
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
-  const esc = (s) =>
-    String(s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  const safeHeadline = esc(c.cardHeadline);
-  const safeSubtext = esc(c.cardSubtext);
-  const safeBrand = esc(brand.name);
-  const safeCta = esc(c.ctaText || 'Learn More');
+  const headlineLines = wrapSvgLines(c.cardHeadline, 30, 2);
+  const subtextLines = wrapSvgLines(c.cardSubtext, 50, 2);
+  const safeHeadline = escapeSvgText(c.cardHeadline);
+  const safeSubtext = escapeSvgText(c.cardSubtext);
+  const safeHeadlineLine1 = escapeSvgText(headlineLines[0] || '');
+  const safeHeadlineLine2 = escapeSvgText(headlineLines[1] || '');
+  const safeSubtextLine1 = escapeSvgText(subtextLines[0] || '');
+  const safeSubtextLine2 = escapeSvgText(subtextLines[1] || '');
+  const safeBrand = escapeSvgText(brand.name);
+  const safeCta = escapeSvgText(c.ctaText || 'Learn More');
 
   const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
   <defs>
@@ -437,10 +464,10 @@ Generate concrete visual direction, an image-generation prompt, concise SVG card
   <rect x="905" y="421" width="114" height="12" rx="6" fill="#E2E8F0"/>
   <rect x="96" y="100" width="220" height="38" rx="19" fill="${accent}" opacity="0.14"/>
   <text x="206" y="125" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${safeBrand.slice(0, 24)}</text>
-  <text x="96" y="235" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadline.slice(0, 32)}</text>
-  <text x="96" y="292" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadline.slice(32, 64)}</text>
-  <text x="96" y="375" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtext.slice(0, 52)}</text>
-  <text x="96" y="410" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtext.slice(52, 104)}</text>
+  <text x="96" y="235" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadlineLine1}</text>
+  <text x="96" y="292" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700" fill="#0F172A">${safeHeadlineLine2}</text>
+  <text x="96" y="375" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine1}</text>
+  <text x="96" y="410" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine2}</text>
   <rect x="96" y="505" width="220" height="52" rx="12" fill="${accent}"/>
   <text x="206" y="538" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${safeCta.slice(0, 20)}</text>
   <text x="780" y="538" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
@@ -554,22 +581,21 @@ export async function readAssetFile({ assetId, tenantId }) {
       const meta = asset.aiMetadata || {};
       let svgText = typeof meta.svgContent === 'string' ? meta.svgContent : '';
       if (!svgText) {
-        const esc = (s) => String(s || '').replace(/[<>&"]/g, '');
-        const brandLabel = esc(meta.brandName || asset.brand?.name || 'Brand').slice(0, 22);
-        const head = esc(meta.headline || asset.originalFilename).slice(0, 76);
-        const sub = esc(meta.subtext || meta.visualDirection || 'AI Creative Concept').slice(0, 120);
+        const brandLabel = escapeSvgText(meta.brandName || asset.brand?.name || 'Brand').slice(0, 22);
+        const headLines = wrapSvgLines(meta.headline || asset.originalFilename, 34, 2);
+        const subLines = wrapSvgLines(meta.subtext || meta.visualDirection || 'AI Creative Concept', 56, 2);
         const accent = meta.accentColor || asset.brand?.visualGuidelines?.primaryColor || '#4F46E5';
-        const cta = esc(meta.ctaText || 'Learn More').slice(0, 20);
+        const cta = escapeSvgText(meta.ctaText || 'Learn More').slice(0, 20);
         svgText = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="675" viewBox="0 0 1200 675">
   <defs><linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#EEF2FF"/></linearGradient></defs>
   <rect width="1200" height="675" fill="url(#bg)"/>
   <rect x="56" y="56" width="1088" height="563" rx="28" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2"/>
   <rect x="96" y="100" width="180" height="36" rx="18" fill="${accent}" opacity="0.14"/>
   <text x="186" y="124" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${brandLabel}</text>
-  <text x="96" y="250" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${head.slice(0, 38)}</text>
-  <text x="96" y="312" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${head.slice(38, 76)}</text>
-  <text x="96" y="405" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${sub.slice(0, 62)}</text>
-  <text x="96" y="442" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${sub.slice(62, 120)}</text>
+  <text x="96" y="250" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${escapeSvgText(headLines[0] || '')}</text>
+  <text x="96" y="312" font-family="Inter, Arial, sans-serif" font-size="46" font-weight="700" fill="#0F172A">${escapeSvgText(headLines[1] || '')}</text>
+  <text x="96" y="405" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${escapeSvgText(subLines[0] || '')}</text>
+  <text x="96" y="442" font-family="Inter, Arial, sans-serif" font-size="24" fill="#475569">${escapeSvgText(subLines[1] || '')}</text>
   <rect x="96" y="510" width="220" height="52" rx="12" fill="${accent}"/>
   <text x="206" y="543" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${cta}</text>
   <text x="1088" y="543" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
