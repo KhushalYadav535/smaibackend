@@ -778,7 +778,7 @@ export async function deleteSkillProposal({ tenantId, proposalId, userId, correl
   });
   if (!proposal) throw new NotFoundError('Improvement proposal not found.');
 
-  await prisma.$transaction(async (tx) => {
+  const deletedCount = await prisma.$transaction(async (tx) => {
     await tx.approval.updateMany({
       where: {
         tenantId,
@@ -789,9 +789,13 @@ export async function deleteSkillProposal({ tenantId, proposalId, userId, correl
       data: { status: 'WITHDRAWN' },
     });
 
-    await tx.improvementProposal.delete({ where: { id: proposal.id } });
+    const deletedRes = await tx.improvementProposal.deleteMany({ where: { id: proposal.id, tenantId } });
 
-    if (proposal.candidateVersion && proposal.candidateVersion !== proposal.skill.activeVersionNumber) {
+    if (
+      deletedRes.count > 0 &&
+      proposal.candidateVersion &&
+      proposal.candidateVersion !== proposal.skill.activeVersionNumber
+    ) {
       await tx.skillVersion.deleteMany({
         where: {
           skillId: proposal.skillId,
@@ -800,19 +804,22 @@ export async function deleteSkillProposal({ tenantId, proposalId, userId, correl
         },
       });
     }
+    return deletedRes.count;
   });
 
-  await recordAudit({
-    tenantId,
-    businessId: proposal.businessId,
-    brandId: proposal.brandId,
-    actorId: userId,
-    action: 'LEARNING_PROPOSAL_DELETED',
-    objectType: 'IMPROVEMENT_PROPOSAL',
-    objectId: proposal.id,
-    objectVersion: proposal.candidateVersion,
-    correlationId,
-  });
+  if (deletedCount > 0) {
+    await recordAudit({
+      tenantId,
+      businessId: proposal.businessId,
+      brandId: proposal.brandId,
+      actorId: userId,
+      action: 'LEARNING_PROPOSAL_DELETED',
+      objectType: 'IMPROVEMENT_PROPOSAL',
+      objectId: proposal.id,
+      objectVersion: proposal.candidateVersion,
+      correlationId,
+    });
+  }
 
   return { deleted: true, proposalId: proposal.id };
 }

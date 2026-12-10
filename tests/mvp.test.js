@@ -32,6 +32,7 @@ import {
   saveUploadedCreativeAsset,
 } from '../src/services/assetService.js';
 import { validateFileSignature, signAssetUrl, verifyAssetSignature } from '../src/utils/crypto.js';
+import { createNotification } from '../src/services/auditService.js';
 
 let server;
 let baseUrl;
@@ -3292,4 +3293,119 @@ test('25. Run 13 regressions: Pick Asset SVG deduplication in brand gallery (S1/
   assert.equal(submitPost1.data.approval?.status, 'PENDING');
   const post1Check = await api(`/content/${post1Id}`, { token });
   assert.equal(post1Check.data.contentItem.status, 'IN_REVIEW');
+});
+
+test('26. Run 14 regressions: concurrent notification serialization (S1), ACTIVATED proposal delete + single audit (T8), word-boundary strategy title (Z9), and prose URL fact title (R12)', async () => {
+  const uniq = Date.now() + 1401;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run14 Owner',
+      email: `run14_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run14 Tenant ${uniq}`,
+      businessName: 'Run14 Main Biz',
+      brandName: 'TEST15 Brand Dec10',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // S1: Concurrent createNotification calls for same workflow produce a single notification
+  const wfUuid = '00000000-0000-4000-8000-000000001401';
+  await Promise.all([
+    createNotification({
+      tenantId,
+      businessId,
+      brandId,
+      type: 'WORKFLOW_COMPLETED',
+      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) — TEST15 Brand Dec10',
+      message: 'Simulation completed.',
+      linkPath: '/activities',
+      metadata: { workflowId: wfUuid },
+    }),
+    createNotification({
+      tenantId,
+      businessId,
+      brandId,
+      type: 'WORKFLOW_COMPLETED',
+      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) — TEST15 Brand Dec10',
+      message: 'Simulation completed.',
+      linkPath: '/activities',
+      metadata: { workflowId: wfUuid },
+    }),
+  ]);
+  const notifRes = await api('/notifications', { token });
+  assert.equal(notifRes.status, 200);
+  const simNotifs = (notifRes.data.notifications || []).filter((n) => n.metadata?.workflowId === wfUuid);
+  assert.equal(simNotifs.length, 1);
+
+  // T8 + S1 audit: ACTIVATED skill proposal can be deleted cleanly and concurrent delete emits at most one audit entry
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
+  const targetSkill = skillsRes.data.skills.find((s) => s.code === 'audience_segmentation') || skillsRes.data.skills[0];
+  assert.ok(targetSkill);
+  const propRes = await api('/learning/proposals', {
+    method: 'POST',
+    token,
+    body: { skillId: targetSkill.id, brandId, scope: 'BRAND' },
+  });
+  assert.equal(propRes.status, 201);
+  const proposalId = propRes.data.proposal.id;
+  const evalRes = await api(`/learning/proposals/${proposalId}/evaluate`, { method: 'POST', token });
+  assert.equal(evalRes.status, 200);
+  assert.equal(evalRes.data.proposal.status, 'READY_FOR_APPROVAL');
+  const approveRes = await api(`/learning/proposals/${proposalId}/approve`, { method: 'POST', token });
+  assert.equal(approveRes.status, 200);
+  assert.equal(approveRes.data.skill.activeVersionNumber, 2);
+
+  const [del1, del2] = await Promise.all([
+    api(`/learning/proposals/${proposalId}`, { method: 'DELETE', token }),
+    api(`/learning/proposals/${proposalId}`, { method: 'DELETE', token }),
+  ]);
+  assert.ok([del1.status, del2.status].includes(200));
+  const auditRes = await api(`/audit-logs?brandId=${brandId}`, { token });
+  const delLogs = (auditRes.data.auditLogs || []).filter(
+    (l) => l.action === 'LEARNING_PROPOSAL_DELETED' && l.objectId === proposalId
+  );
+  assert.equal(delLogs.length, 1);
+  const skillsAfterDel = await api(`/skills?brandId=${brandId}`, { token });
+  const updatedSkill = skillsAfterDel.data.skills.find((s) => s.code === targetSkill.code);
+  assert.equal(updatedSkill.activeVersionNumber, 2);
+
+  // Z9: Strategy title uses word boundary up to ~105 chars (never slices mid-word at 56 chars like "among tes")
+  const z9Strat = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      objective:
+        'Expand measurable TEST15 Brand Dec10 awareness among test users on LinkedIn and Instagram and drive trial adoption',
+    },
+  });
+  assert.equal(z9Strat.status, 202);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 350));
+    const act = await api(`/activities/${z9Strat.data.workflow.id}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(act.data?.activity?.status)) {
+      break;
+    }
+  }
+  const stratRes = await api(`/brands/${brandId}/strategies`, { token });
+  const z9Title = String(stratRes.data.strategies?.[0]?.title || '');
+  assert.ok(z9Title.length > 0);
+  assert.equal(/\bamong tes$/i.test(z9Title), false);
+  assert.equal(/\bclarity, a$/i.test(z9Title), false);
+
+  // R12: Statement extraction from prose avoids templated "Profile Insight 1" titles
+  const proseExtracted = await extractProposedFactsFromText({
+    text: 'Example Domain. This domain is for use in documentation examples without needing permission. Avoid use in operations.',
+    brandName: 'TEST15 Brand Dec10',
+    defaultScope: 'BRAND',
+  });
+  assert.ok(proseExtracted.facts.length >= 1);
+  assert.equal(proseExtracted.facts.some((f) => /^Profile Insight \d+$/i.test(f.title)), false);
 });

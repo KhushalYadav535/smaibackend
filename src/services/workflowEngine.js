@@ -643,7 +643,7 @@ export async function runWorkflow(workflowId, correlationId = null) {
         businessId: wf.businessId,
         brandId: wf.brandId,
         type: 'WORKFLOW_COMPLETED',
-        title: `Completed: ${wf.title}`,
+        title: `Completed: ${wf.title}${wf.brand?.name ? ` — ${wf.brand.name}` : ''}`,
         message: nextAction,
         linkPath: '/activities',
         metadata: { workflowId: wf.id },

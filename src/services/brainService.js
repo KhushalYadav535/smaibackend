@@ -315,11 +315,14 @@ export async function resolveFactConflict({ tenantId, factId, resolution, edited
 }
 
 function stripHtmlToText(html) {
-  return html
+  return String(html || '')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<\/(?:h[1-6]|p|div|li|tr|section|article|header|footer|blockquote)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
     .trim();
 }
 
@@ -382,8 +385,8 @@ function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
 
   const lines = rawText
     .split(/\r?\n|\.\s+/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 18)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 18 && !/^(?:learn more|more information\.?)$/i.test(l))
     .slice(0, 6);
 
   if (lines.length === 0 && rawText.trim().length >= 8) {
@@ -391,16 +394,23 @@ function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
   }
 
   return {
-    summary: `Extracted ${lines.length} candidate statements from supplied reference material.`,
+    summary: `Extracted ${lines.length} verbatim statement(s) from supplied reference material.`,
     facts: lines.map((line, idx) => {
       const category = classifyCategoryFromLabelAndText(line);
+      const titleWords = line
+        .replace(/[^A-Za-z0-9\s-]/g, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 5)
+        .join(' ');
       return {
         scopeType: defaultScope,
         category,
         key: `extracted_fact_${idx + 1}_${category.toLowerCase()}`,
-        title: `${category.charAt(0) + category.slice(1).toLowerCase()} Insight ${idx + 1}`,
+        title: titleWords || `Reference Fact ${idx + 1}`,
         value: line.slice(0, 350),
-        confidence: 0.72,
+        confidence: 0.78,
       };
     }),
   };

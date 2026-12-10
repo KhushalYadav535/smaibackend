@@ -267,13 +267,20 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
-Make the strategy "title" specific to the requested objective (do not reuse a generic title if a specific goal, segment, or timeframe is given).
+Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
-    const objectiveTitleHint = cleanObjectiveText.slice(0, 56);
+    const trimAtWordBoundary = (txt, maxLen = 105) => {
+      const clean = String(txt || '').replace(/\s+/g, ' ').trim();
+      if (clean.length <= maxLen) return clean;
+      const slice = clean.slice(0, maxLen);
+      const lastSpace = slice.lastIndexOf(' ');
+      return (lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice).trim();
+    };
+    const objectiveTitleHint = trimAtWordBoundary(cleanObjectiveText, 105);
     const attachedAssetLabels = (ctx.attachedAssets || [])
       .slice(0, 4)
       .map((a) => a.originalFilename || a.conceptTitle || a.visualDescription || a.altText)
@@ -308,7 +315,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       temperature: 0.3,
       offlineFallback: () => ({
         title: objectiveTitleHint
-          ? `${brand.name} — ${objectiveTitleHint}`
+          ? objectiveTitleHint.toLowerCase().includes(brand.name.toLowerCase())
+            ? objectiveTitleHint
+            : `${brand.name} — ${objectiveTitleHint}`
           : `${brand.name} Growth & Positioning Strategy`,
         executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${formattedObjective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
         objectives: [formattedObjective, 'Increase qualified audience engagement and pipeline conversion'],

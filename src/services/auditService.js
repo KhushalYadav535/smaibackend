@@ -37,6 +37,8 @@ export async function recordAudit({
   }
 }
 
+const pendingNotificationWrites = new Map();
+
 export async function createNotification({
   tenantId,
   userId = null,
@@ -48,42 +50,55 @@ export async function createNotification({
   linkPath = null,
   metadata = {},
 }) {
-  try {
-    // Deduplicate identical unread alerts so approval/workflow steps never produce duplicate bell items
-    const existing = await prisma.notification.findFirst({
-      where: {
-        tenantId,
-        brandId,
-        type,
-        title,
-        isRead: false,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (existing) {
-      return await prisma.notification.update({
-        where: { id: existing.id },
-        data: { message, linkPath, metadata },
+  const lockKey = `${tenantId}:${brandId || ''}:${type}:${title}`;
+  const previous = pendingNotificationWrites.get(lockKey) || Promise.resolve();
+  const run = previous.then(async () => {
+    try {
+      const wfId = metadata && typeof metadata === 'object' ? metadata.workflowId : null;
+      const candidates = await prisma.notification.findMany({
+        where: { tenantId, type, title },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
       });
-    }
+      const existing = candidates.find(
+        (n) =>
+          (wfId && n.metadata && typeof n.metadata === 'object' && n.metadata.workflowId === wfId) ||
+          (n.brandId === brandId && !n.isRead)
+      );
+      if (existing) {
+        return await prisma.notification.update({
+          where: { id: existing.id },
+          data: { message, linkPath, metadata },
+        });
+      }
 
-    return await prisma.notification.create({
-      data: {
-        tenantId,
-        userId,
-        businessId,
-        brandId,
-        type,
-        title,
-        message,
-        linkPath,
-        metadata,
-      },
-    });
-  } catch (err) {
-    console.error('Failed to create notification:', err?.message);
-    return null;
-  }
+      return await prisma.notification.create({
+        data: {
+          tenantId,
+          userId,
+          businessId,
+          brandId,
+          type,
+          title,
+          message,
+          linkPath,
+          metadata,
+        },
+      });
+    } catch (err) {
+      console.error('Failed to create notification:', err?.message);
+      return null;
+    }
+  });
+  pendingNotificationWrites.set(
+    lockKey,
+    run.finally(() => {
+      if (pendingNotificationWrites.get(lockKey) === run) {
+        pendingNotificationWrites.delete(lockKey);
+      }
+    })
+  );
+  return run;
 }
 
 export async function syncAndCleanupNotifications(tenantId) {
@@ -95,7 +110,7 @@ export async function syncAndCleanupNotifications(tenantId) {
         where: { tenantId },
         orderBy: { createdAt: 'desc' },
         select: { id: true, brandId: true, type: true, title: true, isRead: true, metadata: true },
-        take: 100,
+        take: 250,
       }),
     ]);
 
@@ -120,7 +135,8 @@ export async function syncAndCleanupNotifications(tenantId) {
         continue;
       }
 
-      const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}`;
+      const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
+      const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
       if (seenKeys.has(dedupeKey)) {
         deleteIds.push(n.id);
       } else {

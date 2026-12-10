@@ -205,7 +205,8 @@ router.get('/notifications', async (req, res) => {
 
   for (const n of rawNotifications) {
     if (n.brandId && !validBrands.has(n.brandId)) continue;
-    const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}::${n.isRead ? '1' : '0'}`;
+    const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
+    const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
     notifications.push(n);

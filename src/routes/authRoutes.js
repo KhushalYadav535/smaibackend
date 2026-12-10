@@ -253,7 +253,7 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       where: { tenantId },
       orderBy: { createdAt: 'desc' },
       select: { id: true, brandId: true, type: true, title: true, isRead: true, metadata: true },
-      take: 100,
+      take: 250,
     }),
   ]);
 
@@ -277,7 +277,8 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       deleteIds.push(n.id);
       continue;
     }
-    const dedupeKey = `${n.type}::${n.brandId || ''}::${n.title}`;
+    const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
+    const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
     if (seenKeys.has(dedupeKey)) {
       deleteIds.push(n.id);
       continue;
