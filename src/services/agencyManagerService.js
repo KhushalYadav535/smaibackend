@@ -44,7 +44,7 @@ const IntentAnalysisSchema = z.object({
       objective: z.string().nullable().optional(),
       topic: z.string().nullable().optional(),
       platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).nullable().optional(),
-      channel: z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']).nullable().optional(),
+      channel: z.enum(['META_ADS', 'INSTAGRAM_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']).nullable().optional(),
       budget: z.number().nullable().optional(),
       durationDays: z.number().nullable().optional(),
       horizonWeeks: z.number().int().min(1).max(8).nullable().optional(),
@@ -78,9 +78,10 @@ function extractAdParameters(messageText, preferredChannels = []) {
   else if (monthMatch) parsedDurationDays = Number(monthMatch[1]) * 30;
 
   const mentioned = [];
-  if (lower.includes('meta') || lower.includes('facebook') || lower.includes('instagram')) mentioned.push('META_ADS');
-  if (lower.includes('google')) mentioned.push('GOOGLE_ADS');
   if (lower.includes('linkedin')) mentioned.push('LINKEDIN_ADS');
+  if (lower.includes('instagram') || /\big\b/.test(lower)) mentioned.push('INSTAGRAM_ADS');
+  if (lower.includes('meta') || lower.includes('facebook') || /\bfb\b/.test(lower)) mentioned.push('META_ADS');
+  if (lower.includes('google')) mentioned.push('GOOGLE_ADS');
 
   let channel = null;
   if (mentioned.length >= 2 || lower.includes('multi-channel') || lower.includes('multichannel') || lower.includes('across channels')) {
@@ -115,7 +116,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     if (lower.includes('facebook') || lower.includes('fb')) platforms.push('FACEBOOK');
     if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
 
-    const { parsedBudget, parsedDurationDays, channel } = extractAdParameters(
+    const { parsedBudget, parsedDurationDays, channel, mentionedChannels } = extractAdParameters(
       messageText,
       ctx.brand.preferredChannels
     );
@@ -129,6 +130,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
         topic: messageText,
         platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
         channel: channel || 'MULTI_CHANNEL',
+        adChannels: mentionedChannels?.length >= 2 ? mentionedChannels : null,
         budget: parsedBudget || 1500,
         durationDays: parsedDurationDays || 30,
       },
@@ -183,7 +185,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     (lower.includes('ad') || isExplicitSimulation) &&
     (lower.includes('budget') || lower.includes('simulat') || lower.includes('spend') || /\$\s*\d+/.test(lower))
   ) {
-    const { parsedBudget, parsedDurationDays, channel } = extractAdParameters(
+    const { parsedBudget, parsedDurationDays, channel, mentionedChannels } = extractAdParameters(
       messageText,
       ctx.brand.preferredChannels
     );
@@ -210,6 +212,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
       extractedParams: {
         objective: messageText,
         channel: channel || 'MULTI_CHANNEL',
+        adChannels: mentionedChannels?.length >= 2 ? mentionedChannels : null,
         budget: parsedBudget || 1500,
         durationDays: parsedDurationDays || 30,
       },

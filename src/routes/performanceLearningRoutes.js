@@ -214,8 +214,8 @@ router.post('/ad-simulations', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async 
   const input = z
     .object({
       brandId: z.string().uuid(),
-      channel: z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']),
-      channels: z.array(z.enum(['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'])).optional(),
+      channel: z.enum(['META_ADS', 'INSTAGRAM_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS', 'MULTI_CHANNEL']),
+      channels: z.array(z.enum(['META_ADS', 'INSTAGRAM_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'])).optional(),
       objective: z.string().default('LEADS'),
       geography: z.string().default('North America / Global Tier-1'),
       audience: z.string().default('Target ICP'),

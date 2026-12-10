@@ -3065,7 +3065,7 @@ test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create 
   assert.equal(simsAfter.status, 200);
   const latestChatSim = simsAfter.data.simulations[0];
   const chatChannels = (latestChatSim?.scenarios?.channelBreakdown || []).map((c) => c.channel).sort();
-  assert.deepEqual(chatChannels, ['LINKEDIN_ADS', 'META_ADS']);
+  assert.deepEqual(chatChannels, ['INSTAGRAM_ADS', 'LINKEDIN_ADS']);
 
   // T4: Brand-prefixed objective prompt "TEST12 Brand Dec9: grow TEST12-only refill adoption" synthesizes cleanly
   const t4StratGen = await api(`/brands/${brandId}/strategies`, {
@@ -3089,4 +3089,125 @@ test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create 
   assert.ok(t4Obj0.length > 0);
   assert.ok(t4Obj0.includes('TEST12 Brand Dec9'));
   assert.equal(/^TEST12 Brand Dec9:/i.test(t4Obj0), false);
+});
+
+test('24. Run 12 regressions: SVG full subtext wrapping & dedup (S7/R10/S1), distinct Instagram Ads simulation (R7), and strategy objective synthesis (T4)', async () => {
+  const uniq = Date.now() + 1201;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run12 Owner',
+      email: `run12_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run12 Tenant ${uniq}`,
+      businessName: 'Run12 Main Biz',
+      brandName: 'TEST13 Brand Dec10',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  const patchBrand = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'Run 12 regression verification brand',
+      toneOfVoice: 'Crisp, sustainability-focused',
+      positioning: 'TEST13-only positioning for exhaustive end-to-end testing of SM Management on Dec 10.',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(patchBrand.status, 200);
+
+  // S7/R10 + S1: 3-line SVG subtext preserves full "on Dec 10." without clipping and dedups unlinked calls
+  const fullSubtext = 'TEST13-only positioning for exhaustive end-to-end testing of SM Management on Dec 10.';
+  const svg1 = await generateBrandVisualCardAsset({
+    tenantId,
+    businessId,
+    brandId,
+    headline: 'Sustainable practices with TEST13 Brand Dec10',
+    subtext: fullSubtext,
+    userId,
+  });
+  assert.ok(svg1.id);
+  const svgText = String(svg1.aiMetadata?.svgContent || '');
+  assert.ok(svgText.includes('Dec 10.'), `Expected full subtext in SVG, got: ${svg1.aiMetadata?.subtext}`);
+  assert.equal(String(svg1.aiMetadata?.subtext || '').includes('...'), false);
+
+  const svgDup = await generateBrandVisualCardAsset({
+    tenantId,
+    businessId,
+    brandId,
+    headline: 'Sustainable practices with TEST13 Brand Dec10!',
+    subtext: fullSubtext,
+    userId,
+  });
+  assert.equal(svgDup.id, svg1.id);
+
+  // R7: LinkedIn + Instagram 2-channel and single-channel Instagram Ads model INSTAGRAM_ADS distinctly
+  const igSingle = await api('/ad-simulations', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      channel: 'INSTAGRAM_ADS',
+      durationDays: 30,
+      totalBudget: 1500,
+    },
+  });
+  assert.equal(igSingle.status, 201);
+  assert.equal(igSingle.data.simulation.scenarios?.displayChannel, 'INSTAGRAM_ADS');
+  assert.deepEqual(
+    (igSingle.data.simulation.scenarios?.channelBreakdown || []).map((c) => c.channel),
+    ['INSTAGRAM_ADS']
+  );
+
+  const liIg2Ch = await api('/ad-simulations', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      channel: 'MULTI_CHANNEL',
+      channels: ['LINKEDIN_ADS', 'INSTAGRAM_ADS'],
+      durationDays: 30,
+      totalBudget: 2500,
+    },
+  });
+  assert.equal(liIg2Ch.status, 201);
+  const twoChBreakdown = liIg2Ch.data.simulation.scenarios?.channelBreakdown || [];
+  assert.deepEqual(twoChBreakdown.map((c) => c.channel).sort(), ['INSTAGRAM_ADS', 'LINKEDIN_ADS']);
+  const igSlice = twoChBreakdown.find((c) => c.channel === 'INSTAGRAM_ADS');
+  assert.equal(igSlice?.channelLabel, 'Instagram Ads');
+  const igSnap = (liIg2Ch.data.simulation.benchmarkSnapshot || []).find((b) => b.channel === 'INSTAGRAM_ADS');
+  assert.ok(igSnap);
+
+  // T4: Long strategy prompt with attachment names/key message synthesizes cleanly without verbatim echo in objectives[0]
+  const longObjectivePrompt =
+    'Create a marketing strategy for TEST13 Brand Dec10 to drive awareness using the attached TEST13-upload-Dec10.txt and key message "TEST13-ONLY: refill, reuse, repeat (never sold)."';
+  const stratRes = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: { generateWithAi: true, objective: longObjectivePrompt },
+  });
+  assert.equal(stratRes.status, 202);
+  let stratStatus = 'UNKNOWN';
+  for (let i = 0; i < 120; i += 1) {
+    await new Promise((r) => setTimeout(r, 500));
+    const check = await api(`/activities/${stratRes.data.workflow.id}`, { token });
+    stratStatus = check.data?.activity?.status || stratStatus;
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(stratStatus)) {
+      break;
+    }
+  }
+  assert.ok(['COMPLETED', 'WAITING_FOR_USER'].includes(stratStatus), `Unexpected strategy workflow status: ${stratStatus}`);
+  const stratList = await api(`/brands/${brandId}/strategies`, { token });
+  const obj0 = String(stratList.data.strategies?.[0]?.versions?.[0]?.objectives?.[0] || '');
+  assert.ok(obj0.length > 0);
+  assert.equal(obj0.toLowerCase().includes('test13-upload-dec10.txt'), false);
+  assert.equal(/\(never\s+sold\)/i.test(obj0), false);
 });

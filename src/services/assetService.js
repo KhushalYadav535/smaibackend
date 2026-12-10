@@ -487,6 +487,31 @@ function sanitizeCardHeadline(candidateHeadline, rawTopicHeadline, fallbackName)
   return wrapSvgLines(sourceText, 32, 3).join(' ').trim() || String(fallbackName || 'Brand Concept');
 }
 
+function sanitizeCardSubtext(candidateSubtext, rawContextSubtext) {
+  const cleanedCandidate = String(candidateSubtext || '').replace(/(?:\.\.\.|…)+\s*$/g, '').trim();
+  const normalizedContext = String(rawContextSubtext || '')
+    .replace(/(?:\.\.\.|…)+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const looksTruncated =
+    /(?:\.\.\.|…)\s*$/.test(String(candidateSubtext || '')) ||
+    (normalizedContext &&
+      cleanedCandidate.length < normalizedContext.length &&
+      normalizedContext.toLowerCase().startsWith(cleanedCandidate.toLowerCase()) &&
+      /[a-z0-9]/i.test(normalizedContext.charAt(cleanedCandidate.length)));
+
+  const sourceText = !cleanedCandidate || looksTruncated ? normalizedContext || cleanedCandidate : cleanedCandidate;
+  return wrapSvgLines(sourceText, 54, 3).join(' ').trim();
+}
+
+function normalizeConceptMatchKey(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export async function generateBrandVisualCardAsset({
   tenantId,
   businessId,
@@ -499,6 +524,7 @@ export async function generateBrandVisualCardAsset({
   correlationId = null,
 }) {
   const normalizedHeadline = String(headline || '').trim();
+  const headlineMatchKey = normalizeConceptMatchKey(normalizedHeadline);
   const existingConceptForItem = contentItemId
     ? await prisma.creativeAsset.findFirst({
         where: { tenantId, brandId, contentItemId, source: 'AI_GENERATED', mimeType: 'image/svg+xml' },
@@ -507,22 +533,24 @@ export async function generateBrandVisualCardAsset({
       })
     : null;
 
-  if (existingConceptForItem && String(existingConceptForItem.aiMetadata?.rawHeadline || '').trim() === normalizedHeadline) {
+  if (
+    existingConceptForItem &&
+    normalizeConceptMatchKey(existingConceptForItem.aiMetadata?.rawHeadline || existingConceptForItem.aiMetadata?.headline || '') === headlineMatchKey
+  ) {
     return serializeAsset(existingConceptForItem);
   }
 
-  if (!contentItemId && normalizedHeadline) {
+  if (!contentItemId && headlineMatchKey) {
     const brandConcepts = await prisma.creativeAsset.findMany({
       where: { tenantId, brandId, source: 'AI_GENERATED', mimeType: 'image/svg+xml' },
       include: { variants: true },
       orderBy: { createdAt: 'desc' },
-      take: 25,
+      take: 40,
     });
-    const matchedByHeadline = brandConcepts.find(
-      (a) =>
-        String(a.aiMetadata?.rawHeadline || a.aiMetadata?.headline || '').trim().toLowerCase() ===
-        normalizedHeadline.toLowerCase()
-    );
+    const matchedByHeadline = brandConcepts.find((a) => {
+      const candidateKey = normalizeConceptMatchKey(a.aiMetadata?.rawHeadline || a.aiMetadata?.headline || '');
+      return candidateKey && (candidateKey === headlineMatchKey || candidateKey.startsWith(headlineMatchKey) || headlineMatchKey.startsWith(candidateKey));
+    });
     if (matchedByHeadline) {
       return serializeAsset(matchedByHeadline);
     }
@@ -534,18 +562,20 @@ export async function generateBrandVisualCardAsset({
   ]);
   if (!brand) throw new NotFoundError('Brand not found.');
 
+  const resolvedContextSubtext = String(subtext || brand.positioning || brand.description || '').trim();
+
   const conceptRes = await generateStructured({
     capability: 'content',
     systemPrompt: `You are the Creative Agent for "${brand.name}".
 ${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
 Generate concrete visual direction, an image-generation prompt, complete SVG card headline/subtext, CTA text, and accessible alt text.
-STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 characters without EVER truncating mid-word or ending with "..." / "…". Return JSON only.`,
+STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concise complete sentences up to 150 chars) using ONLY complete words that NEVER truncate mid-word or end with "..." / "…". Return JSON only.`,
     userPrompt: JSON.stringify({
       brandName: brand.name,
       toneOfVoice: brand.toneOfVoice,
       visualGuidelines: brand.visualGuidelines,
       topicHeadline: headline,
-      contextSubtext: subtext || brand.positioning || brand.description,
+      contextSubtext: resolvedContextSubtext,
     }),
     schema: CreativeConceptSchema,
     temperature: 0.45,
@@ -553,7 +583,7 @@ STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 
       visualDirection: `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent and crisp slate typography.`,
       imagePrompt: `Minimalist sunlit product & editorial brand visual for ${brand.name} highlighting "${String(headline).slice(0, 60)}"`,
       cardHeadline: sanitizeCardHeadline(headline, headline, brand.name),
-      cardSubtext: wrapSvgLines(subtext || brand.positioning || '', 50, 2).join(' ') || String(subtext || brand.positioning || '').slice(0, 100),
+      cardSubtext: sanitizeCardSubtext('', resolvedContextSubtext),
       ctaText: 'Learn More',
       altText: `${brand.name} concept graphic: ${String(headline).slice(0, 60)}`,
     }),
@@ -561,20 +591,23 @@ STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 
 
   const c = conceptRes.data;
   const resolvedHeadline = sanitizeCardHeadline(c.cardHeadline, normalizedHeadline, brand.name);
+  const resolvedSubtext = sanitizeCardSubtext(c.cardSubtext, resolvedContextSubtext);
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
   const headlineLines = wrapSvgLines(resolvedHeadline, 32, 3);
-  const subtextLines = wrapSvgLines(c.cardSubtext, 50, 2);
+  const subtextLines = wrapSvgLines(resolvedSubtext, 54, 3);
   const safeHeadline = escapeSvgText(resolvedHeadline);
-  const safeSubtext = escapeSvgText(c.cardSubtext);
+  const safeSubtext = escapeSvgText(resolvedSubtext);
   const safeHeadlineLine1 = escapeSvgText(headlineLines[0] || '');
   const safeHeadlineLine2 = escapeSvgText(headlineLines[1] || '');
   const safeHeadlineLine3 = escapeSvgText(headlineLines[2] || '');
-  const headlineFontSize = headlineLines.length >= 3 ? 34 : 42;
-  const headlineY1 = headlineLines.length >= 3 ? 215 : 235;
-  const headlineY2 = headlineLines.length >= 3 ? 262 : 292;
+  const headlineFontSize = headlineLines.length >= 3 ? 32 : headlineLines.length === 2 ? 38 : 42;
+  const headlineY1 = headlineLines.length >= 3 ? 205 : headlineLines.length === 2 ? 220 : 235;
+  const headlineY2 = headlineLines.length >= 3 ? 248 : 272;
   const safeSubtextLine1 = escapeSvgText(subtextLines[0] || '');
   const safeSubtextLine2 = escapeSvgText(subtextLines[1] || '');
+  const safeSubtextLine3 = escapeSvgText(subtextLines[2] || '');
+  const subY1 = headlineLines.length >= 3 ? 348 : headlineLines.length === 2 ? 335 : 302;
   const safeBrand = escapeSvgText(brand.name);
   const safeCta = escapeSvgText(c.ctaText || 'Learn More');
 
@@ -602,10 +635,11 @@ STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 
   <rect x="96" y="100" width="220" height="38" rx="19" fill="${accent}" opacity="0.14"/>
   <text x="206" y="125" font-family="Inter, Arial, sans-serif" font-size="16" font-weight="700" fill="${accent}" text-anchor="middle">${safeBrand.slice(0, 24)}</text>
   <text x="96" y="${headlineY1}" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine1}</text>
-  <text x="96" y="${headlineY2}" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine2}</text>
-  ${safeHeadlineLine3 ? `<text x="96" y="309" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine3}</text>` : ''}
-  <text x="96" y="375" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine1}</text>
-  <text x="96" y="410" font-family="Inter, Arial, sans-serif" font-size="22" fill="#475569">${safeSubtextLine2}</text>
+  ${safeHeadlineLine2 ? `<text x="96" y="${headlineY2}" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine2}</text>` : ''}
+  ${safeHeadlineLine3 ? `<text x="96" y="291" font-family="Inter, Arial, sans-serif" font-size="${headlineFontSize}" font-weight="700" fill="#0F172A">${safeHeadlineLine3}</text>` : ''}
+  ${safeSubtextLine1 ? `<text x="96" y="${subY1}" font-family="Inter, Arial, sans-serif" font-size="20" fill="#475569">${safeSubtextLine1}</text>` : ''}
+  ${safeSubtextLine2 ? `<text x="96" y="${subY1 + 30}" font-family="Inter, Arial, sans-serif" font-size="20" fill="#475569">${safeSubtextLine2}</text>` : ''}
+  ${safeSubtextLine3 ? `<text x="96" y="${subY1 + 60}" font-family="Inter, Arial, sans-serif" font-size="20" fill="#475569">${safeSubtextLine3}</text>` : ''}
   <rect x="96" y="505" width="220" height="52" rx="12" fill="${accent}"/>
   <text x="206" y="538" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${safeCta.slice(0, 20)}</text>
   <text x="780" y="538" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
@@ -619,7 +653,7 @@ STRICT RULE: Write "cardHeadline" using ONLY complete words that fit within ~90 
     visualDirection: c.visualDirection,
     imagePrompt: c.imagePrompt,
     altText: c.altText,
-    captionSuggestion: c.cardSubtext || c.visualDirection,
+    captionSuggestion: resolvedSubtext || c.visualDirection,
     rawHeadline: normalizedHeadline,
     headline: safeHeadline,
     subtext: safeSubtext,

@@ -39,6 +39,27 @@ export function calculateChannelScenario({ budget, cpm, ctr, cvr, avgFrequency =
   };
 }
 
+const SUPPORTED_AD_CHANNELS = ['META_ADS', 'INSTAGRAM_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'];
+
+function toPrismaAdChannel(ch) {
+  return ch === 'INSTAGRAM_ADS' ? 'META_ADS' : ch;
+}
+
+function formatAdChannelLabel(ch) {
+  switch (ch) {
+    case 'INSTAGRAM_ADS':
+      return 'Instagram Ads';
+    case 'LINKEDIN_ADS':
+      return 'LinkedIn Ads';
+    case 'GOOGLE_ADS':
+      return 'Google Ads';
+    case 'META_ADS':
+      return 'Meta Ads';
+    default:
+      return String(ch || 'MULTI_CHANNEL').replace(/_/g, ' ');
+  }
+}
+
 export async function runAdSimulation({
   tenantId,
   businessId,
@@ -65,7 +86,7 @@ export async function runAdSimulation({
 
   const dailyBudget = Number((totalBudget / durationDays).toFixed(2));
   const requestedList = Array.isArray(channels)
-    ? Array.from(new Set(channels.filter((c) => ['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'].includes(c))))
+    ? Array.from(new Set(channels.filter((c) => SUPPORTED_AD_CHANNELS.includes(c))))
     : [];
   const targetChannels =
     requestedList.length > 0
@@ -74,9 +95,10 @@ export async function runAdSimulation({
       ? ['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS']
       : [channel];
 
-  // Fetch matching benchmarks
+  // Fetch matching benchmarks (Instagram Ads placement calibrates from META_ADS benchmark reference)
+  const dbLookupChannels = Array.from(new Set(targetChannels.map(toPrismaAdChannel)));
   const allBenchmarks = await prisma.benchmarkReference.findMany({
-    where: { channel: { in: targetChannels } },
+    where: { channel: { in: dbLookupChannels } },
   });
 
   const channelBreakdowns = [];
@@ -85,8 +107,8 @@ export async function runAdSimulation({
   // Allocation weights: preserve default 3-channel split or normalize proportionally across requested subset
   const baseWeightMap =
     objective === 'LEADS'
-      ? { LINKEDIN_ADS: 0.4, GOOGLE_ADS: 0.35, META_ADS: 0.25 }
-      : { META_ADS: 0.45, GOOGLE_ADS: 0.3, LINKEDIN_ADS: 0.25 };
+      ? { LINKEDIN_ADS: 0.4, GOOGLE_ADS: 0.35, META_ADS: 0.25, INSTAGRAM_ADS: 0.25 }
+      : { META_ADS: 0.45, INSTAGRAM_ADS: 0.45, GOOGLE_ADS: 0.3, LINKEDIN_ADS: 0.25 };
   const rawWeightSum = targetChannels.reduce((acc, ch) => acc + (baseWeightMap[ch] || 1 / targetChannels.length), 0);
   const allocationWeights = Object.fromEntries(
     targetChannels.map((ch) => [
@@ -98,25 +120,31 @@ export async function runAdSimulation({
   );
 
   for (const ch of targetChannels) {
+    const lookupCh = toPrismaAdChannel(ch);
     const matched =
-      allBenchmarks.find((b) => b.channel === ch && b.objective === objective) ||
-      allBenchmarks.find((b) => b.channel === ch) ||
+      allBenchmarks.find((b) => b.channel === lookupCh && b.objective === objective) ||
+      allBenchmarks.find((b) => b.channel === lookupCh) ||
       null;
+
+    const isInstagramPlacement = ch === 'INSTAGRAM_ADS';
+    const cpmScale = isInstagramPlacement ? 1.06 : 1.0;
+    const ctrScale = isInstagramPlacement ? 0.92 : 1.0;
+    const cvrScale = isInstagramPlacement ? 0.9 : 1.0;
 
     const chBudget = Number((totalBudget * (allocationWeights[ch] || 1 / targetChannels.length)).toFixed(2));
     const useCustom = customAssumptions && (customAssumptions.cpm || customAssumptions.ctr || customAssumptions.cvr);
 
-    const cpmBase = Number(customAssumptions?.cpm || matched?.cpmBase || 15);
-    const ctrBase = Number(customAssumptions?.ctr || matched?.ctrBase || 0.012);
-    const cvrBase = Number(customAssumptions?.cvr || matched?.cvrBase || 0.04);
+    const cpmBase = Number(customAssumptions?.cpm || (matched?.cpmBase || 15) * cpmScale);
+    const ctrBase = Number(customAssumptions?.ctr || (matched?.ctrBase || 0.012) * ctrScale);
+    const cvrBase = Number(customAssumptions?.cvr || (matched?.cvrBase || 0.04) * cvrScale);
     const freq = customAssumptions?.avgFrequency ?? matched?.avgFrequency ?? null;
 
     // Conservative (Low outcome: higher CPM, lower CTR/CVR), Base, Optimistic (High outcome: lower CPM, higher CTR/CVR)
     const lowScenario = calculateChannelScenario({
       budget: chBudget,
-      cpm: matched && !useCustom ? matched.cpmHigh : cpmBase * 1.35,
-      ctr: matched && !useCustom ? matched.ctrLow : ctrBase * 0.7,
-      cvr: matched && !useCustom ? matched.cvrLow : cvrBase * 0.65,
+      cpm: matched && !useCustom ? matched.cpmHigh * cpmScale : cpmBase * 1.35,
+      ctr: matched && !useCustom ? matched.ctrLow * ctrScale : ctrBase * 0.7,
+      cvr: matched && !useCustom ? matched.cvrLow * cvrScale : cvrBase * 0.65,
       avgFrequency: freq,
     });
 
@@ -130,23 +158,33 @@ export async function runAdSimulation({
 
     const highScenario = calculateChannelScenario({
       budget: chBudget,
-      cpm: matched && !useCustom ? matched.cpmLow : cpmBase * 0.75,
-      ctr: matched && !useCustom ? matched.ctrHigh : ctrBase * 1.35,
-      cvr: matched && !useCustom ? matched.cvrHigh : cvrBase * 1.4,
+      cpm: matched && !useCustom ? matched.cpmLow * cpmScale : cpmBase * 0.75,
+      ctr: matched && !useCustom ? matched.ctrHigh * ctrScale : ctrBase * 1.35,
+      cvr: matched && !useCustom ? matched.cvrHigh * cvrScale : cvrBase * 1.4,
       avgFrequency: freq,
     });
 
     benchmarkSnapshots.push({
       channel: ch,
+      channelLabel: formatAdChannelLabel(ch),
       sourceType: useCustom ? 'USER_ILLUSTRATIVE_ASSUMPTIONS' : matched ? 'BENCHMARK_REFERENCE' : 'ILLUSTRATIVE_FALLBACK',
-      sourceName: useCustom ? 'User-supplied custom assumptions' : matched?.sourceName || 'Illustrative baseline',
+      sourceName: useCustom
+        ? 'User-supplied custom assumptions'
+        : matched?.sourceName
+        ? isInstagramPlacement
+          ? `${matched.sourceName} (Instagram placement)`
+          : matched.sourceName
+        : 'Illustrative baseline',
       sourceUrl: matched?.sourceUrl || null,
       observedDate: matched?.observedDate || new Date().toISOString(),
-      applicabilityNotes: matched?.applicabilityNotes || 'No exact benchmark matched; illustrative editable assumptions used.',
+      applicabilityNotes: isInstagramPlacement
+        ? 'Calibrated from META_ADS benchmark reference for Instagram Feed/Stories/Reels placement dynamics.'
+        : matched?.applicabilityNotes || 'No exact benchmark matched; illustrative editable assumptions used.',
     });
 
     channelBreakdowns.push({
       channel: ch,
+      channelLabel: formatAdChannelLabel(ch),
       recommendedAllocationPct: Math.round((allocationWeights[ch] || 1) * 100),
       allocatedBudget: chBudget,
       low: lowScenario,
@@ -174,6 +212,8 @@ export async function runAdSimulation({
   };
 
   const scenarios = {
+    displayChannel: channel,
+    requestedChannels: targetChannels,
     low: aggregateScenario('low'),
     base: aggregateScenario('base'),
     high: aggregateScenario('high'),
@@ -192,7 +232,7 @@ export async function runAdSimulation({
       tenantId,
       businessId,
       brandId,
-      channel,
+      channel: toPrismaAdChannel(channel),
       objective,
       geography,
       audience,
@@ -202,6 +242,8 @@ export async function runAdSimulation({
       currency,
       offerContext,
       assumptions: {
+        requestedChannel: channel,
+        requestedChannels: targetChannels,
         customAssumptions: customAssumptions || null,
         formulas: {
           impressions: '(budget / CPM) * 1000',
@@ -230,7 +272,7 @@ export async function runAdSimulation({
         tenantId,
         simulationId: sim.id,
         tier: tier.toUpperCase(),
-        channel: ch.channel,
+        channel: toPrismaAdChannel(ch.channel),
         allocatedBudget: ch.allocatedBudget,
         cpm: s.cpm,
         ctrPct: s.ctrPct,

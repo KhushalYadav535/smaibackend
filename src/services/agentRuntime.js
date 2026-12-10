@@ -71,30 +71,43 @@ function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferr
   }
 
   if (mode === 'strategy') {
-    // Strip trailing tagline/key-message instructions or parenthetical test annotations so Objectives bullets synthesize cleanly instead of restating prompts verbatim (T4)
+    // Strip trailing tagline/key-message instructions, attached filenames, or parenthetical test annotations so Objectives bullets synthesize cleanly instead of restating prompts verbatim (T4)
     const strippedMeta = clean
-      .replace(/\s+(?:using|with|highlighting|featuring)\s+(?:the\s+)?(?:exact\s+)?(?:key\s*message|tagline|slogan)\b[\s\S]*$/i, '')
+      .replace(new RegExp(`^${escapedBrand}(?:\\s*,?\\s*(?:focusing\\s+on|aiming\\s+to|designed\\s+to|to)|\\s+around)?\\s+`, 'i'), '')
+      .replace(/\s+(?:using|with|highlighting|featuring|referencing|from)\s+(?:the\s+)?(?:attached\b|exact\s+)?(?:key\s*message|tagline|slogan|file|document|brief|image)\b[\s\S]*$/i, '')
+      .replace(/\s*\S+\.(?:txt|png|jpe?g|webp|pdf)\b[\s\S]*$/i, '')
       .replace(/\s*\((?:never\s+sold|test[-\s]?only|for\s+testing[^)]*)\)/gi, '')
       .replace(/\s{2,}/g, ' ')
       .trim();
     const coreClause = strippedMeta || clean;
     const channelList = (preferredChannels?.length ? preferredChannels : ['LINKEDIN', 'INSTAGRAM']).join(' and ');
-    if (/\b(?:grow|build|increase|drive)\s+awareness\b/i.test(coreClause)) {
+    if (/\b(?:grow|build|increase|drive)\s+(?:brand\s+)?awareness\b/i.test(coreClause)) {
       const subject = coreClause
-        .replace(/^(?:grow|build|increase|drive)\s+awareness\s+(?:of|for|about|around)?\s*/i, '')
+        .replace(/^(?:(?:to\s+)?(?:grow|build|increase|drive)\s+(?:brand\s+)?awareness\s+(?:of|for|about|around)?\s*)/i, '')
         .trim();
-      const targetSubject = subject && !subject.toLowerCase().includes(brandName.toLowerCase()) ? `${brandName} ${subject}` : subject || brandName;
+      const safeBrandName = String(brandName || '').trim() || 'Brand';
+      const targetSubject =
+        subject && subject.length <= 95
+          ? subject.toLowerCase().includes(safeBrandName.toLowerCase())
+            ? subject
+            : `${safeBrandName} ${subject}`
+          : safeBrandName;
       return `Build sustained brand awareness and product visibility for ${targetSubject} across ${channelList}`;
     }
     if (/\b(?:qualif(?:ied)?\s+leads?|lead\s+gen|signups?|pipeline|conversions?)\b/i.test(coreClause)) {
       const hasBrand = coreClause.toLowerCase().includes(brandName.toLowerCase());
       return `Increase qualified demand, conversions, and pipeline contribution${hasBrand ? '' : ` for ${brandName}`} via ${channelList}`;
     }
-    const verbMatch = coreClause.match(/^(?:grow|increase|expand|boost|drive|promote|accelerate|establish)\s+(.+)$/i);
+    const verbMatch = coreClause.match(/^(?:to\s+)?(?:grow|increase|expand|boost|drive|promote|accelerate|establish)\s+(.+)$/i);
     if (verbMatch && verbMatch[1]) {
       const topicRest = verbMatch[1].trim();
       const mentionsBrand = topicRest.toLowerCase().includes(brandName.toLowerCase());
       return `Expand measurable ${topicRest} and qualified engagement${mentionsBrand ? '' : ` for ${brandName}`} across ${channelList}`;
+    }
+    if (coreClause.split(/\s+/).length >= 12) {
+      const idTokens = Array.from(new Set(coreClause.match(/\b[A-Z]{2,}\d+(?:-[A-Z0-9]+)+\b/g) || []));
+      const tokenNote = idTokens.length ? ` featuring ${idTokens.join(', ')}` : '';
+      return `Drive measurable audience growth, positioning clarity, and qualified demand for ${brandName}${tokenNote} across ${channelList}`;
     }
     const baseClean = `${coreClause.charAt(0).toUpperCase()}${coreClause.slice(1)}`;
     const hasBrand = baseClean.toLowerCase().includes(brandName.toLowerCase());
@@ -344,6 +357,25 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         .filter((w) => w.length >= 3)
     );
     const escapedBrandRx = String(brand.name || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rawPromptNormWords = rawTaskObjNorm
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    const hasContiguousPromptSlice = (txt) => {
+      if (rawPromptNormWords.length < 5) return false;
+      const candWords = String(txt || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter(Boolean);
+      if (candWords.length < 5) return false;
+      const joinedCand = ` ${candWords.join(' ')} `;
+      for (let i = 0; i <= rawPromptNormWords.length - 5; i += 1) {
+        const phrase = ` ${rawPromptNormWords.slice(i, i + 5).join(' ')} `;
+        if (joinedCand.includes(phrase)) return true;
+      }
+      return false;
+    };
     const hasHighPromptOverlap = (txt) => {
       if (!txt || rawPromptTokens.size === 0) return false;
       const candTokens = String(txt)
@@ -354,7 +386,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       if (candTokens.length === 0) return false;
       const matches = candTokens.filter((w) => rawPromptTokens.has(w)).length;
       return (
-        matches / Math.max(candTokens.length, rawPromptTokens.size) >= 0.58 ||
+        matches / candTokens.length >= 0.58 ||
+        hasContiguousPromptSlice(txt) ||
         /(?:using|with)\s+(?:the\s+)?key\s+message|\(never\s+sold\)/i.test(txt)
       );
     };
@@ -367,7 +400,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       .map((obj, idx) => {
         const str = String(obj || '').trim();
         if (!str || str.toLowerCase() === rawTaskObjNorm || hasPromptWrapper(str) || (idx === 0 && hasHighPromptOverlap(str))) {
-          return polishStrategicObjective(str || task.objective, brand.name, 'strategy', brand.preferredChannels);
+          return formattedObjective;
         }
         return str;
       })
