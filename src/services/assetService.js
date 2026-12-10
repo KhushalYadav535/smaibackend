@@ -446,7 +446,7 @@ const escapeSvgText = (s) =>
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 
-function wrapSvgLines(text, maxChars, maxLines) {
+export function wrapSvgLines(text, maxChars, maxLines) {
   const cleanText = String(text || '')
     .replace(/(?:\.\.\.|…)+$/g, '')
     .trim();
@@ -454,18 +454,45 @@ function wrapSvgLines(text, maxChars, maxLines) {
   if (words.length === 0) return [];
   const lines = [];
   let current = '';
+  let overflow = false;
   for (const word of words) {
+    const safeWord = word.length > maxChars ? word.slice(0, maxChars) : word;
     if (!current) {
-      current = word.length > maxChars ? word.slice(0, maxChars) : word;
-    } else if (`${current} ${word}`.length <= maxChars) {
-      current = `${current} ${word}`;
+      current = safeWord;
+    } else if (`${current} ${safeWord}`.length <= maxChars) {
+      current = `${current} ${safeWord}`;
     } else {
       lines.push(current);
-      if (lines.length >= maxLines) break;
-      current = word.length > maxChars ? word.slice(0, maxChars) : word;
+      if (lines.length >= maxLines) {
+        overflow = true;
+        current = '';
+        break;
+      }
+      current = safeWord;
     }
   }
-  if (lines.length < maxLines && current) lines.push(current);
+  if (current) {
+    if (lines.length < maxLines) {
+      lines.push(current);
+    } else {
+      overflow = true;
+    }
+  }
+  if (overflow && lines.length > 0) {
+    const lastIdx = lines.length - 1;
+    let last = lines[lastIdx];
+    if (last.length + 3 > maxChars) {
+      const trimmedWords = last.split(' ');
+      while (trimmedWords.length > 1 && trimmedWords.join(' ').length + 3 > maxChars) {
+        trimmedWords.pop();
+      }
+      last = trimmedWords.join(' ');
+      if (last.length + 3 > maxChars) {
+        last = last.slice(0, Math.max(1, maxChars - 3));
+      }
+    }
+    lines[lastIdx] = `${last}...`;
+  }
   return lines.slice(0, maxLines);
 }
 
@@ -645,13 +672,15 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
   ${safeSubtextLine3 ? `<text x="96" y="${subY1 + 60}" font-family="Inter, Arial, sans-serif" font-size="20" fill="#475569">${safeSubtextLine3}</text>` : ''}
   <rect x="96" y="505" width="220" height="52" rx="12" fill="${accent}"/>
   <text x="206" y="538" font-family="Inter, Arial, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF" text-anchor="middle">${safeCta.slice(0, 20)}</text>
-  <text x="780" y="538" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Creative Concept • Draft</text>
+  <text x="780" y="538" font-family="Inter, Arial, sans-serif" font-size="14" fill="#94A3B8" text-anchor="end">AI Concept Card • Template Preview</text>
 </svg>`;
 
   const buffer = Buffer.from(svgContent, 'utf8');
   const checksum = sha256Buffer(buffer);
   const metadataPayload = {
     provider: conceptRes.meta.modelUsed,
+    renderMode: 'TEMPLATE_SVG',
+    isTemplatePreview: true,
     promptVersion: skill ? `v${skill.version}` : '1.0',
     visualDirection: c.visualDirection,
     imagePrompt: c.imagePrompt,

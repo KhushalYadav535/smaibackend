@@ -139,30 +139,6 @@ function reconcilePlatformVariants({
       }
     }
 
-    // On explicit "Regenerate Variants", ensure the regenerated variant is genuinely distinct from prev copy while preserving all markers & key messages
-    if (regenerateVariation && prev?.copy && copy.trim() === String(prev.copy).trim()) {
-      const altLeads = {
-        LINKEDIN: 'Why smart teams are rethinking their daily routine:',
-        INSTAGRAM: 'Quick spotlight worth saving:',
-        FACEBOOK: 'Here is how we make the everyday switch simple:',
-        X: 'Fresh angle:',
-      };
-      const altCta = found?.cta || prev.cta || ctaFallback || '';
-      const lead = altLeads[platform] || 'New perspective:';
-      const candidate =
-        copy.startsWith(lead)
-          ? `${copy.replace(lead, '').trim()}${altCta ? `\n\n${altCta}` : ''}`
-          : `${lead}\n\n${copy}`;
-      if (candidate.length <= maxLen && candidate.trim() !== String(prev.copy).trim()) {
-        copy = candidate;
-      } else if (copy.includes('\n\n')) {
-        const parts = copy.split('\n\n').filter(Boolean);
-        if (parts.length >= 2) {
-          copy = [parts[1], parts[0], ...parts.slice(2)].join('\n\n');
-        }
-      }
-    }
-
     const activeCta =
       ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()
         ? String(ctaOverride).trim()
@@ -174,6 +150,30 @@ function reconcilePlatformVariants({
         copy = copy.split(prevCtaStr).join(targetCtaStr);
       } else if (!copy.includes(targetCtaStr) && copy.length + targetCtaStr.length + 2 <= maxLen) {
         copy = `${copy.trimEnd()}\n\n${targetCtaStr}`;
+      }
+    }
+
+    // On explicit "Regenerate Variants", compare AFTER CTA injection so regenerated copy never matches prev copy byte-for-byte
+    if (regenerateVariation && prev?.copy && copy.trim() === String(prev.copy).trim()) {
+      const altLeads = {
+        LINKEDIN: 'Why smart teams are rethinking their daily routine:',
+        INSTAGRAM: 'Quick spotlight worth saving:',
+        FACEBOOK: 'Here is how we make the everyday switch simple:',
+        X: 'Fresh angle:',
+      };
+      const lead = altLeads[platform] || 'New perspective:';
+      const secondLead = 'Key takeaway for teams today:';
+      const candidate =
+        copy.startsWith(lead)
+          ? `${secondLead}\n\n${copy.slice(lead.length).trim()}`
+          : `${lead}\n\n${copy}`;
+      if (candidate.length <= maxLen && candidate.trim() !== String(prev.copy).trim()) {
+        copy = candidate;
+      } else if (copy.includes('\n\n')) {
+        const parts = copy.split('\n\n').filter(Boolean);
+        if (parts.length >= 2) {
+          copy = [parts[1], parts[0], ...parts.slice(2)].join('\n\n');
+        }
       }
     }
 
@@ -315,8 +315,15 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
       const visualCue = primaryAsset
         ? ` Visual highlight (${primaryAsset.originalFilename}): ${primaryAsset.visualDescription || primaryAsset.captionSuggestion || primaryAsset.altText || 'featured brand graphic'}.`
         : '';
+      const trimTopicWords = (txt, maxLen = 60) => {
+        const clean = String(txt || '').replace(/\s+/g, ' ').trim();
+        if (clean.length <= maxLen) return clean;
+        const cut = clean.slice(0, maxLen);
+        const lastSpace = cut.lastIndexOf(' ');
+        return (lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut).trim();
+      };
       return {
-        topicTitle: `${brand.name}: ${String(topic || '').slice(0, 56)}`,
+        topicTitle: `${brand.name}: ${trimTopicWords(topic, 60)}`,
         coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}${visualCue}\n\n${cta}`,
         cta,
         hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],

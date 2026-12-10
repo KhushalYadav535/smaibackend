@@ -425,10 +425,29 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         : [formattedObjective],
     };
 
+    const isOfflineOrDegraded =
+      aiRes.meta?.provider === 'degraded-fallback' ||
+      aiRes.meta?.provider === 'deterministic-fallback' ||
+      aiRes.meta?.modelUsed === 'offline-heuristic';
     const qualityChecks = [
       { check: 'scope_isolation', status: 'PASS', detail: `Scoped exclusively to ${brand.name}.` },
       { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
       { check: 'human_approval_gate', status: 'PASS', detail: 'Submitted for human review before activation.' },
+      ...(isOfflineOrDegraded
+        ? [
+            {
+              check: 'generation_mode',
+              status: 'WARN',
+              detail: `Drafted with deterministic template fallback (${aiRes.meta?.provider || 'offline-heuristic'}).`,
+            },
+          ]
+        : [
+            {
+              check: 'generation_mode',
+              status: 'PASS',
+              detail: `Synthesized with ${aiRes.meta?.modelUsed || 'AI strategist'}.`,
+            },
+          ]),
     ];
     const dedupedEvidenceRefs = Array.from(
       new Set(researchSummary.map((r) => `${r.sourceTitle} (${r.sourceUrl})`))

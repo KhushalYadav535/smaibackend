@@ -1222,16 +1222,43 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       },
     ];
   } else {
-    workflowTitle = `Agency Task: ${effectiveObjective.slice(0, 55)}`;
-    taskDefinitions = [
-      {
-        weight: 100,
-        assignedCapability: 'content_creator',
-        skillCode: 'social_post_generation',
-        objective: effectiveObjective,
-        contextPackage: boundedContext,
+    const clarPayload = {
+      field: 'deliverable_type',
+      question:
+        'Could you clarify which marketing action you want to start for this brand (for example: a Strategy, Campaign Plan, Social Post, Live Market Research, Performance Insights, or Ad Budget Simulation)?',
+      whyItMatters:
+        'Confirming your target deliverable prevents running the wrong specialist workflow unexpectedly.',
+      suggestedOptions: [
+        'Draft a multi-platform LinkedIn & Instagram post',
+        'Generate a marketing strategy',
+        'Run live market research with sources',
+        'Estimate ad budget scenarios ($1,500 multi-channel)',
+      ],
+      originalIntent: 'POST_GENERATION',
+      originalRequest: messageText,
+    };
+
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { pendingClarification: clarPayload },
+    });
+
+    const assistantMsg = await prisma.conversationMessage.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        role: 'AGENCY_MANAGER',
+        content: clarPayload.question,
+        intent: effectiveIntent || 'GENERAL_QUESTION',
+        riskClass: 'INFORMATIONAL',
+        structuredPayload: {
+          type: 'CLARIFICATION_CARD',
+          clarification: clarPayload,
+        },
+        correlationId,
       },
-    ];
+    });
+    return { userMessage, assistantMessage: assistantMsg, workflow: null };
   }
 
   const workflow = await createAndStartWorkflow({

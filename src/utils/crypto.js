@@ -3,7 +3,12 @@ import net from 'net';
 import { env } from '../config/env.js';
 
 function getAesKey() {
-  const raw = env.tokenEncryptionKey || '';
+  const raw = String(env.tokenEncryptionKey || '').trim();
+  if (env.nodeEnv === 'production' && (!raw || /^0+$/.test(raw) || raw.length < 32)) {
+    throw new Error(
+      'META_TOKEN_ENCRYPTION_KEY must be configured with a strong non-zero key in production.'
+    );
+  }
   if (/^[0-9a-fA-F]{64}$/.test(raw)) {
     return Buffer.from(raw, 'hex');
   }

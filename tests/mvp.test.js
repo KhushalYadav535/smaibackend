@@ -4,7 +4,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { prisma } from '../src/config/db.js';
-import { env } from '../src/config/env.js';
+import { env, validateProductionSecurityEnv } from '../src/config/env.js';
 import { createApp } from '../src/app.js';
 import {
   getBrandContextPackage,
@@ -30,7 +30,9 @@ import {
   generateBrandVisualCardAsset,
   readAssetFile,
   saveUploadedCreativeAsset,
+  wrapSvgLines,
 } from '../src/services/assetService.js';
+import { deterministicRubricScore } from '../src/services/learningService.js';
 import { validateFileSignature, signAssetUrl, verifyAssetSignature } from '../src/utils/crypto.js';
 import { createNotification } from '../src/services/auditService.js';
 
@@ -3408,4 +3410,203 @@ test('26. Run 14 regressions: concurrent notification serialization (S1), ACTIVA
   });
   assert.ok(proseExtracted.facts.length >= 1);
   assert.equal(proseExtracted.facts.some((f) => /^Profile Insight \d+$/i.test(f.title)), false);
+});
+
+test('27. Code-analysis P0-P2 regressions (security env, health commit, PLATFORM guard, rubric discrimination, idempotent delete, SVG & title word boundaries)', async () => {
+  const uniq = Date.now() + 27;
+
+  // P0-1: /health includes commit & environment
+  const originUrl = baseUrl.replace(/\/api\/v1$/, '');
+  const healthRes = await fetch(`${originUrl}/health`);
+  assert.equal(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assert.equal(healthJson.status, 'ok');
+  assert.ok(typeof healthJson.commit === 'string' && healthJson.commit.length > 0);
+
+  // P0-4: Production env validator fails loudly on default/weak secrets
+  assert.throws(() =>
+    validateProductionSecurityEnv({
+      nodeEnv: 'production',
+      jwtSecret: 'dev-secret-change-in-production',
+      tokenEncryptionKey: 'a'.repeat(64),
+    })
+  );
+  assert.throws(() =>
+    validateProductionSecurityEnv({
+      nodeEnv: 'production',
+      jwtSecret: 'strong-prod-secret-value-at-least-32-chars',
+      tokenEncryptionKey: '0'.repeat(64),
+    })
+  );
+  assert.doesNotThrow(() =>
+    validateProductionSecurityEnv({
+      nodeEnv: 'production',
+      jwtSecret: 'strong-prod-secret-value-at-least-32-chars',
+      tokenEncryptionKey: 'f'.repeat(64),
+    })
+  );
+
+  // Register workspace & invite an OPERATOR
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'P0P2 Owner',
+      email: `p0p2_owner_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `P0P2 Co ${uniq}`,
+      businessName: 'P0P2 Biz',
+      brandName: 'P0P2 Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+  const ownerToken = reg.data.token;
+  const brandId = reg.data.defaultBrandId;
+
+  const opInvite = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      name: 'P0P2 Operator',
+      email: `p0p2_op_${uniq}@test.local`,
+      password: 'Password123!',
+      role: 'OPERATOR',
+    },
+  });
+  assert.equal(opInvite.status, 201);
+  const opLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: `p0p2_op_${uniq}@test.local`, password: 'Password123!' },
+  });
+  assert.equal(opLogin.status, 200);
+  const opToken = opLogin.data.token;
+
+  const skillsRes = await api(`/skills?brandId=${brandId}`, { token: ownerToken });
+  const targetSkill = skillsRes.data.skills.find((s) => s.code === 'social_post_generation') || skillsRes.data.skills[0];
+  assert.ok(targetSkill);
+
+  // P1-7: Close PLATFORM scope leak — block PLATFORM proposals from brand-scoped calls & non-admin roles
+  const brandScopedPlatformRes = await api('/learning/proposals', {
+    method: 'POST',
+    token: ownerToken,
+    body: { skillId: targetSkill.id, brandId, scope: 'PLATFORM' },
+  });
+  assert.equal(brandScopedPlatformRes.status, 403);
+
+  const opPlatformRes = await api('/learning/proposals', {
+    method: 'POST',
+    token: opToken,
+    body: { skillId: targetSkill.id, scope: 'PLATFORM' },
+  });
+  assert.equal(opPlatformRes.status, 403);
+
+  // P1-8: Discriminating deterministic rubric rejects vague shallow instructions vs strong baseline
+  const rubricFixtures = [
+    { id: 'f1', name: 'Brand scope check' },
+    { id: 'f2', name: 'Evidence & provenance check' },
+    { id: 'f3', name: 'Approval gate check' },
+  ];
+  const weakRubric = deterministicRubricScore(
+    'Make social posts catchier and more fun for followers.',
+    'Respect brand isolation, keep claims grounded in confirmed facts, and require human approval.',
+    rubricFixtures,
+    'social_post_generation'
+  );
+  assert.equal(weakRubric.fixtureResults.every((f) => f.passed), false);
+
+  const strongRubric = deterministicRubricScore(
+    'Maintain strict brand isolation, cite confirmed Brand Brain evidence explicitly separating verified facts from assumptions, preserve human approval review gates, and tailor specific channel rationale for the target audience.',
+    'Draft social copy aligned to confirmed facts.',
+    rubricFixtures,
+    'social_post_generation'
+  );
+  assert.equal(strongRubric.fixtureResults.every((f) => f.passed), true);
+
+  // P0-2 & P0-3: DELETE /learning/proposals/:id honors idempotency-key & logs preservedActiveVersion
+  const propCreate = await api('/learning/proposals', {
+    method: 'POST',
+    token: ownerToken,
+    body: { skillId: targetSkill.id, brandId, scope: 'BRAND' },
+  });
+  assert.equal(propCreate.status, 201);
+  const proposalId = propCreate.data.proposal.id;
+  await api(`/learning/proposals/${proposalId}/evaluate`, { method: 'POST', token: ownerToken });
+  await api(`/learning/proposals/${proposalId}/approve`, { method: 'POST', token: ownerToken });
+
+  const idemHeaders = { 'idempotency-key': `del-idem-${uniq}` };
+  const delFirst = await api(`/learning/proposals/${proposalId}`, {
+    method: 'DELETE',
+    token: ownerToken,
+    headers: idemHeaders,
+  });
+  const delReplay = await api(`/learning/proposals/${proposalId}`, {
+    method: 'DELETE',
+    token: ownerToken,
+    headers: idemHeaders,
+  });
+  assert.equal(delFirst.status, 200);
+  assert.equal(delReplay.status, 200);
+  assert.equal(delReplay.data.idempotentReplay, true);
+
+  const auditRes = await api(`/audit-logs?brandId=${brandId}`, { token: ownerToken });
+  const delLog = (auditRes.data.auditLogs || []).find(
+    (l) => l.action === 'LEARNING_PROPOSAL_DELETED' && l.objectId === proposalId
+  );
+  assert.ok(delLog);
+  assert.equal(delLog.details?.previousStatus, 'ACTIVATED');
+  assert.equal(delLog.details?.preservedActiveVersion, 2);
+
+  // P1-6: wrapSvgLines fits cleanly without "..." and ellipsizes overflow at word boundary + Template Preview card metadata
+  const fitting = wrapSvgLines('Simple refill bottles reduce single-use waste every morning.', 54, 3);
+  assert.equal(fitting.join(' ').includes('...'), false);
+  const overflowing = wrapSvgLines(
+    'Reusable sustainable refill packaging systems eliminate excessive household plastic waste across daily kitchen and laundry routines everywhere you live and work today.',
+    32,
+    2
+  );
+  assert.equal(overflowing.length, 2);
+  assert.equal(overflowing[1].endsWith('...'), true);
+
+  const cardAsset = await generateBrandVisualCardAsset({
+    tenantId: reg.data.tenant.id,
+    businessId: reg.data.defaultBusinessId,
+    brandId,
+    headline: 'Refill Reuse Repeat Every Day',
+    subtext: 'Simple refill bottles reduce single-use plastic waste.',
+    userId: reg.data.user.id,
+  });
+  assert.equal(cardAsset.aiMetadata?.renderMode, 'TEMPLATE_SVG');
+  assert.equal(cardAsset.aiMetadata?.isTemplatePreview, true);
+  assert.ok(String(cardAsset.aiMetadata?.svgContent || '').includes('Template Preview'));
+
+  // P1-5: Content AI offlineFallback trims topicTitle at word boundary & Strategy records degraded generation_mode
+  const longTopicRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      topic: 'How sustainable refillable cleaning bottles eliminate excess single-use household waste every single week',
+      platforms: ['LINKEDIN'],
+      generateWithAi: true,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(longTopicRes.status, 201);
+  assert.equal(/\bsingle-$|\bhouseho$/i.test(longTopicRes.data.contentItem.topic), false);
+
+  const stratCreate = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { generateWithAi: true, objective: 'Grow organic B2B demos using verified refill case studies' },
+  });
+  assert.equal(stratCreate.status, 202);
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const act = await api(`/activities/${stratCreate.data.workflow.id}`, { token: ownerToken });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+  const stratList = await api(`/brands/${brandId}/strategies`, { token: ownerToken });
+  const latestQc = stratList.data.strategies?.[0]?.versions?.[0]?.qualityChecks || [];
+  const genModeQc = latestQc.find((q) => q.check === 'generation_mode');
+  assert.ok(genModeQc);
+  assert.equal(genModeQc.status, 'WARN');
 });

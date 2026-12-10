@@ -65,6 +65,8 @@ export function createApp() {
       status: 'ok',
       service: 'sm-management-api',
       version: '1.0.0',
+      commit: env.gitCommit,
+      environment: env.nodeEnv,
       timestamp: new Date().toISOString(),
     });
   });

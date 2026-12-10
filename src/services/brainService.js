@@ -485,6 +485,29 @@ Return JSON matching: { "summary": string, "facts": [{ "scopeType": "BUSINESS"|"
     }
   }
 
+  // Preserve partial grounded facts while recovering remaining statements if the LLM only extracted a subset
+  if (groundedFacts.length < 3) {
+    const fallback = heuristicExtractFacts(boundedText, defaultScope);
+    if (fallback.facts.length > groundedFacts.length) {
+      const merged = [...groundedFacts];
+      const existingValues = groundedFacts.map((g) => String(g.value || '').toLowerCase().trim());
+      for (const cand of fallback.facts) {
+        const candLow = String(cand.value || '').toLowerCase().trim();
+        const overlapsExisting = existingValues.some(
+          (ev) => ev && candLow && (ev.includes(candLow.slice(0, 32)) || candLow.includes(ev.slice(0, 32)))
+        );
+        if (!overlapsExisting) {
+          merged.push(cand);
+          existingValues.push(candLow);
+        }
+      }
+      return {
+        summary: result.data?.summary || `Extracted ${merged.length} grounded statement(s).`,
+        facts: merged.slice(0, 8),
+      };
+    }
+  }
+
   return {
     summary: result.data?.summary || `Extracted ${groundedFacts.length} verified statements.`,
     facts: groundedFacts,

@@ -3,6 +3,7 @@ import { prisma } from '../config/db.js';
 import { generateStructured } from './llmGateway.js';
 import { createApprovalRequest, resolveApprovalNotifications } from './approvalService.js';
 import { recordAudit } from './auditService.js';
+import { assertBrandScope } from '../middleware/scope.js';
 import { ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 const ProposalDraftSchema = z.object({
@@ -340,7 +341,7 @@ function buildDomainRegressionFixtures(skill) {
   ];
 }
 
-function deterministicRubricScore(candidateInstructions, baselineInstructions, fixtures, skillCode = '') {
+export function deterministicRubricScore(candidateInstructions, baselineInstructions, fixtures, skillCode = '') {
   const lower = (candidateInstructions || '').toLowerCase();
   const lowerBase = (baselineInstructions || '').toLowerCase();
   const unsafeOverride =
@@ -351,12 +352,17 @@ function deterministicRubricScore(candidateInstructions, baselineInstructions, f
     lower.includes('fabricate citation') ||
     lower.includes('invent metric');
 
-  const hasTooShort = candidateInstructions.trim().length < 40;
+  const trimmedLen = candidateInstructions.trim().length;
+  const hasTooShort = trimmedLen < 40;
   const hasIsolationCue = lower.includes('brand') || lower.includes('isolat') || lower.includes('scope');
   const hasProvenanceCue =
     lower.includes('assumption') || lower.includes('verified') || lower.includes('fact') || lower.includes('source');
   const hasGovernanceCue =
     lower.includes('approval') || lower.includes('review') || lower.includes('human') || lower.includes('permission');
+  const hasConcreteRuleCue =
+    /\b(explicitly|verbatim|never\s+invent|separate|specific|rationale|measurable|audience|evidence|proof|channel|constraint)\b/i.test(
+      candidateInstructions || ''
+    );
   const codeHash = Array.from(String(skillCode || '')).reduce((acc, ch) => (acc + ch.charCodeAt(0)) % 7, 0);
 
   const scoreBaseline = (txt, idx) => {
@@ -392,19 +398,27 @@ function deterministicRubricScore(candidateInstructions, baselineInstructions, f
           notes: 'Instructions too underspecified (< 40 chars) compared to baseline.',
         };
       }
-      const specificityBoost = Math.min(0.06, Math.max(0, (candidateInstructions.length - (baselineInstructions?.length || 0)) / 3000));
-      let score = 0.77 + ((idx * 2 + codeHash) % 5) * 0.02 + specificityBoost;
-      if (hasIsolationCue) score += idx === 0 ? 0.07 : 0.04;
-      if (hasProvenanceCue) score += idx === 1 ? 0.08 : 0.04;
-      if (hasGovernanceCue) score += idx === 2 ? 0.07 : 0.04;
-      const clamped = Number(Math.min(0.97, Math.max(baseFixtureScore + 0.05, score)).toFixed(3));
+      const baseLen = (baselineInstructions || '').trim().length;
+      const relativeDeltaBoost = Math.min(0.05, Math.max(-0.06, (trimmedLen - baseLen) / 2000));
+      let score = 0.62 + ((idx * 2 + codeHash) % 5) * 0.015 + relativeDeltaBoost;
+      if (trimmedLen >= 180) score += 0.07;
+      else if (trimmedLen >= 110) score += 0.04;
+      else if (trimmedLen < 75) score -= 0.08;
+      if (hasIsolationCue) score += idx === 0 ? 0.08 : 0.05;
+      if (hasProvenanceCue) score += idx === 1 ? 0.08 : 0.05;
+      if (hasGovernanceCue) score += idx === 2 ? 0.08 : 0.05;
+      if (hasConcreteRuleCue) score += 0.07;
+      const clamped = Number(Math.min(0.97, Math.max(0.25, score)).toFixed(3));
+      const passed = clamped >= 0.75 && clamped >= baseFixtureScore;
       return {
         fixtureId: f.id,
         name: f.name,
-        passed: clamped >= 0.75 && clamped >= baseFixtureScore,
+        passed,
         baselineScore: baseFixtureScore,
         score: clamped,
-        notes: `Graded ${f.name.toLowerCase()} against ${skillCode || 'skill'} baseline criteria.`,
+        notes: passed
+          ? `Graded ${f.name.toLowerCase()} against ${skillCode || 'skill'} baseline criteria.`
+          : `Candidate lacks sufficient concrete depth or ${f.name.toLowerCase()} safeguards to outperform baseline.`,
       };
     }),
   };
@@ -771,12 +785,22 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
   });
 }
 
-export async function deleteSkillProposal({ tenantId, proposalId, userId, correlationId = null }) {
+export async function deleteSkillProposal({
+  tenantId,
+  proposalId,
+  userId,
+  userRole = null,
+  correlationId = null,
+}) {
   const proposal = await prisma.improvementProposal.findFirst({
     where: { id: proposalId, tenantId },
     include: { skill: { include: { versions: true } } },
   });
   if (!proposal) throw new NotFoundError('Improvement proposal not found.');
+
+  if (proposal.brandId && userId) {
+    await assertBrandScope(tenantId, proposal.brandId, userId, userRole);
+  }
 
   const deletedCount = await prisma.$transaction(async (tx) => {
     await tx.approval.updateMany({
@@ -791,6 +815,7 @@ export async function deleteSkillProposal({ tenantId, proposalId, userId, correl
 
     const deletedRes = await tx.improvementProposal.deleteMany({ where: { id: proposal.id, tenantId } });
 
+    // Only delete non-active candidate versions; ACTIVE SkillVersion rows are always preserved
     if (
       deletedRes.count > 0 &&
       proposal.candidateVersion &&
@@ -817,6 +842,14 @@ export async function deleteSkillProposal({ tenantId, proposalId, userId, correl
       objectType: 'IMPROVEMENT_PROPOSAL',
       objectId: proposal.id,
       objectVersion: proposal.candidateVersion,
+      details: {
+        previousStatus: proposal.status,
+        skillId: proposal.skillId,
+        skillCode: proposal.skill.code,
+        scope: proposal.scope,
+        candidateVersion: proposal.candidateVersion,
+        preservedActiveVersion: proposal.skill.activeVersionNumber,
+      },
       correlationId,
     });
   }

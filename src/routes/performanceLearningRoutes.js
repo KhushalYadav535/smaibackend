@@ -14,7 +14,9 @@ import {
   recordFeedback,
   rollbackSkillVersion,
 } from '../services/learningService.js';
-import { NotFoundError } from '../utils/errors.js';
+import { ForbiddenError, NotFoundError } from '../utils/errors.js';
+
+const proposalDeleteIdempotencyCache = new Map();
 
 const router = Router();
 router.use(authenticate);
@@ -434,9 +436,17 @@ router.post('/learning/proposals', requireRole('OWNER', 'ADMIN', 'OPERATOR'), as
     })
     .parse(req.body);
 
+  if (input.scope === 'PLATFORM') {
+    if (input.brandId || !['OWNER', 'ADMIN'].includes(req.auth.role)) {
+      throw new ForbiddenError(
+        'PLATFORM-scoped skill proposals require OWNER or ADMIN role without a brandId.'
+      );
+    }
+  }
+
   let businessId = null;
   if (input.brandId) {
-    const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+    const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId, req.auth.role);
     businessId = brand.businessId;
   }
 
@@ -487,12 +497,33 @@ router.post('/learning/proposals/:proposalId/approve', async (req, res) => {
 });
 
 router.delete('/learning/proposals/:proposalId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const rawIdemKey = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+  const cacheKey = rawIdemKey
+    ? `${req.auth.tenantId}:${req.auth.userId}:${req.params.proposalId}:${rawIdemKey}`
+    : '';
+  const now = Date.now();
+  if (cacheKey) {
+    const cached = proposalDeleteIdempotencyCache.get(cacheKey);
+    if (cached && now - cached.ts < 120_000) {
+      return res.json({ ...cached.result, idempotentReplay: true });
+    }
+  }
+
   const result = await deleteSkillProposal({
     tenantId: req.auth.tenantId,
     proposalId: req.params.proposalId,
     userId: req.auth.userId,
+    userRole: req.auth.role,
     correlationId: req.correlationId,
   });
+
+  if (cacheKey) {
+    if (proposalDeleteIdempotencyCache.size >= 250) {
+      const oldestKey = proposalDeleteIdempotencyCache.keys().next().value;
+      if (oldestKey) proposalDeleteIdempotencyCache.delete(oldestKey);
+    }
+    proposalDeleteIdempotencyCache.set(cacheKey, { ts: now, result });
+  }
   res.json(result);
 });
 

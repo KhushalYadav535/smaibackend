@@ -72,7 +72,7 @@ export async function createNotification({
         });
       }
 
-      return await prisma.notification.create({
+      const created = await prisma.notification.create({
         data: {
           tenantId,
           userId,
@@ -85,6 +85,32 @@ export async function createNotification({
           metadata,
         },
       });
+
+      // Cross-process post-insert dedupe: keep earliest winner when concurrent workers race
+      const afterInsert = await prisma.notification.findMany({
+        where: { tenantId, type, title },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 25,
+      });
+      const sameGroup = afterInsert.filter((n) =>
+        wfId
+          ? n.metadata && typeof n.metadata === 'object' && n.metadata.workflowId === wfId
+          : n.brandId === brandId && !n.isRead
+      );
+      if (sameGroup.length > 1) {
+        const winner = sameGroup[0];
+        const extraIds = sameGroup.slice(1).map((m) => m.id);
+        await prisma.notification.deleteMany({ where: { id: { in: extraIds } } });
+        if (winner.id !== created.id) {
+          return await prisma.notification.update({
+            where: { id: winner.id },
+            data: { message, linkPath, metadata },
+          });
+        }
+        return winner;
+      }
+
+      return created;
     } catch (err) {
       console.error('Failed to create notification:', err?.message);
       return null;

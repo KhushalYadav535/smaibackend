@@ -133,6 +133,46 @@ function decodeDuckDuckGoHref(rawHref) {
   }
 }
 
+async function fetchDuckDuckGoPublicFallback(query, allowedDomains = [], specifiedWebsitesOnly = false) {
+  const ddgQuery =
+    specifiedWebsitesOnly && allowedDomains.length > 0
+      ? `${query} (${allowedDomains.slice(0, 4).map((d) => `site:${d}`).join(' OR ')})`
+      : query;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(ddgQuery.slice(0, 180))}`, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'SMManagementResearchBot/1.0' },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return [];
+    const html = await res.text();
+    const hrefMatches = Array.from(html.matchAll(/class="result__a"[^>]*href="([^"]+)"/gi));
+    const candidateUrls = [];
+    const seen = new Set();
+    for (const m of hrefMatches) {
+      const decoded = decodeDuckDuckGoHref(m[1]);
+      if (!decoded || seen.has(decoded)) continue;
+      if (specifiedWebsitesOnly && allowedDomains.length > 0) {
+        try {
+          const host = new URL(decoded).hostname.toLowerCase();
+          if (!allowedDomains.some((d) => host === d || host.endsWith(`.${d}`))) continue;
+        } catch {
+          continue;
+        }
+      }
+      seen.add(decoded);
+      candidateUrls.push(decoded);
+      if (candidateUrls.length >= 4) break;
+    }
+    const snippets = await Promise.all(candidateUrls.map((u) => fetchPublicSnippet(u)));
+    return snippets.filter(Boolean).slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
 export async function searchPermittedWeb({
   query,
   brandContext = '',
@@ -166,7 +206,26 @@ export async function searchPermittedWeb({
     return aiWebSources;
   }
 
-  return [];
+  // Retry unstripped query if token removal narrowed away too much context
+  if (rawQuery && rawQuery.toLowerCase() !== combinedQuery.toLowerCase()) {
+    const unstrippedRetry = await searchWebWithOpenRouter({
+      query: rawQuery.slice(0, 220),
+      brandContext: domainKeywords,
+      allowedDomains,
+      specifiedWebsitesOnly,
+      maxResults: 4,
+    });
+    if (unstrippedRetry.length > 0) {
+      return unstrippedRetry;
+    }
+  }
+
+  // Secondary public DuckDuckGo HTML fallback (validated strictly via validateSafePublicUrl & fetched live)
+  return fetchDuckDuckGoPublicFallback(
+    strippedQuery || rawQuery,
+    allowedDomains,
+    specifiedWebsitesOnly
+  );
 }
 
 /**
@@ -307,11 +366,25 @@ export async function executePermittedResearch({
     brandId,
   });
 
-  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context and fetchedWebExcerpts.
+  const confirmedBrandFacts =
+    fetchedSources.length === 0
+      ? await prisma.brainFact.findMany({
+          where: {
+            tenantId,
+            brandId,
+            provenance: { in: ['USER_CONFIRMED', 'SOURCE_VERIFIED'] },
+          },
+          orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
+          take: 4,
+          select: { title: true, value: true, category: true },
+        })
+      : [];
+
+  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context, confirmedBrandFacts, and fetchedWebExcerpts.
 STRICT INTEGRITY RULE:
 - NEVER invent URLs, publishers, or statistics.
 - When fetchedWebExcerpts is non-empty, cite the EXACT "url" string from fetchedWebExcerpts as source_url, its title as source_title, its hostname/site as publisher, and confidence "HIGH" or "MEDIUM".
-- Only if fetchedWebExcerpts is completely empty, use "internal://brain-and-domain-synthesis" as source_url, "Agency Domain Synthesis (No live web fetch)" as publisher, and confidence "LOW".
+- Only if fetchedWebExcerpts is completely empty, cite "internal://brand-brain" (when grounded in confirmedBrandFacts) or "internal://brain-and-domain-synthesis" as source_url with confidence "LOW", and clearly report the live search gap.
 - Return JSON matching EXACTLY: { "findings": [{ "claim": string, "summary": string, "source_url": string, "source_title": string, "publisher": string, "confidence": "HIGH" | "MEDIUM" | "LOW", "limitations": string[] }], "gaps": string[], "recommendations": string[] }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
@@ -319,6 +392,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     category,
     question,
     brandContextSummary,
+    confirmedBrandFacts,
     fetchedWebExcerpts: fetchedSources,
     specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     allowedDomains,
@@ -337,15 +411,25 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           summary:
             fetchedSources.length > 0
               ? `Observed source material from ${fetchedSources.map((s) => s.hostname).join(', ')}: ${fetchedSources[0].excerpt.slice(0, 240)}`
-              : `No live external URLs were provided; synthesized directional insights from verified Brand Brain facts only.`,
-          source_url: fetchedSources[0]?.url || 'internal://brain-and-domain-synthesis',
-          source_title: fetchedSources[0]?.title || 'Confirmed Brand Brain Context',
-          publisher: fetchedSources[0]?.hostname || 'Agency Domain Synthesis (No live web fetch)',
+              : confirmedBrandFacts.length > 0
+              ? `No live external web results returned; synthesized directional framing from confirmed Brand Brain facts (${confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; ').slice(0, 240)}).`
+              : `No live external URLs were provided; synthesized directional insights from confirmed brand context only.`,
+          source_url:
+            fetchedSources[0]?.url ||
+            (confirmedBrandFacts.length > 0 ? 'internal://brand-brain' : 'internal://brain-and-domain-synthesis'),
+          source_title:
+            fetchedSources[0]?.title ||
+            (confirmedBrandFacts.length > 0 ? 'Confirmed Brand Brain Facts' : 'Confirmed Brand Brain Context'),
+          publisher:
+            fetchedSources[0]?.hostname ||
+            (confirmedBrandFacts.length > 0
+              ? 'Verified Internal Brand Brain (No external web source)'
+              : 'Agency Domain Synthesis (No live web fetch)'),
           confidence: fetchedSources.length > 0 ? 'MEDIUM' : 'LOW',
           limitations:
             fetchedSources.length > 0
               ? ['Excerpt reflects point-in-time page snapshot only.']
-              : ['Live external web search was not attached; add reference URLs or brand documents for verified citations.'],
+              : ['Live external web search returned no verified sources; add reference URLs or brand documents for external citations.'],
         },
       ],
       gaps: fetchedSources.length === 0 ? ['Add competitor or industry reference URLs in Business & Brands for primary source citations.'] : [],

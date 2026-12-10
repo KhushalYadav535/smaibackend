@@ -504,6 +504,10 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
   const targetPlatform = input.platform || (stateData.platform === 'META' ? 'FACEBOOK' : stateData.platform);
 
   let tokenValue = '';
+  let tokenMeta = {
+    connectedVia: 'OAUTH2',
+    apiVersion: stateData.platform === 'META' ? env.meta.graphApiVersion : 'v2',
+  };
   let resolvedHandle = input.accountHandle || `@${brand.name.toLowerCase().replace(/\s+/g, '')}`;
   let resolvedName = input.displayName || `${brand.name} (${targetPlatform})`;
 
@@ -520,6 +524,41 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
       throw new ValidationError(tokenJson.error?.message || 'Meta OAuth code exchange failed.');
     }
     tokenValue = tokenJson.access_token;
+    let expiresInSec = typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null;
+    let tokenType = 'SHORT_LIVED';
+
+    // Best-effort exchange for a long-lived Meta user token (~60 days)
+    try {
+      const llRes = await fetch(
+        `https://graph.facebook.com/${env.meta.graphApiVersion}/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(
+          env.meta.appId
+        )}&client_secret=${encodeURIComponent(env.meta.appSecret)}&fb_exchange_token=${encodeURIComponent(
+          tokenValue
+        )}`
+      );
+      if (llRes.ok) {
+        const llJson = await llRes.json().catch(() => null);
+        if (llJson?.access_token) {
+          tokenValue = llJson.access_token;
+          tokenType = 'LONG_LIVED';
+          if (typeof llJson.expires_in === 'number') {
+            expiresInSec = llJson.expires_in;
+          }
+        }
+      }
+    } catch {
+      // Keep short-lived access token if long-lived exchange is temporarily unreachable
+    }
+    tokenMeta = {
+      ...tokenMeta,
+      tokenType,
+      ...(expiresInSec
+        ? {
+            expiresIn: expiresInSec,
+            tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+          }
+        : {}),
+    };
   } else if (stateData.platform === 'LINKEDIN' && env.linkedin.clientId && env.linkedin.clientSecret) {
     const tokenRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
       method: 'POST',
@@ -537,6 +576,18 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
       throw new ValidationError(tokenJson.error_description || 'LinkedIn OAuth code exchange failed.');
     }
     tokenValue = tokenJson.access_token;
+    const expiresInSec = typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null;
+    tokenMeta = {
+      ...tokenMeta,
+      scopes: tokenJson.scope || env.linkedin.scopes,
+      hasRefreshToken: Boolean(tokenJson.refresh_token),
+      ...(expiresInSec
+        ? {
+            expiresIn: expiresInSec,
+            tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
+          }
+        : {}),
+    };
 
     // Populate connected member display name/handle via LinkedIn OpenID userinfo when authorized
     try {
@@ -569,7 +620,7 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
       displayName: resolvedName,
       status: 'CONNECTED',
       encryptedToken: encryptSecret(tokenValue),
-      metadata: { connectedVia: 'OAUTH2', apiVersion: stateData.platform === 'META' ? env.meta.graphApiVersion : 'v2' },
+      metadata: tokenMeta,
       connectedAt: new Date(),
     },
     select: {
