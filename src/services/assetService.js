@@ -177,7 +177,10 @@ export async function attachExistingAssetToContent({
         checksum: sourceAsset.checksum,
         source: sourceAsset.source,
         rightsNotes: sourceAsset.rightsNotes,
-        aiMetadata: sourceAsset.aiMetadata,
+        aiMetadata: {
+          ...(sourceAsset.aiMetadata || {}),
+          linkedFromAssetId: sourceAsset.aiMetadata?.linkedFromAssetId || sourceAsset.id,
+        },
         uploadedById: userId,
       },
       include: { variants: true },

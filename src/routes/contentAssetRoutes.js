@@ -477,7 +477,28 @@ router.get('/brands/:brandId/assets', async (req, res) => {
     include: { variants: true },
     orderBy: { createdAt: 'desc' },
   });
-  res.json({ assets: assets.map(serializeAsset) });
+  // Deduplicate linked/re-attached clones referencing the same canonical asset/checksum (S1)
+  const assetById = new Map(assets.map((a) => [a.id, a]));
+  const seenChecksums = new Set();
+  const deduped = [];
+  // Prefer canonical rows (without linkedFromAssetId) first, keeping newest canonical per checksum
+  const sortedCanonicalFirst = [...assets].sort((a, b) => {
+    const aLinked = Boolean(a.aiMetadata?.linkedFromAssetId);
+    const bLinked = Boolean(b.aiMetadata?.linkedFromAssetId);
+    if (aLinked !== bLinked) return aLinked ? 1 : -1;
+    return 0;
+  });
+  for (const a of sortedCanonicalFirst) {
+    const linkedParentId = a.aiMetadata?.linkedFromAssetId;
+    if (linkedParentId && assetById.has(linkedParentId)) continue;
+    const dedupKey = a.checksum ? `${a.source}:${a.mimeType}:${a.checksum}` : a.id;
+    if (seenChecksums.has(dedupKey)) continue;
+    seenChecksums.add(dedupKey);
+    deduped.push(a);
+  }
+  const dedupIds = new Set(deduped.map((a) => a.id));
+  const ordered = assets.filter((a) => dedupIds.has(a.id));
+  res.json({ assets: ordered.map(serializeAsset) });
 });
 
 router.post('/assets/upload-url', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -617,7 +638,19 @@ router.delete('/assets/:assetId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), asy
   });
   if (!asset) throw new NotFoundError('Asset not found.');
   await assertBrandScope(req.auth.tenantId, asset.brandId, req.auth.userId);
-  await prisma.creativeAsset.delete({ where: { id: asset.id } });
+  const brandAssets = await prisma.creativeAsset.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: asset.brandId },
+    select: { id: true, aiMetadata: true },
+  });
+  const idsToDelete = [
+    asset.id,
+    ...brandAssets
+      .filter((a) => a.id !== asset.id && a.aiMetadata?.linkedFromAssetId === asset.id)
+      .map((a) => a.id),
+  ];
+  await prisma.creativeAsset.deleteMany({
+    where: { id: { in: idsToDelete }, tenantId: req.auth.tenantId },
+  });
   res.json({ deleted: true });
 });
 

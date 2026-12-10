@@ -3211,3 +3211,85 @@ test('24. Run 12 regressions: SVG full subtext wrapping & dedup (S7/R10/S1), dis
   assert.equal(obj0.toLowerCase().includes('test13-upload-dec10.txt'), false);
   assert.equal(/\(never\s+sold\)/i.test(obj0), false);
 });
+
+test('25. Run 13 regressions: Pick Asset SVG deduplication in brand gallery (S1/Z4), linked-asset cleanup on delete, and draft v2 single submit (Z5)', async () => {
+  const uniq = Date.now() + 1301;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run13 Owner',
+      email: `run13_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run13 Tenant ${uniq}`,
+      businessName: 'Run13 Main Biz',
+      brandName: 'TEST14 Brand Dec10',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const brandId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Create Post 1 with AI Visual Card SVG + Post 2 without visual card
+  const post1 = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      generateVisualCard: true,
+      topic: 'TEST14 Refill Story Dec10',
+      coreCopy: 'Refill story core copy v1',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(post1.status, 201);
+  const post1Id = post1.data.contentItem.id;
+  const svgAssetId = post1.data.contentItem.assets?.[0]?.id;
+  assert.ok(svgAssetId);
+
+  const post2 = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      generateVisualCard: false,
+      topic: 'Launch of TEST14 Brand Dec10',
+      coreCopy: 'Launch core copy v1',
+      platforms: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(post2.status, 201);
+  const post2Id = post2.data.contentItem.id;
+
+  // S1 + Z4: Attaching Post 1's SVG to Post 2 keeps Post 2 attached AND deduplicates brand Creative Assets gallery
+  const attachRes = await api(`/content/${post2Id}/assets`, {
+    method: 'POST',
+    token,
+    body: { assetId: svgAssetId },
+  });
+  assert.equal(attachRes.status, 201);
+  assert.equal(attachRes.data.contentItem.assets.length, 1);
+  assert.equal(attachRes.data.asset.aiMetadata?.linkedFromAssetId, svgAssetId);
+
+  const brandAssetsAfterAttach = await api(`/brands/${brandId}/assets`, { token });
+  assert.equal(brandAssetsAfterAttach.status, 200);
+  assert.equal(brandAssetsAfterAttach.data.assets.length, 1);
+  assert.equal(brandAssetsAfterAttach.data.assets[0].id, svgAssetId);
+
+  // Deleting canonical SVG cleans up linked clone too so it doesn't reappear as a duplicate
+  const delAsset = await api(`/assets/${svgAssetId}`, { method: 'DELETE', token });
+  assert.equal(delAsset.status, 200);
+  const brandAssetsAfterDel = await api(`/brands/${brandId}/assets`, { token });
+  assert.equal(brandAssetsAfterDel.status, 200);
+  assert.equal(brandAssetsAfterDel.data.assets.length, 0);
+
+  // Z5: Submit DRAFT -> IN_REVIEW on single POST without double-submit needed
+  const submitPost1 = await api(`/content/${post1Id}/submit`, { method: 'POST', token });
+  assert.equal(submitPost1.status, 200);
+  assert.equal(submitPost1.data.approval?.status, 'PENDING');
+  const post1Check = await api(`/content/${post1Id}`, { token });
+  assert.equal(post1Check.data.contentItem.status, 'IN_REVIEW');
+});
