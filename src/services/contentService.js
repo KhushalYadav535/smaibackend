@@ -48,37 +48,42 @@ export function normalizeTextDashesAgainstTargets(text, targets = []) {
   return out;
 }
 
-function extractVerbatimKeyMessages({ confirmedFacts = [], attachedDocuments = [] }) {
-  const candidates = [];
-  for (const f of confirmedFacts || []) {
-    const title = String(f?.title || '');
-    const category = String(f?.category || '');
-    const value = String(f?.value || '').trim();
-    if (!value) continue;
-    if (
-      category === 'CLAIM' ||
-      /\b(key\s*message|slogan|tagline|mantra|core\s*message|exact\s*phrase)\b/i.test(title)
-    ) {
-      candidates.push(value);
-    }
+function extractVerbatimKeyMessages({ confirmedFacts = [], attachedDocuments = [], brand = null }) {
+  const priorityCandidates = [];
+  const claimCandidates = [];
+  for (const km of brand?.keyMessages || []) {
+    const val = String(km || '').trim();
+    if (val) priorityCandidates.push(val);
   }
   for (const doc of attachedDocuments || []) {
     const excerpt = String(doc?.excerpt || '');
     for (const line of excerpt.split(/\r?\n/)) {
       const m = line.match(/^\s*(?:key\s*message|slogan|tagline)\s*:\s*(.+)$/i);
       if (m && m[1]?.trim()) {
-        candidates.push(m[1].trim());
+        priorityCandidates.push(m[1].trim());
       }
     }
     for (const pf of doc?.proposedFacts || []) {
       const str = String(pf || '');
       const pm = str.match(/^\s*(?:key\s*message|slogan|tagline)[^:]*:\s*(.+)$/i);
       if (pm && pm[1]?.trim()) {
-        candidates.push(pm[1].trim());
+        priorityCandidates.push(pm[1].trim());
       }
     }
   }
-  return Array.from(new Set(candidates)).slice(0, 4);
+  for (const f of confirmedFacts || []) {
+    const title = String(f?.title || '');
+    const key = String(f?.key || '');
+    const category = String(f?.category || '');
+    const value = String(f?.value || '').trim();
+    if (!value) continue;
+    if (/\b(key[_\s]*message|slogan|tagline|mantra|core[_\s]*message|exact[_\s]*phrase)\b/i.test(`${title} ${key}`)) {
+      priorityCandidates.push(value);
+    } else if (category === 'CLAIM') {
+      claimCandidates.push(value);
+    }
+  }
+  return Array.from(new Set([...priorityCandidates, ...claimCandidates])).slice(0, 4);
 }
 
 function reconcilePlatformVariants({
@@ -128,6 +133,9 @@ function reconcilePlatformVariants({
       const primary = keyMessages[0];
       if (copy.length + primary.length + 2 <= maxLen) {
         copy = `${primary}\n\n${copy.trim()}`;
+      } else if (primary.length + 10 < maxLen) {
+        const room = maxLen - primary.length - 5;
+        copy = `${primary}\n\n${copy.slice(0, room).trim()}`;
       }
     }
 
@@ -254,6 +262,7 @@ export async function generatePlatformVariantsWithAI({
   const verbatimKeyMessages = extractVerbatimKeyMessages({
     confirmedFacts: ctx.confirmedFacts,
     attachedDocuments,
+    brand,
   });
 
   const attachedImageParts = await loadImagePartsForAssets(attachedAssets);
@@ -539,12 +548,14 @@ export async function updateContentRecord({
   const creativeBrief = versionPayload.creativeBrief !== undefined ? versionPayload.creativeBrief : latest?.creativeBrief ?? null;
   const rationale = versionPayload.rationale !== undefined ? versionPayload.rationale : latest?.rationale ?? null;
 
-  // Keep platformVariants synchronized if coreCopy or CTA changed without manual variant edits
+  // Keep platformVariants synchronized only when Auto-sync is requested or ON by default
   const coreChanged = versionPayload.coreCopy !== undefined && versionPayload.coreCopy !== latest?.coreCopy;
   const ctaChanged = versionPayload.cta !== undefined && versionPayload.cta !== latest?.cta;
   const shouldSyncVariants =
-    Boolean(versionPayload.syncVariantsFromCore) ||
-    (!versionPayload.platformVariants && (coreChanged || ctaChanged));
+    versionPayload.syncVariantsFromCore === true ||
+    (versionPayload.syncVariantsFromCore !== false &&
+      !versionPayload.platformVariants &&
+      (coreChanged || ctaChanged));
 
   let platformVariants = versionPayload.platformVariants;
   if (shouldSyncVariants) {

@@ -91,7 +91,7 @@ function extractAdParameters(messageText, preferredChannels = []) {
     channel = 'MULTI_CHANNEL';
   }
 
-  return { parsedBudget, parsedDurationDays, channel, explicitChannelsCount: mentioned.length };
+  return { parsedBudget, parsedDurationDays, channel, mentionedChannels: mentioned, explicitChannelsCount: mentioned.length };
 }
 
 function extractPlanTiming(messageText) {
@@ -812,6 +812,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
           explicitAd.explicitChannelsCount >= 2
             ? 'MULTI_CHANNEL'
             : explicitAd.channel || analysis.extractedParams?.channel || 'MULTI_CHANNEL',
+        adChannels: explicitAd.mentionedChannels?.length >= 2 ? explicitAd.mentionedChannels : null,
       },
     };
   }
@@ -1061,6 +1062,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     platforms: analysis.extractedParams?.platforms || ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
     topic: analysis.extractedParams?.topic || effectiveObjective,
     channel: analysis.extractedParams?.channel || 'MULTI_CHANNEL',
+    adChannels: analysis.extractedParams?.adChannels || null,
     budget: analysis.extractedParams?.budget || 1500,
     durationDays: analysis.extractedParams?.durationDays || 30,
     horizonWeeks: analysis.extractedParams?.horizonWeeks || 2,

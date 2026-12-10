@@ -2867,3 +2867,226 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
   assert.equal(/using the key message/i.test(t4Obj0), false);
   assert.equal(/^TEST11 objective Dec9:/i.test(t4Obj0), false);
 });
+
+test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create Post key message priority over newer claims, Z4 multi-post image attach & asset picker API, R7 2-channel LinkedIn+Instagram sim, and T4 brand-prefix objective synthesis', async () => {
+  const uniq = Date.now() + 1101;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run11 Owner',
+      email: `run11_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run11 Tenant ${uniq}`,
+      businessName: 'Run11 Main Biz',
+      brandName: 'TEST12 Brand Dec9',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // V4 setup: confirm Key message FIRST, then add a newer general CLAIM fact afterwards
+  const keyMsgFact = await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'key_message',
+      title: 'Key message',
+      value: 'TEST12-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
+      provenance: 'USER_CONFIRMED',
+    },
+  });
+  assert.equal(keyMsgFact.status, 201);
+  const warrantyFact = await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'approved_guarantee',
+      title: 'Approved Guarantee',
+      value: 'Backed by a 2-year leakproof replacement promise.',
+      provenance: 'USER_CONFIRMED',
+    },
+  });
+  assert.equal(warrantyFact.status, 201);
+
+  // V4: Create/Generate Post must still use Key message verbatim even with a newer CLAIM fact in Brain
+  const v4Create = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Everyday Refill Launch',
+      objective: 'Introduce TEST12 refill bottles',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(v4Create.status, 201);
+  const v4Item = v4Create.data.contentItem;
+  const expectedKeyMsg = 'TEST12-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.';
+  assert.ok(String(v4Item.versions[0]?.coreCopy || '').includes(expectedKeyMsg));
+  assert.ok(
+    (v4Item.versions[0]?.platformVariants || []).every((v) => String(v.copy || '').includes(expectedKeyMsg)),
+    'Create/Generate Post variants must preserve exact Key message verbatim'
+  );
+
+  // S3: Explicit syncVariantsFromCore=false saves CTA & coreCopy cleanly without altering platformVariants
+  const s3Post = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Run11 Auto-Sync OFF Check',
+      coreCopy: 'Original core copy.',
+      cta: 'Refill with us!',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Original LI variant Refill with us!', cta: 'Refill with us!', hashtags: [], formatTip: '' },
+        { platform: 'INSTAGRAM', copy: 'Original IG variant Refill with us!', cta: 'Refill with us!', hashtags: [], formatTip: '' },
+      ],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(s3Post.status, 201);
+  const s3ItemId = s3Post.data.contentItem.id;
+  const s3OffPatch = await api(`/content/${s3ItemId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: 'Updated core copy only.',
+      cta: 'Refill with us today!',
+      syncVariantsFromCore: false,
+      expectedVersion: 1,
+    },
+  });
+  assert.equal(s3OffPatch.status, 200);
+  const s3VerAfter = s3OffPatch.data.contentItem.versions[0];
+  assert.equal(s3VerAfter.coreCopy, 'Updated core copy only.');
+  assert.equal(s3VerAfter.cta, 'Refill with us today!');
+  assert.equal(s3VerAfter.platformVariants[0].copy, 'Original LI variant Refill with us!');
+  assert.equal(s3VerAfter.platformVariants[1].copy, 'Original IG variant Refill with us!');
+
+  // Z4: Attaching an identical-checksum PNG to another post + POST /content/:id/assets must attach visibly on both
+  const pngBuffer = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const a1 = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    contentItemId: v4Item.id,
+    file: { buffer: pngBuffer, mimetype: 'image/png', originalname: 'test12.png', size: pngBuffer.length },
+    runAiAnalysis: false,
+    userId,
+  });
+  assert.ok(a1.id);
+  const a2 = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    contentItemId: s3ItemId,
+    file: { buffer: pngBuffer, mimetype: 'image/png', originalname: 'test12.png', size: pngBuffer.length },
+    runAiAnalysis: false,
+    userId,
+  });
+  assert.ok(a2.id);
+  assert.equal(a2.contentItemId, s3ItemId);
+  const thirdPost = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Run11 Third Post Asset Picker',
+      coreCopy: 'Test picking existing asset.',
+      platforms: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(thirdPost.status, 201);
+  const pickerAttach = await api(`/content/${thirdPost.data.contentItem.id}/assets`, {
+    method: 'POST',
+    token,
+    body: { assetId: a1.id },
+  });
+  assert.equal(pickerAttach.status, 201);
+  assert.equal(pickerAttach.data.contentItem.assets.length, 1);
+
+  // R7: Requested LinkedIn + Instagram/Meta 2-channel simulation honors requested channels (excludes Google Ads)
+  const r7Direct = await api('/ad-simulations', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      channel: 'MULTI_CHANNEL',
+      channels: ['LINKEDIN_ADS', 'META_ADS'],
+      durationDays: 30,
+      totalBudget: 2500,
+    },
+  });
+  assert.equal(r7Direct.status, 201);
+  const directChannels = (r7Direct.data.simulation.scenarios?.channelBreakdown || []).map((c) => c.channel);
+  assert.deepEqual(directChannels.sort(), ['LINKEDIN_ADS', 'META_ADS']);
+
+  const r7Conv = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Run11 R7 2-Channel Chat Sim' },
+  });
+  assert.equal(r7Conv.status, 201);
+  const r7ChatSim = await api(`/conversations/${r7Conv.data.conversation.id}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Simulate a $2,500 ad budget over 30 days on LinkedIn and Instagram' },
+  });
+  assert.equal(r7ChatSim.status, 201);
+  const r7WfId = r7ChatSim.data.workflow?.id;
+  assert.ok(r7WfId);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const check = await api(`/activities/${r7WfId}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+  const simsAfter = await api(`/ad-simulations?brandId=${brandId}`, { token });
+  assert.equal(simsAfter.status, 200);
+  const latestChatSim = simsAfter.data.simulations[0];
+  const chatChannels = (latestChatSim?.scenarios?.channelBreakdown || []).map((c) => c.channel).sort();
+  assert.deepEqual(chatChannels, ['LINKEDIN_ADS', 'META_ADS']);
+
+  // T4: Brand-prefixed objective prompt "TEST12 Brand Dec9: grow TEST12-only refill adoption" synthesizes cleanly
+  const t4StratGen = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      objective: 'TEST12 Brand Dec9: grow TEST12-only refill adoption',
+    },
+  });
+  assert.equal(t4StratGen.status, 202);
+  for (let i = 0; i < 60; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const check = await api(`/activities/${t4StratGen.data.workflow.id}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+      break;
+    }
+  }
+  const t4Strats = await api(`/brands/${brandId}/strategies`, { token });
+  const t4Obj0 = String(t4Strats.data.strategies?.[0]?.versions?.[0]?.objectives?.[0] || '');
+  assert.ok(t4Obj0.length > 0);
+  assert.ok(t4Obj0.includes('TEST12 Brand Dec9'));
+  assert.equal(/^TEST12 Brand Dec9:/i.test(t4Obj0), false);
+});

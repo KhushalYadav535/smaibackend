@@ -47,8 +47,10 @@ const CampaignOutputSchema = z.object({
 });
 
 function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferredChannels = ['LINKEDIN', 'INSTAGRAM']) {
+  const escapedBrand = String(brandName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   let clean = String(rawText || '')
     .replace(/^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|TEST\d+\s+(?:second|first)?\s*strategy(?:\s+[A-Za-z]+\d*)?)\s*:\s*/i, '')
+    .replace(new RegExp(`^(?:${escapedBrand}|TEST\\d+\\s+Brand(?:\\s+[A-Za-z]+\\d*)?)\\s*:\\s*`, 'i'), '')
     .trim();
 
   if (mode === 'campaign') {
@@ -87,6 +89,12 @@ function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferr
     if (/\b(?:qualif(?:ied)?\s+leads?|lead\s+gen|signups?|pipeline|conversions?)\b/i.test(coreClause)) {
       const hasBrand = coreClause.toLowerCase().includes(brandName.toLowerCase());
       return `Increase qualified demand, conversions, and pipeline contribution${hasBrand ? '' : ` for ${brandName}`} via ${channelList}`;
+    }
+    const verbMatch = coreClause.match(/^(?:grow|increase|expand|boost|drive|promote|accelerate|establish)\s+(.+)$/i);
+    if (verbMatch && verbMatch[1]) {
+      const topicRest = verbMatch[1].trim();
+      const mentionsBrand = topicRest.toLowerCase().includes(brandName.toLowerCase());
+      return `Expand measurable ${topicRest} and qualified engagement${mentionsBrand ? '' : ` for ${brandName}`} across ${channelList}`;
     }
     const baseClean = `${coreClause.charAt(0).toUpperCase()}${coreClause.slice(1)}`;
     const hasBrand = baseClean.toLowerCase().includes(brandName.toLowerCase());
@@ -335,6 +343,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         .split(/\s+/)
         .filter((w) => w.length >= 3)
     );
+    const escapedBrandRx = String(brand.name || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const hasHighPromptOverlap = (txt) => {
       if (!txt || rawPromptTokens.size === 0) return false;
       const candTokens = String(txt)
@@ -344,12 +353,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         .filter((w) => w.length >= 3);
       if (candTokens.length === 0) return false;
       const matches = candTokens.filter((w) => rawPromptTokens.has(w)).length;
-      return matches / Math.max(candTokens.length, rawPromptTokens.size) >= 0.68 || /(?:using|with)\s+(?:the\s+)?key\s+message|\(never\s+sold\)/i.test(txt);
+      return (
+        matches / Math.max(candTokens.length, rawPromptTokens.size) >= 0.58 ||
+        /(?:using|with)\s+(?:the\s+)?key\s+message|\(never\s+sold\)/i.test(txt)
+      );
     };
     const hasPromptWrapper = (txt) =>
-      /^(?:(?:TEST\d+\s+)?(?:objective|prompt|goal)(?:\s+[A-Za-z]+\d*)?|create\s+(?:a\s+)?(?:new\s+)?(?:marketing\s+)?strategy|build\s+(?:a\s+)?strategy|generate\s+(?:a\s+)?strategy|draft\s+(?:a\s+)?strategy)\b/i.test(
-        txt
-      );
+      new RegExp(
+        `^(?:(?:TEST\\d+\\s+)?(?:objective|prompt|goal)(?:\\s+[A-Za-z]+\\d*)?|${escapedBrandRx}|TEST\\d+\\s+Brand(?:\\s+[A-Za-z]+\\d*)?)\\s*:|^(?:create|build|generate|draft)\\s+(?:a\\s+)?(?:new\\s+)?(?:marketing\\s+)?strategy\\b`,
+        'i'
+      ).test(String(txt || '').trim());
     const cleanedObjectives = (Array.isArray(rawStratData.objectives) ? rawStratData.objectives : [])
       .map((obj, idx) => {
         const str = String(obj || '').trim();
@@ -677,6 +690,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       businessId: workflow.businessId,
       brandId: workflow.brandId,
       channel: ctx.channel || 'MULTI_CHANNEL',
+      channels: ctx.adChannels || null,
       objective: ctx.adObjective || 'LEADS',
       geography: ctx.geography || business.geography || 'North America / Global Tier-1',
       audience: ctx.audience || (brand.targetAudience || ['Target ICP']).join(', '),

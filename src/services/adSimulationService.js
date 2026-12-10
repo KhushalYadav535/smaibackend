@@ -44,6 +44,7 @@ export async function runAdSimulation({
   businessId,
   brandId,
   channel,
+  channels = null,
   objective = 'LEADS',
   geography = 'North America / Global Tier-1',
   audience = 'Target ICP',
@@ -63,7 +64,15 @@ export async function runAdSimulation({
   }
 
   const dailyBudget = Number((totalBudget / durationDays).toFixed(2));
-  const targetChannels = channel === 'MULTI_CHANNEL' ? ['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'] : [channel];
+  const requestedList = Array.isArray(channels)
+    ? Array.from(new Set(channels.filter((c) => ['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS'].includes(c))))
+    : [];
+  const targetChannels =
+    requestedList.length > 0
+      ? requestedList
+      : channel === 'MULTI_CHANNEL'
+      ? ['META_ADS', 'GOOGLE_ADS', 'LINKEDIN_ADS']
+      : [channel];
 
   // Fetch matching benchmarks
   const allBenchmarks = await prisma.benchmarkReference.findMany({
@@ -73,13 +82,20 @@ export async function runAdSimulation({
   const channelBreakdowns = [];
   const benchmarkSnapshots = [];
 
-  // Default allocation weights for multi-channel comparison
-  const allocationWeights =
-    channel === 'MULTI_CHANNEL'
-      ? objective === 'LEADS'
-        ? { LINKEDIN_ADS: 0.4, GOOGLE_ADS: 0.35, META_ADS: 0.25 }
-        : { META_ADS: 0.45, GOOGLE_ADS: 0.3, LINKEDIN_ADS: 0.25 }
-      : { [channel]: 1.0 };
+  // Allocation weights: preserve default 3-channel split or normalize proportionally across requested subset
+  const baseWeightMap =
+    objective === 'LEADS'
+      ? { LINKEDIN_ADS: 0.4, GOOGLE_ADS: 0.35, META_ADS: 0.25 }
+      : { META_ADS: 0.45, GOOGLE_ADS: 0.3, LINKEDIN_ADS: 0.25 };
+  const rawWeightSum = targetChannels.reduce((acc, ch) => acc + (baseWeightMap[ch] || 1 / targetChannels.length), 0);
+  const allocationWeights = Object.fromEntries(
+    targetChannels.map((ch) => [
+      ch,
+      targetChannels.length === 1
+        ? 1.0
+        : (baseWeightMap[ch] || 1 / targetChannels.length) / (rawWeightSum || 1),
+    ])
+  );
 
   for (const ch of targetChannels) {
     const matched =

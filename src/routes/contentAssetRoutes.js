@@ -12,6 +12,7 @@ import {
   updateContentRecord,
 } from '../services/contentService.js';
 import {
+  attachExistingAssetToContent,
   completeStagedUpload,
   createSignedUploadSession,
   generateBrandVisualCardAsset,
@@ -266,6 +267,42 @@ router.patch('/content/:contentId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), a
   res.json({ contentItem: { ...updated, assets: updated.assets.map(serializeAsset) } });
 });
 
+router.post('/content/:contentId/assets', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      assetId: z.string().uuid(),
+    })
+    .parse(req.body);
+
+  const attachedAsset = await attachExistingAssetToContent({
+    tenantId: req.auth.tenantId,
+    assetId: input.assetId,
+    contentItemId: item.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  const refreshed = await prisma.contentItem.findUnique({
+    where: { id: item.id },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: { include: { variants: true } },
+      campaign: { select: { id: true, name: true } },
+    },
+  });
+
+  res.status(201).json({
+    asset: attachedAsset,
+    contentItem: { ...refreshed, assets: refreshed.assets.map(serializeAsset) },
+  });
+});
+
 router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
   const item = await prisma.contentItem.findFirst({
     where: { id: req.params.contentId, tenantId: req.auth.tenantId },
@@ -307,6 +344,42 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
   });
 
   res.json({ contentItem: { ...updated, assets: updated.assets.map(serializeAsset) } });
+});
+
+router.post('/content/:contentId/assets', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const item = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      assetId: z.string().uuid(),
+    })
+    .parse(req.body);
+
+  const attachedAsset = await attachExistingAssetToContent({
+    tenantId: req.auth.tenantId,
+    assetId: input.assetId,
+    contentItemId: item.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  const refreshed = await prisma.contentItem.findUnique({
+    where: { id: item.id },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: { include: { variants: true } },
+      campaign: { select: { id: true, name: true } },
+    },
+  });
+
+  res.status(201).json({
+    asset: attachedAsset,
+    contentItem: { ...refreshed, assets: refreshed.assets.map(serializeAsset) },
+  });
 });
 
 router.delete('/content/:contentId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {

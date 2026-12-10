@@ -129,6 +129,76 @@ export async function stageUploadBuffer({ uploadId, tenantId, brandId, filename,
   return { uploadId, sizeBytes: buffer.length };
 }
 
+export async function attachExistingAssetToContent({
+  tenantId,
+  assetId,
+  contentItemId,
+  userId,
+  correlationId = null,
+}) {
+  const sourceAsset = await prisma.creativeAsset.findFirst({
+    where: { id: assetId, tenantId },
+    include: { variants: true },
+  });
+  if (!sourceAsset) throw new NotFoundError('Creative asset not found.');
+
+  if (sourceAsset.contentItemId === contentItemId) {
+    return serializeAsset(sourceAsset);
+  }
+
+  const alreadyOnItem = await prisma.creativeAsset.findFirst({
+    where: { tenantId, brandId: sourceAsset.brandId, contentItemId, checksum: sourceAsset.checksum },
+    include: { variants: true },
+  });
+  if (alreadyOnItem) {
+    return serializeAsset(alreadyOnItem);
+  }
+
+  let attached;
+  if (!sourceAsset.contentItemId) {
+    attached = await prisma.creativeAsset.update({
+      where: { id: sourceAsset.id },
+      data: { contentItemId },
+      include: { variants: true },
+    });
+  } else {
+    attached = await prisma.creativeAsset.create({
+      data: {
+        tenantId,
+        businessId: sourceAsset.businessId,
+        brandId: sourceAsset.brandId,
+        contentItemId,
+        storageKey: sourceAsset.storageKey,
+        originalFilename: sourceAsset.originalFilename,
+        mimeType: sourceAsset.mimeType,
+        sizeBytes: sourceAsset.sizeBytes,
+        width: sourceAsset.width,
+        height: sourceAsset.height,
+        checksum: sourceAsset.checksum,
+        source: sourceAsset.source,
+        rightsNotes: sourceAsset.rightsNotes,
+        aiMetadata: sourceAsset.aiMetadata,
+        uploadedById: userId,
+      },
+      include: { variants: true },
+    });
+  }
+
+  await recordAudit({
+    tenantId,
+    businessId: attached.businessId,
+    brandId: attached.brandId,
+    actorId: userId,
+    action: 'CREATIVE_ASSET_ATTACHED',
+    objectType: 'CREATIVE_ASSET',
+    objectId: attached.id,
+    details: { contentItemId },
+    correlationId,
+  });
+
+  return serializeAsset(attached);
+}
+
 export async function completeStagedUpload({
   uploadId,
   tenantId,
@@ -199,19 +269,56 @@ export async function saveUploadedCreativeAsset({
   const dims = readImageDimensions(file.buffer, sig.detectedType);
   const checksum = sha256Buffer(file.buffer);
 
-  // Deduplicate identical image uploads per brand so attaching/uploading the same image does not create duplicate tiles
+  // Deduplicate identical image uploads per brand; when attaching to a specific post, ensure that post receives a visible asset link (Z4)
+  if (contentItemId) {
+    const existingOnItem = await prisma.creativeAsset.findFirst({
+      where: { tenantId, brandId, checksum, contentItemId },
+      include: { variants: true },
+    });
+    if (existingOnItem) {
+      return serializeAsset(existingOnItem);
+    }
+  }
+
   const existingAsset = await prisma.creativeAsset.findFirst({
     where: { tenantId, brandId, checksum },
     include: { variants: true },
   });
   if (existingAsset) {
+    const targetDir = path.join(env.storageDir, path.dirname(existingAsset.storageKey));
+    await fs.mkdir(targetDir, { recursive: true });
+    await fs.writeFile(path.join(env.storageDir, existingAsset.storageKey), file.buffer);
+
+    if (contentItemId && existingAsset.contentItemId && existingAsset.contentItemId !== contentItemId) {
+      const linkedCopy = await prisma.creativeAsset.create({
+        data: {
+          tenantId,
+          businessId,
+          brandId,
+          contentItemId,
+          campaignId: campaignId || null,
+          conversationId: conversationId || null,
+          storageKey: existingAsset.storageKey,
+          originalFilename: existingAsset.originalFilename || file.originalname,
+          mimeType: existingAsset.mimeType,
+          sizeBytes: existingAsset.sizeBytes,
+          width: existingAsset.width,
+          height: existingAsset.height,
+          checksum: existingAsset.checksum,
+          source: existingAsset.source,
+          rightsNotes: existingAsset.rightsNotes,
+          aiMetadata: existingAsset.aiMetadata,
+          uploadedById: userId,
+        },
+        include: { variants: true },
+      });
+      return serializeAsset(linkedCopy);
+    }
+
     const patchData = {};
     if (contentItemId && !existingAsset.contentItemId) patchData.contentItemId = contentItemId;
     if (campaignId && !existingAsset.campaignId) patchData.campaignId = campaignId;
     if (conversationId && !existingAsset.conversationId) patchData.conversationId = conversationId;
-    const targetDir = path.join(env.storageDir, path.dirname(existingAsset.storageKey));
-    await fs.mkdir(targetDir, { recursive: true });
-    await fs.writeFile(path.join(env.storageDir, existingAsset.storageKey), file.buffer);
     const updatedExisting =
       Object.keys(patchData).length > 0
         ? await prisma.creativeAsset.update({
