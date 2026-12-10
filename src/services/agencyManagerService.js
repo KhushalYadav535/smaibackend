@@ -1074,11 +1074,19 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     targetUrls: analysis.extractedParams?.targetUrls || [],
   };
 
+  const trimWorkflowLabel = (txt, maxLen = 78) => {
+    const clean = String(txt || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    const cut = clean.slice(0, maxLen);
+    const lastSpace = cut.lastIndexOf(' ');
+    return (lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut).trim();
+  };
+
   let workflowTitle = '';
   let taskDefinitions = [];
 
   if (effectiveIntent === 'RESEARCH') {
-    workflowTitle = `Research: ${effectiveObjective.slice(0, 60)}`;
+    workflowTitle = `Research: ${trimWorkflowLabel(effectiveObjective, 72)}`;
     taskDefinitions = [
       {
         weight: 100,
@@ -1108,7 +1116,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       },
     ];
   } else if (effectiveIntent === 'CAMPAIGN') {
-    workflowTitle = `Campaign Plan: ${effectiveObjective.slice(0, 55)}`;
+    workflowTitle = `Campaign Plan: ${trimWorkflowLabel(effectiveObjective, 72)}`;
     taskDefinitions = [
       {
         weight: 55,
@@ -1127,7 +1135,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       },
     ];
   } else if (effectiveIntent === 'CONTENT_PLAN') {
-    workflowTitle = `Content Plan: ${effectiveObjective.slice(0, 50)}`;
+    workflowTitle = `Content Plan: ${trimWorkflowLabel(effectiveObjective, 72)}`;
     taskDefinitions = [
       {
         weight: 60,
@@ -1149,7 +1157,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     const hasUploadedPhotoAttachment = threadContextAssets.some(
       (a) => a.mimeType && !String(a.mimeType).toLowerCase().includes('svg')
     );
-    workflowTitle = `Content Studio Batch: ${effectiveObjective.slice(0, 50)}`;
+    workflowTitle = `Content Studio Batch: ${trimWorkflowLabel(effectiveObjective, 72)}`;
     taskDefinitions = hasUploadedPhotoAttachment
       ? [
           {

@@ -14,9 +14,12 @@ import {
   recordFeedback,
   rollbackSkillVersion,
 } from '../services/learningService.js';
+import crypto from 'crypto';
 import { ForbiddenError, NotFoundError } from '../utils/errors.js';
 
 const proposalDeleteIdempotencyCache = new Map();
+const metricImportIdempotencyCache = new Map();
+const pendingMetricImports = new Map();
 
 const router = Router();
 router.use(authenticate);
@@ -94,7 +97,7 @@ router.patch('/interactions/:interactionId', requireRole('OWNER', 'ADMIN', 'OPER
     where: { id: existing.id },
     data: {
       ...input,
-      reviewedById: input.status === 'REVIEWED' ? req.auth.userId : existing.reviewedById,
+      reviewedById: ['REVIEWED', 'EXPORTED'].includes(input.status) ? req.auth.userId : existing.reviewedById,
     },
   });
   res.json({ interaction: updated });
@@ -128,17 +131,63 @@ router.post('/performance/imports', requireRole('OWNER', 'ADMIN', 'OPERATOR'), a
     })
     .parse(req.body);
 
-  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
-  const imported = await importPerformanceMetrics({
-    ...input,
-    tenantId: req.auth.tenantId,
-    businessId: brand.businessId,
-    brandId: brand.id,
-    userId: req.auth.userId,
-    correlationId: req.correlationId,
-  });
+  const rawIdem = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+  const payloadHash = crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        brandId: input.brandId,
+        sourceType: input.sourceType,
+        periodStart: input.periodStart,
+        periodEnd: input.periodEnd,
+        rows: input.rows || null,
+        csvText: input.csvText || null,
+      })
+    )
+    .digest('hex');
+  const dedupeKey = rawIdem
+    ? `idem:${req.auth.tenantId}:${req.auth.userId}:${input.brandId}:${rawIdem}`
+    : `dup:${req.auth.tenantId}:${req.auth.userId}:${input.brandId}:${payloadHash}`;
 
-  res.status(201).json(imported);
+  const cached = metricImportIdempotencyCache.get(dedupeKey);
+  const ttlMs = rawIdem ? 30_000 : 8_000;
+  if (cached && Date.now() - cached.ts < ttlMs) {
+    await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId, req.auth.role);
+    return res.status(200).json({ ...cached.result, deduplicated: true });
+  }
+
+  const existingFlight = pendingMetricImports.get(dedupeKey);
+  if (existingFlight) {
+    const sharedResult = await existingFlight;
+    return res.status(200).json({ ...sharedResult, deduplicated: true });
+  }
+
+  const runFlight = (async () => {
+    const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId, req.auth.role);
+    return importPerformanceMetrics({
+      ...input,
+      tenantId: req.auth.tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+  })();
+
+  pendingMetricImports.set(dedupeKey, runFlight);
+  try {
+    const imported = await runFlight;
+    if (metricImportIdempotencyCache.size >= 250) {
+      const oldest = metricImportIdempotencyCache.keys().next().value;
+      if (oldest) metricImportIdempotencyCache.delete(oldest);
+    }
+    metricImportIdempotencyCache.set(dedupeKey, { ts: Date.now(), result: imported });
+    res.status(201).json(imported);
+  } finally {
+    if (pendingMetricImports.get(dedupeKey) === runFlight) {
+      pendingMetricImports.delete(dedupeKey);
+    }
+  }
 });
 
 router.get('/brands/:brandId/performance', async (req, res) => {
@@ -188,6 +237,12 @@ router.delete('/performance/metrics/:metricId', requireRole('OWNER', 'ADMIN', 'O
       where: { tenantId: req.auth.tenantId, brandId: existing.brandId },
     }),
   ]);
+  const brandMarker = `:${existing.brandId}:`;
+  for (const k of metricImportIdempotencyCache.keys()) {
+    if (k.startsWith(`dup:${req.auth.tenantId}:`) && k.includes(brandMarker)) {
+      metricImportIdempotencyCache.delete(k);
+    }
+  }
   res.json({ deleted: true });
 });
 

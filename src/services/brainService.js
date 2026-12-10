@@ -315,15 +315,27 @@ export async function resolveFactConflict({ tenantId, factId, resolution, edited
 }
 
 function stripHtmlToText(html) {
-  return String(html || '')
+  const raw = String(html || '')
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<\/(?:h[1-6]|p|div|li|tr|section|article|header|footer|blockquote)>/gi, '\n')
+    .replace(/<\/(?:title|h[1-6]|p|div|li|tr|section|article|header|footer|blockquote)>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{2,}/g, '\n')
     .trim();
+  const seen = new Set();
+  return raw
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false;
+      const key = l.toLowerCase();
+      if (seen.has(key) && l.length < 80) return false;
+      seen.add(key);
+      return true;
+    })
+    .join('\n');
 }
 
 function classifyCategoryFromLabelAndText(labelOrText) {
@@ -377,6 +389,24 @@ function extractStructuredKeyValueLines(rawText, defaultScope = 'BRAND') {
   };
 }
 
+function buildCleanFactTitle(line, category, idx) {
+  const firstClause = String(line || '')
+    .split(/[:.!?;]|(?:\s[-–—|]\s)/)[0]
+    .replace(/[^A-Za-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const words = firstClause.split(/\s+/).filter(Boolean);
+  const trailingStopWords = new Set(['is', 'are', 'was', 'were', 'be', 'the', 'a', 'an', 'for', 'of', 'to', 'in', 'on', 'at', 'by', 'with', 'and', 'or', 'that', 'this']);
+  let slice = words.slice(0, 6);
+  while (slice.length > 2 && trailingStopWords.has(slice[slice.length - 1].toLowerCase())) {
+    slice.pop();
+  }
+  const title = slice.join(' ').trim();
+  if (title.length >= 4) return title;
+  const fallbackLabel = category.charAt(0) + category.slice(1).toLowerCase();
+  return `${fallbackLabel} Reference ${idx + 1}`;
+}
+
 function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
   const kvResult = extractStructuredKeyValueLines(rawText, defaultScope);
   if (kvResult && kvResult.facts.length > 0) {
@@ -397,18 +427,11 @@ function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
     summary: `Extracted ${lines.length} verbatim statement(s) from supplied reference material.`,
     facts: lines.map((line, idx) => {
       const category = classifyCategoryFromLabelAndText(line);
-      const titleWords = line
-        .replace(/[^A-Za-z0-9\s-]/g, ' ')
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 5)
-        .join(' ');
       return {
         scopeType: defaultScope,
         category,
         key: `extracted_fact_${idx + 1}_${category.toLowerCase()}`,
-        title: titleWords || `Reference Fact ${idx + 1}`,
+        title: buildCleanFactTitle(line, category, idx),
         value: line.slice(0, 350),
         confidence: 0.78,
       };
@@ -728,6 +751,8 @@ export async function ingestKnowledgeUrl({
   return doc;
 }
 
+const pendingDocConfirmations = new Map();
+
 export async function confirmDocumentExtraction({
   tenantId,
   documentId,
@@ -735,47 +760,63 @@ export async function confirmDocumentExtraction({
   userId,
   correlationId,
 }) {
-  const doc = await prisma.knowledgeDocument.findFirst({
-    where: { id: documentId, tenantId },
-  });
-  if (!doc) throw new NotFoundError('Knowledge document not found.');
-
-  const results = [];
-  for (const item of approvedFacts) {
-    const res = await upsertBrainFact({
-      tenantId,
-      businessId: doc.businessId,
-      brandId: item.scopeType === 'BUSINESS' ? null : doc.brandId,
-      scopeType: item.scopeType || (doc.brandId ? 'BRAND' : 'BUSINESS'),
-      category: item.category || 'PROFILE',
-      key: item.key,
-      title: item.title,
-      value: item.value,
-      provenance: 'USER_CONFIRMED',
-      confidence: item.confidence ?? 0.95,
-      sourceType: doc.sourceType === 'REFERENCE_URL' ? 'URL' : 'DOCUMENT',
-      sourceRef: doc.title,
-      sourceUrl: doc.sourceUrl,
-      userId,
-      forceOverwrite: Boolean(item.forceOverwrite),
-      correlationId,
-    });
-    results.push(res);
+  const lockKey = `${tenantId}:${documentId}`;
+  if (pendingDocConfirmations.has(lockKey)) {
+    return pendingDocConfirmations.get(lockKey);
   }
 
-  const updatedDoc = await prisma.knowledgeDocument.update({
-    where: { id: doc.id },
-    data: { extractionStatus: 'CONFIRMED' },
-  });
+  const run = (async () => {
+    const doc = await prisma.knowledgeDocument.findFirst({
+      where: { id: documentId, tenantId },
+    });
+    if (!doc) throw new NotFoundError('Knowledge document not found.');
 
-  await prisma.documentExtraction.updateMany({
-    where: { documentId: doc.id, tenantId },
-    data: {
-      status: 'CONFIRMED',
-      confirmedAt: new Date(),
-      confirmedById: userId,
-    },
-  });
+    const results = [];
+    for (const item of approvedFacts) {
+      const res = await upsertBrainFact({
+        tenantId,
+        businessId: doc.businessId,
+        brandId: item.scopeType === 'BUSINESS' ? null : doc.brandId,
+        scopeType: item.scopeType || (doc.brandId ? 'BRAND' : 'BUSINESS'),
+        category: item.category || 'PROFILE',
+        key: item.key,
+        title: item.title,
+        value: item.value,
+        provenance: 'USER_CONFIRMED',
+        confidence: item.confidence ?? 0.95,
+        sourceType: doc.sourceType === 'REFERENCE_URL' ? 'URL' : 'DOCUMENT',
+        sourceRef: doc.title,
+        sourceUrl: doc.sourceUrl,
+        userId,
+        forceOverwrite: Boolean(item.forceOverwrite),
+        correlationId,
+      });
+      results.push(res);
+    }
 
-  return { document: updatedDoc, persisted: results };
+    const updatedDoc = await prisma.knowledgeDocument.update({
+      where: { id: doc.id },
+      data: { extractionStatus: 'CONFIRMED' },
+    });
+
+    await prisma.documentExtraction.updateMany({
+      where: { documentId: doc.id, tenantId },
+      data: {
+        status: 'CONFIRMED',
+        confirmedAt: new Date(),
+        confirmedById: userId,
+      },
+    });
+
+    return { document: updatedDoc, persisted: results };
+  })();
+
+  pendingDocConfirmations.set(lockKey, run);
+  try {
+    return await run;
+  } finally {
+    if (pendingDocConfirmations.get(lockKey) === run) {
+      pendingDocConfirmations.delete(lockKey);
+    }
+  }
 }

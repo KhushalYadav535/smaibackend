@@ -4,7 +4,13 @@ import { generateStructured } from './llmGateway.js';
 import { executePermittedResearch } from './researchService.js';
 import { createStrategyRecord, submitStrategyForApproval, updateStrategyRecord } from './strategyService.js';
 import { createCampaignRecord } from './campaignService.js';
-import { createContentRecord, generatePlatformVariantsWithAI, createContentPlanWithAI } from './contentService.js';
+import {
+  createContentRecord,
+  generatePlatformVariantsWithAI,
+  createContentPlanWithAI,
+  extractVerbatimKeyMessages,
+  normalizeTextDashesAgainstTargets,
+} from './contentService.js';
 import { generateBrandVisualCardAsset, loadImagePartsForAssets } from './assetService.js';
 import { runAdSimulation } from './adSimulationService.js';
 import { generatePerformanceInsights } from './performanceService.js';
@@ -14,20 +20,23 @@ import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 const StrategyOutputSchema = z.object({
   title: z.string(),
   executiveSummary: z.string(),
-  objectives: z.array(z.string()),
-  audienceSegments: z.array(z.object({ segment: z.string(), painPoints: z.array(z.string()), channels: z.array(z.string()) })),
-  painPoints: z.array(z.string()),
+  objectives: z.array(z.string()).default([]),
+  audienceSegments: z
+    .array(z.object({ segment: z.string(), painPoints: z.array(z.string()).default([]), channels: z.array(z.string()).default([]) }))
+    .optional()
+    .default([]),
+  painPoints: z.array(z.string()).optional().default([]),
   positioning: z.string(),
   valueProposition: z.string(),
-  messagingPillars: z.array(z.object({ pillar: z.string(), proofPoint: z.string() })),
-  channelRecommendations: z.array(z.object({ channel: z.string(), role: z.string(), rationale: z.string() })),
-  contentPillars: z.array(z.string()),
-  campaignOpportunities: z.array(z.string()),
-  measurementFramework: z.array(z.object({ kpi: z.string(), targetGuidance: z.string() })),
-  rationale: z.string(),
-  assumptions: z.array(z.string()),
-  risks: z.array(z.string()),
-  priorities: z.array(z.string()),
+  messagingPillars: z.array(z.object({ pillar: z.string(), proofPoint: z.string() })).optional().default([]),
+  channelRecommendations: z.array(z.object({ channel: z.string(), role: z.string(), rationale: z.string() })).default([]),
+  contentPillars: z.array(z.string()).default([]),
+  campaignOpportunities: z.array(z.string()).optional().default([]),
+  measurementFramework: z.array(z.object({ kpi: z.string(), targetGuidance: z.string() })).optional().default([]),
+  rationale: z.string().optional().default(''),
+  assumptions: z.array(z.string()).optional().default([]),
+  risks: z.array(z.string()).optional().default([]),
+  priorities: z.array(z.string()).optional().default([]),
 });
 
 const CampaignOutputSchema = z.object({
@@ -36,15 +45,26 @@ const CampaignOutputSchema = z.object({
   audience: z.string(),
   coreMessage: z.string(),
   offerCta: z.string(),
-  channels: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])),
-  contentRequirements: z.array(z.string()),
-  milestones: z.array(z.object({ week: z.string(), milestone: z.string() })),
-  successMetrics: z.array(z.string()),
-  dependencies: z.array(z.string()),
-  assumptions: z.array(z.string()),
-  risks: z.array(z.string()),
-  rationale: z.string(),
+  channels: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).default(['LINKEDIN', 'INSTAGRAM']),
+  contentRequirements: z.array(z.string()).optional().default([]),
+  milestones: z.array(z.object({ week: z.string(), milestone: z.string() })).default([]),
+  successMetrics: z.array(z.string()).optional().default([]),
+  dependencies: z.array(z.string()).optional().default([]),
+  assumptions: z.array(z.string()).optional().default([]),
+  risks: z.array(z.string()).optional().default([]),
+  rationale: z.string().optional().default(''),
 });
+
+function trimAtWordBoundary(txt, maxLen = 96) {
+  const clean = String(txt || '')
+    .replace(/(?:\.\.\.|…)+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  return (lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice).trim();
+}
 
 function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferredChannels = ['LINKEDIN', 'INSTAGRAM']) {
   const escapedBrand = String(brandName || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -273,13 +293,6 @@ When attachedDocuments or attachedAssets are supplied, explicitly reference thei
 Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
-    const trimAtWordBoundary = (txt, maxLen = 105) => {
-      const clean = String(txt || '').replace(/\s+/g, ' ').trim();
-      if (clean.length <= maxLen) return clean;
-      const slice = clean.slice(0, maxLen);
-      const lastSpace = slice.lastIndexOf(' ');
-      return (lastSpace >= Math.floor(maxLen * 0.5) ? slice.slice(0, lastSpace) : slice).trim();
-    };
     const objectiveTitleHint = trimAtWordBoundary(cleanObjectiveText, 105);
     const attachedAssetLabels = (ctx.attachedAssets || [])
       .slice(0, 4)
@@ -313,6 +326,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       imageParts: strategyImageParts,
       schema: StrategyOutputSchema,
       temperature: 0.3,
+      maxTokens: 3200,
       offlineFallback: () => ({
         title: objectiveTitleHint
           ? objectiveTitleHint.toLowerCase().includes(brand.name.toLowerCase())
@@ -522,11 +536,31 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     const weekMatch = String(task.objective || '').toLowerCase().match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
     const campaignWeeks = Math.max(3, Math.min(8, Number(weekMatch ? weekMatch[1] : 4)));
     const polishedCampaignObjective = polishStrategicObjective(task.objective, brand.name, 'campaign');
+    const brandDocs = await prisma.knowledgeDocument.findMany({
+      where: {
+        tenantId: workflow.tenantId,
+        brandId: workflow.brandId,
+        extractionStatus: { in: ['EXTRACTED', 'CONFIRMED'] },
+      },
+      select: { title: true, extractedText: true, proposedFacts: true },
+      orderBy: { createdAt: 'desc' },
+      take: 3,
+    });
+    const verbatimKeyMessages = extractVerbatimKeyMessages({
+      confirmedFacts,
+      attachedDocuments: ctx.attachedDocuments || [],
+      brandDocuments: brandDocs,
+      brand,
+    });
+    const campaignNameFallback =
+      ctx.requestedName || trimAtWordBoundary(`${brand.name} — ${polishedCampaignObjective}`, 96);
 
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
 CRITICAL RULES:
+- Make campaign "name" complete and cleanly worded (up to 95 chars, ending on a complete word — NEVER cut mid-word or end with "..." / "…").
 - Rewrite the raw request into a clear, actionable strategic campaign "objective" (do NOT echo conversational prompt wrappers like "Plan a 4-week product launch campaign..." verbatim).
+- When verbatimKeyMessages or a Brand Brain Key Message is supplied, quote verbatimKeyMessages[0] CHARACTER-FOR-CHARACTER inside "coreMessage" instead of only copying general positioning text.
 - Generate concrete milestones covering EVERY week from Week 1 through Week ${campaignWeeks} (at least ${campaignWeeks} milestones: Week 1 ... Week ${campaignWeeks}).
 Return JSON matching: { name, objective, audience, coreMessage, offerCta, channels (["LINKEDIN"|"FACEBOOK"|"INSTAGRAM"|"X"]), contentRequirements (string[]), milestones ([{week, milestone}]), successMetrics (string[]), dependencies (string[]), assumptions (string[]), risks (string[]), rationale }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
@@ -562,6 +596,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       requestedOfferCta: ctx.offerCta || defaultOffer,
       brandName: brand.name,
       toneOfVoice: brand.toneOfVoice,
+      positioning: brand.positioning || '',
+      verbatimKeyMessages,
+      confirmedFacts: confirmedFacts.map((f) => `${f.title}: ${f.value}`),
       offersPricing: brand.offersPricing,
       preferredChannels: ctx.platforms?.length ? ctx.platforms : brand.preferredChannels,
       attachedDocuments: (ctx.attachedDocuments || []).slice(0, 3),
@@ -576,10 +613,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       schema: CampaignOutputSchema,
       temperature: 0.35,
       offlineFallback: () => ({
-        name: ctx.requestedName || `${brand.name} — ${polishedCampaignObjective.slice(0, 48)}`,
+        name: campaignNameFallback,
         objective: polishedCampaignObjective,
         audience: ctx.audience || defaultAudience,
-        coreMessage: brand.positioning || `Discover how ${brand.name} solves key customer challenges.`,
+        coreMessage:
+          verbatimKeyMessages[0] ||
+          brand.positioning ||
+          `Discover how ${brand.name} solves key customer challenges.`,
         offerCta: ctx.offerCta || defaultOffer,
         channels: (ctx.platforms?.length ? ctx.platforms : brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
           ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
@@ -604,6 +644,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         ? polishedCampaignObjective
         : rawCampObj;
 
+    let resolvedCoreMessage = normalizeTextDashesAgainstTargets(
+      String(aiRes.data.coreMessage || '').trim() ||
+        verbatimKeyMessages[0] ||
+        brand.positioning ||
+        `Discover how ${brand.name} solves key customer challenges.`,
+      verbatimKeyMessages
+    );
+    if (verbatimKeyMessages[0] && !resolvedCoreMessage.includes(verbatimKeyMessages[0])) {
+      resolvedCoreMessage = resolvedCoreMessage
+        ? `${verbatimKeyMessages[0]} — ${resolvedCoreMessage}`
+        : verbatimKeyMessages[0];
+    }
+
     const existingMilestones = Array.isArray(aiRes.data.milestones) ? [...aiRes.data.milestones] : [];
     const fallbackMilestones = buildDefaultMilestones(campaignWeeks);
     for (let w = 1; w <= campaignWeeks; w++) {
@@ -615,8 +668,12 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
     const finalCampaignData = {
       ...aiRes.data,
-      name: ctx.requestedName || aiRes.data.name,
+      name:
+        ctx.requestedName ||
+        trimAtWordBoundary(String(aiRes.data.name || '').trim(), 96) ||
+        campaignNameFallback,
       objective: cleanedCampObj,
+      coreMessage: resolvedCoreMessage,
       audience: (aiRes.data.audience || '').trim() || ctx.audience || defaultAudience,
       offerCta: (aiRes.data.offerCta || '').trim() || ctx.offerCta || defaultOffer,
       milestones: existingMilestones,
@@ -676,11 +733,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     });
 
     const derivedTopic =
-      generated.topicTitle ||
-      String(ctx.topic || task.objective)
-        .replace(/^(?:draft|create|write|generate|build)\s+(?:a\s+|an\s+|multi-platform\s+)?posts?\s*(?:announcing|about|for|from\s+plan:)?\s*/i, '')
-        .trim()
-        .slice(0, 90) ||
+      trimAtWordBoundary(
+        generated.topicTitle ||
+          String(ctx.topic || task.objective)
+            .replace(/^(?:draft|create|write|generate|build)\s+(?:a\s+|an\s+|multi-platform\s+)?posts?\s*(?:announcing|about|for|from\s+plan:)?\s*/i, '')
+            .trim(),
+        96
+      ) ||
       `${brand.name} Featured Post`;
 
     const attachedAssetIds = (ctx.attachedAssets || []).map((a) => a.id).filter(Boolean);

@@ -12,6 +12,25 @@ import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.j
 const router = Router();
 router.use(authenticate);
 
+const recentCreateCache = new Map();
+const pendingCreates = new Map();
+function readIdemCreate(key) {
+  const hit = recentCreateCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > 15_000) {
+    recentCreateCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+function writeIdemCreate(key, payload) {
+  if (recentCreateCache.size >= 250) {
+    const oldest = recentCreateCache.keys().next().value;
+    if (oldest) recentCreateCache.delete(oldest);
+  }
+  recentCreateCache.set(key, { ts: Date.now(), payload });
+}
+
 const BusinessSchema = z.object({
   name: z.string().min(2).max(140),
   description: z.string().optional(),
@@ -50,34 +69,75 @@ router.get('/businesses', async (req, res) => {
 
 router.post('/businesses', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
   const input = BusinessSchema.parse(req.body);
-  const business = await prisma.business.create({
-    data: {
+  const rawIdem = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+  const idemKey = rawIdem ? `biz:${req.auth.tenantId}:${rawIdem}` : '';
+  if (idemKey) {
+    const cached = readIdemCreate(idemKey);
+    if (cached) return res.status(200).json({ business: cached, deduplicated: true });
+  }
+
+  const inFlightKey = `biz:${req.auth.tenantId}:${req.auth.userId}:${input.name.trim().toLowerCase()}`;
+  const existingFlight = pendingCreates.get(inFlightKey);
+  if (existingFlight) {
+    const sharedBiz = await existingFlight;
+    if (idemKey) writeIdemCreate(idemKey, sharedBiz);
+    return res.status(200).json({ business: sharedBiz, deduplicated: true });
+  }
+
+  const createPromise = (async () => {
+    const recentDup = await prisma.business.findFirst({
+      where: {
+        tenantId: req.auth.tenantId,
+        name: { equals: input.name.trim(), mode: 'insensitive' },
+        createdAt: { gte: new Date(Date.now() - 10_000) },
+      },
+      include: { brands: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (recentDup) {
+      return { business: recentDup, deduplicated: true };
+    }
+
+    const created = await prisma.business.create({
+      data: {
+        tenantId: req.auth.tenantId,
+        name: input.name.trim(),
+        description: input.description || null,
+        industry: input.industry || null,
+        subIndustry: input.subIndustry || null,
+        businessModel: input.businessModel || null,
+        geography: input.geography || null,
+        websiteUrl: input.websiteUrl || null,
+        objectives: input.objectives || [],
+        differentiators: input.differentiators || [],
+      },
+      include: { brands: true },
+    });
+
+    await recordAudit({
       tenantId: req.auth.tenantId,
-      name: input.name,
-      description: input.description || null,
-      industry: input.industry || null,
-      subIndustry: input.subIndustry || null,
-      businessModel: input.businessModel || null,
-      geography: input.geography || null,
-      websiteUrl: input.websiteUrl || null,
-      objectives: input.objectives || [],
-      differentiators: input.differentiators || [],
-    },
-    include: { brands: true },
-  });
+      businessId: created.id,
+      actorId: req.auth.userId,
+      action: 'BUSINESS_CREATED',
+      objectType: 'BUSINESS',
+      objectId: created.id,
+      details: { name: created.name },
+      correlationId: req.correlationId,
+    });
+    return { business: created, deduplicated: false };
+  })();
 
-  await recordAudit({
-    tenantId: req.auth.tenantId,
-    businessId: business.id,
-    actorId: req.auth.userId,
-    action: 'BUSINESS_CREATED',
-    objectType: 'BUSINESS',
-    objectId: business.id,
-    details: { name: business.name },
-    correlationId: req.correlationId,
-  });
-
-  res.status(201).json({ business });
+  pendingCreates.set(
+    inFlightKey,
+    createPromise.then((r) => r.business)
+  );
+  try {
+    const { business, deduplicated } = await createPromise;
+    if (idemKey) writeIdemCreate(idemKey, business);
+    res.status(deduplicated ? 200 : 201).json({ business, ...(deduplicated ? { deduplicated: true } : {}) });
+  } finally {
+    pendingCreates.delete(inFlightKey);
+  }
 });
 
 router.get('/businesses/:businessId', async (req, res) => {
@@ -181,53 +241,94 @@ router.get('/businesses/:businessId/brands', async (req, res) => {
 });
 
 router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
-  const business = await assertBusinessScope(req.auth.tenantId, req.params.businessId);
   const input = BrandSchema.parse(req.body);
+  const rawIdem = String(req.headers['idempotency-key'] || '').trim().slice(0, 128);
+  const idemKey = rawIdem ? `brand:${req.auth.tenantId}:${req.params.businessId}:${rawIdem}` : '';
+  if (idemKey) {
+    const cached = readIdemCreate(idemKey);
+    if (cached) return res.status(200).json({ brand: cached, deduplicated: true });
+  }
 
-  const brand = await prisma.$transaction(async (tx) => {
-    const created = await tx.brand.create({
-      data: {
+  const brandFlightKey = `brand:${req.auth.tenantId}:${req.auth.userId}:${req.params.businessId}:${input.name.trim().toLowerCase()}`;
+  const inFlightBrand = pendingCreates.get(brandFlightKey);
+  if (inFlightBrand) {
+    const sharedBrand = await inFlightBrand;
+    if (idemKey) writeIdemCreate(idemKey, sharedBrand);
+    return res.status(200).json({ brand: sharedBrand, deduplicated: true });
+  }
+
+  const brandPromise = (async () => {
+    const business = await assertBusinessScope(req.auth.tenantId, req.params.businessId);
+    const recentDupBrand = await prisma.brand.findFirst({
+      where: {
         tenantId: req.auth.tenantId,
         businessId: business.id,
-        name: input.name,
-        description: input.description || null,
-        logoUrl: input.logoUrl || null,
-        toneOfVoice: input.toneOfVoice || null,
-        positioning: input.positioning || null,
-        visualGuidelines: input.visualGuidelines || {},
-        targetAudience: input.targetAudience || [],
-        keyMessages: input.keyMessages || [],
-        preferredChannels: input.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
-        approvedClaims: input.approvedClaims || [],
-        offersPricing: input.offersPricing || [],
-        shareBusinessFacts: input.shareBusinessFacts ?? true,
+        name: { equals: input.name.trim(), mode: 'insensitive' },
+        createdAt: { gte: new Date(Date.now() - 10_000) },
       },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (recentDupBrand) {
+      return { brand: recentDupBrand, deduplicated: true };
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const b = await tx.brand.create({
+        data: {
+          tenantId: req.auth.tenantId,
+          businessId: business.id,
+          name: input.name.trim(),
+          description: input.description || null,
+          logoUrl: input.logoUrl || null,
+          toneOfVoice: input.toneOfVoice || null,
+          positioning: input.positioning || null,
+          visualGuidelines: input.visualGuidelines || {},
+          targetAudience: input.targetAudience || [],
+          keyMessages: input.keyMessages || [],
+          preferredChannels: input.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+          approvedClaims: input.approvedClaims || [],
+          offersPricing: input.offersPricing || [],
+          shareBusinessFacts: input.shareBusinessFacts ?? true,
+        },
+      });
+
+      await tx.researchPermission.create({
+        data: {
+          tenantId: req.auth.tenantId,
+          businessId: business.id,
+          brandId: b.id,
+        },
+      });
+
+      return b;
     });
 
-    await tx.researchPermission.create({
-      data: {
-        tenantId: req.auth.tenantId,
-        businessId: business.id,
-        brandId: created.id,
-      },
+    await recordAudit({
+      tenantId: req.auth.tenantId,
+      businessId: business.id,
+      brandId: created.id,
+      actorId: req.auth.userId,
+      action: 'BRAND_CREATED',
+      objectType: 'BRAND',
+      objectId: created.id,
+      details: { name: created.name },
+      correlationId: req.correlationId,
     });
 
-    return created;
-  });
+    return { brand: created, deduplicated: false };
+  })();
 
-  await recordAudit({
-    tenantId: req.auth.tenantId,
-    businessId: business.id,
-    brandId: brand.id,
-    actorId: req.auth.userId,
-    action: 'BRAND_CREATED',
-    objectType: 'BRAND',
-    objectId: brand.id,
-    details: { name: brand.name },
-    correlationId: req.correlationId,
-  });
-
-  res.status(201).json({ brand });
+  pendingCreates.set(
+    brandFlightKey,
+    brandPromise.then((r) => r.brand)
+  );
+  try {
+    const { brand, deduplicated } = await brandPromise;
+    if (idemKey) writeIdemCreate(idemKey, brand);
+    res.status(deduplicated ? 200 : 201).json({ brand, ...(deduplicated ? { deduplicated: true } : {}) });
+  } finally {
+    pendingCreates.delete(brandFlightKey);
+  }
 });
 
 router.get('/brands', async (req, res) => {

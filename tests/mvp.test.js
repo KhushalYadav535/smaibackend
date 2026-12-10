@@ -3610,3 +3610,168 @@ test('27. Code-analysis P0-P2 regressions (security env, health commit, PLATFORM
   assert.ok(genModeQc);
   assert.equal(genModeQc.status, 'WARN');
 });
+
+test('28. Run 15 QA regressions: Z10 rapid double-submit dedup, S7 word-boundary campaign titles, S9/V4 campaign & initial content verbatim Key Message, R12 clean prose fact title, Z12 interaction EXPORTED', async () => {
+  const uniq = Date.now() + 28;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run15 Tester',
+      email: `run15_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run15 Co ${uniq}`,
+      businessName: 'Run15 Initial Biz',
+      brandName: 'Run15 Initial Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+  const token = reg.data.token;
+
+  // Z10: Rapid double-submit on Business & Brand collapses to single created entity
+  const [biz1, biz2] = await Promise.all([
+    api('/businesses', { method: 'POST', token, body: { name: `TEST16 Business ${uniq}` } }),
+    api('/businesses', { method: 'POST', token, body: { name: `TEST16 Business ${uniq}` } }),
+  ]);
+  const bizId = biz1.data.business?.id || biz2.data.business?.id;
+  assert.ok(bizId);
+  const meAfterBiz = await api('/me', { token });
+  const matchingBiz = (meAfterBiz.data.businesses || []).filter(
+    (b) => b.name === `TEST16 Business ${uniq}`
+  );
+  assert.equal(matchingBiz.length, 1);
+
+  const [br1, br2] = await Promise.all([
+    api(`/businesses/${bizId}/brands`, {
+      method: 'POST',
+      token,
+      body: {
+        name: 'TEST16 Brand Dec10',
+        positioning: 'Sustainable home-care refills without single-use plastics.',
+        preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+      },
+    }),
+    api(`/businesses/${bizId}/brands`, {
+      method: 'POST',
+      token,
+      body: {
+        name: 'TEST16 Brand Dec10',
+        positioning: 'Sustainable home-care refills without single-use plastics.',
+        preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+      },
+    }),
+  ]);
+  const brId = br1.data.brand?.id || br2.data.brand?.id;
+  assert.ok(brId);
+  const meAfterBr = await api('/me', { token });
+  const parentBiz = (meAfterBr.data.businesses || []).find((b) => b.id === bizId);
+  const matchingBrands = (parentBiz?.brands || []).filter((b) => b.name === 'TEST16 Brand Dec10');
+  assert.equal(matchingBrands.length, 1);
+
+  // Z10: Rapid double-submit on Performance Metric Import collapses to single row
+  const metricPayload = {
+    brandId: brId,
+    sourceType: 'MANUAL',
+    periodStart: '2026-11-10',
+    periodEnd: '2026-12-10',
+    rows: [{ platform: 'INSTAGRAM', label: 'Run15 Double Click', impressions: 8000, engagements: 360, clicks: 180, leads: 10, spend: 280 }],
+  };
+  const [imp1, imp2] = await Promise.all([
+    api('/performance/imports', { method: 'POST', token, body: metricPayload }),
+    api('/performance/imports', { method: 'POST', token, body: metricPayload }),
+  ]);
+  assert.ok([200, 201].includes(imp1.status));
+  assert.ok([200, 201].includes(imp2.status));
+  const perfAfter = await api(`/brands/${brId}/performance`, { token });
+  assert.equal(perfAfter.data.metrics.length, 1);
+
+  // S9 / R6 & V4: Confirm Key Message in Brain & generate 4-week campaign via chat
+  const keyMessage = 'TEST16-ONLY: refill, reuse, repeat — Dec 10 test bottles, never sold.';
+  await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId: bizId,
+      brandId: brId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'key_message',
+      title: 'Key Message',
+      value: keyMessage,
+      provenance: 'USER_CONFIRMED',
+    },
+  });
+
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId: brId, title: 'Run15 Campaign Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  const campChat = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message:
+        'Plan a 4-week product launch campaign across LinkedIn and Instagram for TEST16 Brand Dec10 to drive initial trial signups.',
+    },
+  });
+  assert.equal(campChat.status, 201);
+  const wfId = campChat.data.workflow?.id;
+  assert.ok(wfId);
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const act = await api(`/activities/${wfId}`, { token });
+    if (['COMPLETED', 'WAITING_FOR_USER', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+
+  // S7 + S9: Campaign name ends on complete word (no "across Linked" cut) AND coreMessage carries exact Key Message
+  const campList = await api(`/brands/${brId}/campaigns`, { token });
+  assert.ok(campList.data.campaigns.length >= 1);
+  const camp = campList.data.campaigns[0];
+  assert.equal(/\bacross Linked$/i.test(camp.name), false);
+  assert.equal(camp.versions[0].coreMessage, keyMessage);
+
+  // V4: Initial AI-generated campaign launch content & Content Studio direct generate contain exact Key Message verbatim
+  const contentList = await api(`/brands/${brId}/content`, { token });
+  assert.ok(contentList.data.contentItems.length >= 1);
+  const aiItem = contentList.data.contentItems[0];
+  assert.ok(String(aiItem.versions[0].coreCopy || '').includes(keyMessage));
+  assert.ok(
+    (aiItem.versions[0].platformVariants || []).every((v) => String(v.copy || '').includes(keyMessage))
+  );
+
+  // R12: Clean URL prose extraction never produces "Example Domain This domain is"
+  const proseFacts = await extractProposedFactsFromText({
+    text: 'Example Domain\nThis domain is for use in illustrative examples in documents without needing prior permission.',
+    brandName: 'TEST16 Brand Dec10',
+    defaultScope: 'BRAND',
+  });
+  assert.ok(proseFacts.facts.length >= 1);
+  assert.equal(
+    proseFacts.facts.some((f) => /\bThis domain is$/i.test(f.title)),
+    false
+  );
+
+  // Z12: Interaction Approve for Manual Export moves status to EXPORTED cleanly
+  const intRes = await api(`/brands/${brId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'DM',
+      authorName: 'Maya',
+      messageText: 'Can you share team pricing details for 25 bottles?',
+    },
+  });
+  assert.equal(intRes.status, 201);
+  assert.equal(intRes.data.interaction.status, 'DRAFTED');
+  const exportRes = await api(`/interactions/${intRes.data.interaction.id}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'EXPORTED' },
+  });
+  assert.equal(exportRes.status, 200);
+  assert.equal(exportRes.data.interaction.status, 'EXPORTED');
+});

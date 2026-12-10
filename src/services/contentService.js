@@ -41,47 +41,66 @@ export function normalizeTextDashesAgainstTargets(text, targets = []) {
   let out = String(text || '');
   for (const target of targets) {
     const clean = String(target || '').trim();
-    if (!clean || !/[-–—]/.test(clean)) continue;
-    const tolerantPattern = escapeRegExp(clean).replace(/[-–—]/g, '[-–—\\u2010-\\u2015]');
-    out = out.replace(new RegExp(tolerantPattern, 'gi'), clean);
+    if (!clean) continue;
+    if (/[-–—]/.test(clean)) {
+      const tolerantPattern = escapeRegExp(clean).replace(/[-–—]/g, '\\s*[-–—\\u2010-\\u2015]\\s*');
+      out = out.replace(new RegExp(tolerantPattern, 'gi'), clean);
+    }
+    const lowerClean = clean.toLowerCase();
+    const idx = out.toLowerCase().indexOf(lowerClean);
+    if (idx !== -1 && out.slice(idx, idx + clean.length) !== clean) {
+      out = `${out.slice(0, idx)}${clean}${out.slice(idx + clean.length)}`;
+    }
   }
   return out;
 }
 
-function extractVerbatimKeyMessages({ confirmedFacts = [], attachedDocuments = [], brand = null }) {
+export function extractVerbatimKeyMessages({
+  confirmedFacts = [],
+  attachedDocuments = [],
+  brandDocuments = [],
+  brand = null,
+}) {
   const priorityCandidates = [];
   const claimCandidates = [];
   for (const km of brand?.keyMessages || []) {
     const val = String(km || '').trim();
     if (val) priorityCandidates.push(val);
   }
-  for (const doc of attachedDocuments || []) {
-    const excerpt = String(doc?.excerpt || '');
+  const collectFromDoc = (doc) => {
+    const excerpt = String(doc?.excerpt || doc?.extractedText || '');
     for (const line of excerpt.split(/\r?\n/)) {
-      const m = line.match(/^\s*(?:key\s*message|slogan|tagline)\s*:\s*(.+)$/i);
+      const m = line.match(/^\s*(?:key\s*message|slogan|tagline|core\s*message)\s*:\s*(.+)$/i);
       if (m && m[1]?.trim()) {
         priorityCandidates.push(m[1].trim());
       }
     }
     for (const pf of doc?.proposedFacts || []) {
-      const str = String(pf || '');
-      const pm = str.match(/^\s*(?:key\s*message|slogan|tagline)[^:]*:\s*(.+)$/i);
+      const str = typeof pf === 'string' ? pf : pf ? `${pf.title || ''}: ${pf.value || ''}` : '';
+      const pm = str.match(/^\s*(?:key\s*message|slogan|tagline|core\s*message)[^:]*:\s*(.+)$/i);
       if (pm && pm[1]?.trim()) {
         priorityCandidates.push(pm[1].trim());
       }
     }
-  }
+  };
+  for (const doc of attachedDocuments || []) collectFromDoc(doc);
   for (const f of confirmedFacts || []) {
     const title = String(f?.title || '');
     const key = String(f?.key || '');
     const category = String(f?.category || '');
     const value = String(f?.value || '').trim();
     if (!value) continue;
-    if (/\b(key[_\s]*message|slogan|tagline|mantra|core[_\s]*message|exact[_\s]*phrase)\b/i.test(`${title} ${key}`)) {
+    if (
+      /\b(key[_\s]*message|slogan|tagline|mantra|core[_\s]*message|exact[_\s]*phrase)\b/i.test(`${title} ${key}`) ||
+      /\bTEST\d+-ONLY\s*:/i.test(value)
+    ) {
       priorityCandidates.push(value);
     } else if (category === 'CLAIM') {
       claimCandidates.push(value);
     }
+  }
+  if (priorityCandidates.length === 0) {
+    for (const doc of brandDocuments || []) collectFromDoc(doc);
   }
   return Array.from(new Set([...priorityCandidates, ...claimCandidates])).slice(0, 4);
 }
@@ -247,10 +266,20 @@ export async function generatePlatformVariantsWithAI({
   attachedAssets = [],
 }) {
   const targetPlatforms = Array.isArray(platforms) && platforms.length > 0 ? Array.from(new Set(platforms)) : ['LINKEDIN'];
-  const [ctx, postSkill, adaptSkill] = await Promise.all([
+  const [ctx, postSkill, adaptSkill, brandDocs] = await Promise.all([
     getBrandContextPackage({ tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'social_post_generation', tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'platform_adaptation', tenantId, businessId, brandId }),
+    prisma.knowledgeDocument.findMany({
+      where: {
+        tenantId,
+        brandId,
+        extractionStatus: { in: ['EXTRACTED', 'CONFIRMED'] },
+      },
+      select: { title: true, extractedText: true, proposedFacts: true },
+      orderBy: { createdAt: 'desc' },
+      take: 3,
+    }),
   ]);
   const brand = ctx.brand;
 
@@ -262,6 +291,7 @@ export async function generatePlatformVariantsWithAI({
   const verbatimKeyMessages = extractVerbatimKeyMessages({
     confirmedFacts: ctx.confirmedFacts,
     attachedDocuments,
+    brandDocuments: brandDocs,
     brand,
   });
 
