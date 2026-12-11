@@ -530,7 +530,7 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
       icon: 'lightbulb',
       title: 'A campaign opportunity',
       description: `Build on your active strategy with a timely launch campaign.`,
-      prompt: `Based on our active strategy "${memory.ctx.activeStrategy.title}" for ${brand.name}, recommend a focused campaign opportunity with rationale and next steps.`,
+      prompt: `Our marketing strategy is already approved and active for ${brand.name}. Recommend the next focused campaign opportunity and action plan without regenerating the strategy.`,
       workspaceHref: '/campaigns',
       workspaceLabel: 'Open Campaigns',
     };

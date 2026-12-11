@@ -3972,3 +3972,141 @@ test('29. Agency Manager first-screen briefing API, relationship memory, convers
   const ownerStillAllowed = await api(`/brands/${brandAId}/agency-briefing`, { token });
   assert.equal(ownerStillAllowed.status, 200);
 });
+
+
+test('30. Approved strategy advances smoothly to campaign & content plan instead of looping back into STRATEGY', async () => {
+  const uniq = Date.now() + 930;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Strategy Advance Owner',
+      email: `strat_adv_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Advance Co ${uniq}`,
+      businessName: 'Advance Home Co',
+      brandName: 'Advance Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+
+  const token = reg.data.token;
+  const brandId = reg.data.defaultBrandId;
+
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Strategy Progression Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+
+  // 1. Create and approve initial strategy
+  const stratReq = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Create a marketing strategy focused on subscription growth for eco-conscious homeowners' },
+  });
+  assert.equal(stratReq.status, 201);
+  assert.equal(stratReq.data.assistantMessage.intent, 'STRATEGY');
+  const stratWfId = stratReq.data.workflow?.id;
+  assert.ok(stratWfId);
+
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 200));
+    const act = await api(`/activities/${stratWfId}`, { token });
+    if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+
+  const appsBefore = await api(`/approvals?brandId=${brandId}&status=PENDING`, { token });
+  const stratApp = appsBefore.data.approvals.find((a) => a.objectType === 'STRATEGY');
+  assert.ok(stratApp);
+  const decRes = await api(`/approvals/${stratApp.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Looks great', activateStrategy: true },
+  });
+  assert.equal(decRes.status, 200);
+
+  // Verify proactive Agency Manager handoff was posted into originating conversation with next-step actions
+  const convAfterApprove = await api(`/conversations/${convId}/messages`, { token });
+  assert.ok(
+    convAfterApprove.data.messages.some(
+      (m) =>
+        m.role === 'AGENCY_MANAGER' &&
+        /approved and active/i.test(m.content) &&
+        Array.isArray(m.structuredPayload?.suggestedActions) &&
+        m.structuredPayload.suggestedActions.length >= 2
+    )
+  );
+
+  // 2. Ask Card 2 / campaign opportunity prompt -> stays CONSULTATIVE (never spawns duplicate STRATEGY)
+  const card2Brief = await api(`/brands/${brandId}/agency-briefing`, { token });
+  assert.equal(card2Brief.status, 200);
+  const oppCardPrompt = card2Brief.data.briefing.cards[1].prompt;
+  const oppRes = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: oppCardPrompt },
+  });
+  assert.equal(oppRes.status, 201);
+  assert.equal(oppRes.data.workflow, null);
+  assert.equal(oppRes.data.assistantMessage.intent, 'GENERAL_QUESTION');
+  assert.equal(oppRes.data.assistantMessage.structuredPayload?.type, 'CONSULTATIVE_REPLY');
+
+  // 3. Also test quoting an existing active strategy verbatim in next-step question -> stays GENERAL_QUESTION
+  const askNextRes = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message:
+        'Based on our active strategy "Advance marketing strategy is approved. What are the next steps", recommend a focused campaign opportunity with rationale and next steps.',
+    },
+  });
+  assert.equal(askNextRes.status, 201);
+  assert.equal(askNextRes.data.workflow, null);
+  assert.equal(askNextRes.data.assistantMessage.intent, 'GENERAL_QUESTION');
+
+  const stratsMid = await api(`/brands/${brandId}/strategies`, { token });
+  assert.equal(stratsMid.data.strategies.length, 1);
+
+  // 4. Direct instruction: "we have the marketing strategy generated and approved. Now it should move to next steps." -> Advances to CAMPAIGN!
+  const advanceToCamp = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'So we have the marketing strategy generated and approved. Now it should move to next steps.' },
+  });
+  assert.equal(advanceToCamp.status, 201);
+  assert.equal(advanceToCamp.data.assistantMessage.intent, 'CAMPAIGN');
+  assert.ok(advanceToCamp.data.workflow?.id);
+  const campWfId = advanceToCamp.data.workflow.id;
+
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const act = await api(`/activities/${campWfId}`, { token });
+    if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+
+  const campsAfter = await api(`/brands/${brandId}/campaigns`, { token });
+  assert.equal(campsAfter.data.campaigns.length, 1);
+  const stratsAfter = await api(`/brands/${brandId}/strategies`, { token });
+  assert.equal(stratsAfter.data.strategies.length, 1, 'Strategy count must stay 1 — no infinite Strategy loop');
+
+  // 5. Direct instruction again after Campaign exists -> Advances to CONTENT_PLAN!
+  const advanceToPlan = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Please move forward to the next steps.' },
+  });
+  assert.equal(advanceToPlan.status, 201);
+  assert.equal(advanceToPlan.data.assistantMessage.intent, 'CONTENT_PLAN');
+  const planWfId = advanceToPlan.data.workflow?.id;
+  assert.ok(planWfId);
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const act = await api(`/activities/${planWfId}`, { token });
+    if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+  const plansAfter = await api(`/brands/${brandId}/content-plans`, { token });
+  assert.equal(plansAfter.data.contentPlans.length, 1);
+});

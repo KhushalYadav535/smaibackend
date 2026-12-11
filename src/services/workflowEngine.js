@@ -14,15 +14,18 @@ function isTransientError(err) {
   return msg.includes('timeout') || msg.includes('network') || msg.includes('429') || msg.includes('503') || msg.includes('econnreset');
 }
 
+let lastStallSweepAt = 0;
+
 export async function recoverStalledWorkflows({ minStaleMs = 180_000 } = {}) {
   const cutoff = new Date(Date.now() - minStaleMs);
-  const stalled = await prisma.workflow.findMany({
+  const candidates = await prisma.workflow.findMany({
     where: {
       status: 'RUNNING',
       ...(minStaleMs > 0 ? { updatedAt: { lt: cutoff } } : {}),
     },
     select: { id: true, tenantId: true, businessId: true, brandId: true, title: true },
   });
+  const stalled = candidates.filter((w) => !activeWorkflowIds.has(w.id));
   if (stalled.length === 0) return { recovered: 0 };
 
   const stalledIds = stalled.map((w) => w.id);
@@ -45,6 +48,10 @@ export async function recoverStalledWorkflows({ minStaleMs = 180_000 } = {}) {
 }
 
 export async function processReadyWorkflows() {
+  if (Date.now() - lastStallSweepAt > 30_000) {
+    lastStallSweepAt = Date.now();
+    await recoverStalledWorkflows({ minStaleMs: 180_000 }).catch(() => {});
+  }
   const readyList = await prisma.workflow.findMany({
     where: { status: 'READY' },
     orderBy: { createdAt: 'asc' },
@@ -477,9 +484,29 @@ export async function runWorkflow(workflowId, correlationId = null) {
           brandId: wf.brandId,
           type: 'FAILURE',
           title: `Workflow paused: ${wf.title}`,
-          message: `Task ${task.assignedCapability} encountered an error and needs attention.`,
+          message: `One step encountered a temporary interruption and needs your retry.`,
           linkPath: '/activities',
         });
+        if (wf.conversationId) {
+          await prisma.conversationMessage
+            .create({
+              data: {
+                tenantId: wf.tenantId,
+                conversationId: wf.conversationId,
+                role: 'AGENCY_MANAGER',
+                content: `Preparing **${wf.title}** paused due to a temporary interruption. Click **Retry** on this message or open Agency Activities to resume where it left off.`,
+                intent: wf.intent,
+                riskClass: 'INFORMATIONAL',
+                structuredPayload: {
+                  type: 'WORKFLOW_FAILED',
+                  workflowId: wf.id,
+                  links: [{ label: 'Open Agency Activities', path: '/activities', id: wf.id }],
+                },
+                correlationId,
+              },
+            })
+            .catch(() => {});
+        }
         return prisma.workflow.findUnique({ where: { id: wf.id }, include: { tasks: true } });
       }
 

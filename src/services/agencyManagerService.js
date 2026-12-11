@@ -115,17 +115,134 @@ function extractPlanTiming(messageText) {
 function isConsultativePivotMessage(messageText) {
   const lower = String(messageText || '').toLowerCase().trim();
   const isConsultativeAdviceAsk =
-    /\b(?:suggest\s+(?:next\s+)?marketing\s+focus|recommend\s+what\s+i\s+should|help\s+me\s+(?:capture|onboard|clarify|understand)|what\s+should\s+we\s+(?:create|do|focus\s+on)\s+next|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data)\b/i.test(lower) ||
+    /\b(?:suggest\s+(?:next\s+)?marketing\s+focus|recommend\s+(?:the\s+next\s+)?(?:focused\s+)?campaign\s+opportunity|recommend\s+what\s+i\s+should|what\s+(?:are|should\s+be)\s+(?:the\s+)?next\s+steps?|help\s+me\s+(?:capture|onboard|clarify|understand)|what\s+should\s+we\s+(?:create|do|focus\s+on)\s+next|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data)\b/i.test(lower) ||
     (/\bsuggest\b/i.test(lower) && /\bopportunity\b/i.test(lower));
   const isExplicitProfileShare =
     /\b(?:we\s+(?:sell|offer|serve|build|manufacture|provide|operate\s+in)|our\s+(?:main\s+|flagship\s+)?(?:products?|services?|customers?|target\s+audience|target\s+market|goal|objective|brand\s+voice|tone)\s+(?:is|are)|update\s+(?:our\s+)?(?:brand\s+)?(?:profile|brain)|remember\s+for\s+our\s+brand)\b/i.test(lower) &&
     !/\b(?:create|generate|build|draft|write|plan|launch|simulate)\s+(?:a\s+|an\s+|new\s+)?(?:marketing\s+)?(?:strategy|campaign|content|post|posts|calendar|plan|ad)\b/i.test(lower);
   const asksDifferentWorkflow =
-    /\b(?:latest\s+(?:headlines|news)|live\s+sources?|analyze\s+(?:our\s+)?performance|publish\s+the\s+approved)\b/i.test(lower);
+    /\b(?:latest\s+(?:headlines|news)|live\s+sources?|analyze\s+(?:our\s+)?performance|publish\s+the\s+approved|move\s+(?:forward\s+)?to\s+(?:the\s+)?next\s+steps?|should\s+move\s+to\s+(?:the\s+)?next\s+steps?)\b/i.test(lower);
   return { isConsultativeAdviceAsk, isExplicitProfileShare, asksDifferentWorkflow };
 }
 
-function heuristicIntentClassification(messageText, ctx, pendingClarification) {
+function resolveStrategyNextStepIntent(messageText, ctx, relationshipMemory = null) {
+  const lower = String(messageText || '').toLowerCase().trim();
+  const hasApprovedStrategy = Boolean(
+    ctx?.activeStrategy ||
+      relationshipMemory?.strategies?.some((s) => ['ACTIVE', 'APPROVED'].includes(s.status))
+  );
+  const referencesExistingApprovedStrategy =
+    /\b(?:based\s+on\s+(?:our\s+)?(?:active|approved|existing|current)\s+(?:marketing\s+)?strategy|(?:marketing\s+)?strategy\s+(?:is\s+|has\s+been\s+|was\s+)?(?:generated\s+and\s+)?approved|without\s+regenerating\s+(?:the\s+)?strategy|after\s+(?:the\s+)?strategy(?:\s+approval)?|strategy\s+is\s+(?:done|active|ready))\b/i.test(
+      lower
+    );
+  const explicitlyAsksNewStrategy =
+    /\b(?:create|generate|regenerate|rebuild|write|draft|revise|new)\s+(?:a\s+|an\s+|updated\s+)?(?:new\s+)?(?:marketing\s+)?strategy\b/i.test(
+      lower
+    ) && !/\bwithout\s+regenerating\b/i.test(lower);
+
+  const explicitlyAsksDownstreamDeliverable =
+    /\b(?:create|plan|build|draft|write|launch|generate)\s+(?:a\s+|an\s+|our\s+)?(?:\d+[-\s]*week\s+)?(?:launch\s+)?(?:campaign|content\s+(?:plan|calendar)|(?:social\s+|multi-platform\s+)?posts?|ad\s+(?:budget|simulation))\b/i.test(
+      lower
+    );
+
+  if (explicitlyAsksNewStrategy || explicitlyAsksDownstreamDeliverable) return null;
+
+  const asksWhatNextSteps =
+    /\b(?:what\s+(?:are|should\s+be)\s+(?:the\s+)?next\s+steps?|what\s+next\b|recommend\s+(?:the\s+next\s+|a\s+)?(?:focused\s+)?campaign\s+opportunity)\b/i.test(
+      lower
+    );
+  const directsMoveToNextSteps =
+    /\b(?:move\s+(?:forward\s+)?(?:to|into)\s+(?:the\s+)?(?:next\s+steps?|other\s+activities|campaigns?|execution)|proceed\s+(?:to|with)\s+(?:the\s+)?(?:next\s+steps?|other\s+activities|next\s+phase)|should\s+move\s+to\s+(?:the\s+)?next\s+steps?|start\s+(?:the\s+)?(?:next\s+steps?|other\s+activities|next\s+phase)|advance\s+to\s+(?:the\s+)?next\s+steps?)\b/i.test(
+      lower
+    );
+
+  if ((hasApprovedStrategy || referencesExistingApprovedStrategy) && directsMoveToNextSteps && !asksWhatNextSteps) {
+    const activeStrategy =
+      ctx?.activeStrategy ||
+      relationshipMemory?.strategies?.find((s) => ['ACTIVE', 'APPROVED'].includes(s.status)) ||
+      relationshipMemory?.strategies?.[0] ||
+      null;
+    const campaigns = relationshipMemory?.campaigns || [];
+    const activeNonCancelledCampaigns = campaigns.filter((c) => !['CANCELLED', 'COMPLETED'].includes(c.status));
+    const contentPlans = relationshipMemory?.contentPlans || [];
+    const contentItems = relationshipMemory?.contentItems || [];
+    const opps = Array.isArray(activeStrategy?.version?.campaignOpportunities)
+      ? activeStrategy.version.campaignOpportunities
+      : [];
+    const preferredChannels = ctx?.brand?.preferredChannels?.length
+      ? ctx.brand.preferredChannels
+      : ['LINKEDIN', 'INSTAGRAM'];
+
+    if (activeNonCancelledCampaigns.length === 0) {
+      const oppTitle =
+        typeof opps[0] === 'string' && opps[0].trim()
+          ? opps[0].trim()
+          : `Flagship growth & launch campaign for ${ctx?.brand?.name || 'Brand'}`;
+      return {
+        intent: 'CAMPAIGN',
+        riskClass: 'MATERIAL_RECORD_CHANGE',
+        needsClarification: false,
+        clarificationQuestion: null,
+        extractedParams: {
+          objective: `Launch ${oppTitle} aligned with ${ctx?.brand?.name || 'Brand'}'s approved strategy`,
+          platforms: preferredChannels,
+        },
+      };
+    }
+
+    if (contentPlans.length === 0) {
+      return {
+        intent: 'CONTENT_PLAN',
+        riskClass: 'INTERNAL_DRAFT',
+        needsClarification: false,
+        clarificationQuestion: null,
+        extractedParams: {
+          objective: `Build a 2-week multi-platform content calendar supporting "${activeNonCancelledCampaigns[0].name}" for ${ctx?.brand?.name || 'Brand'}`,
+          topic: `${activeNonCancelledCampaigns[0].name} Content Calendar`,
+          platforms: preferredChannels,
+          horizonWeeks: 2,
+          cadencePerWeek: 3,
+        },
+      };
+    }
+
+    if (contentItems.length < 3) {
+      return {
+        intent: 'POST_GENERATION',
+        riskClass: 'INTERNAL_DRAFT',
+        needsClarification: false,
+        clarificationQuestion: null,
+        extractedParams: {
+          objective: `Draft multi-platform launch posts for "${activeNonCancelledCampaigns[0].name}"`,
+          topic: `${activeNonCancelledCampaigns[0].name} — Multi-Platform Launch`,
+          platforms: preferredChannels,
+        },
+      };
+    }
+
+    return {
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  if (referencesExistingApprovedStrategy || (hasApprovedStrategy && asksWhatNextSteps)) {
+    return {
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  return null;
+}
+
+function heuristicIntentClassification(messageText, ctx, pendingClarification, relationshipMemory = null) {
   const lower = messageText.toLowerCase();
   const { isConsultativeAdviceAsk, isExplicitProfileShare, asksDifferentWorkflow } = isConsultativePivotMessage(messageText);
 
@@ -177,6 +294,12 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
       clarificationQuestion: null,
       extractedParams: { objective: messageText },
     };
+  }
+
+  // Never loop back to STRATEGY when an approved/active strategy exists and user asks for next steps or wants to move forward
+  const strategyAdvanceRoute = resolveStrategyNextStepIntent(messageText, ctx, relationshipMemory);
+  if (strategyAdvanceRoute) {
+    return strategyAdvanceRoute;
   }
 
   // Detect vague requests needing focused progressive discovery
@@ -713,6 +836,7 @@ async function executeHandleAgencyConversationMessage({
 
 Classify the client's message for brand "${ctx.brand.name}" using loaded Relationship Memory and pending clarification state.
 ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
+- STRATEGY NON-LOOP RULE: NEVER classify as intent="STRATEGY" when an approved/active strategy already exists and the client references it ("based on our active strategy", "strategy is approved", "without regenerating the strategy") OR asks to move forward to next steps. If the client asks what the next steps are or asks to recommend a campaign opportunity, use intent="GENERAL_QUESTION". If the client explicitly instructs to move forward/proceed to the next phase after an approved strategy, advance downstream to "CAMPAIGN" (if no campaign exists yet) or "CONTENT_PLAN" / "POST_GENERATION". Choose "STRATEGY" ONLY when creating or updating a marketing strategy.
 - CONSULTATIVE ADVICE & ONBOARDING: Open-ended strategic discussions, "Suggest next marketing focus", recommending what to approve first, or onboarding conversations MUST be classified as intent="GENERAL_QUESTION" unless the user asks to create/generate a specific strategy, campaign plan, content plan, post, or simulation. When the client shares new brand/business/audience/objective facts to remember, classify as intent="PROFILE_UPDATE".
 - RESEARCH ROUTING RULE: Any request asking for latest/recent news, current headlines, live web sources/links, citations, competitor analysis, or market/industry trends MUST be classified as intent="RESEARCH" (riskClass="RECOMMENDATION") with extractedParams.researchCategory set appropriately — NEVER classify these as GENERAL_QUESTION.
 - CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
@@ -747,7 +871,7 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
         userPrompt,
         schema: IntentAnalysisSchema,
         temperature: 0.1,
-        offlineFallback: () => heuristicIntentClassification(messageText, ctx, pendingClarification),
+        offlineFallback: () => heuristicIntentClassification(messageText, ctx, pendingClarification, relationshipMemory),
       });
 
   let analysis = analysisRes.data;
@@ -823,7 +947,7 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
 
   // Deterministic consultative backstop: advisory & onboarding briefing prompts stay in Consultative Mode instead of prematurely spawning records
   const asksConsultativeGuidance =
-    /\b(?:suggest\s+(?:a\s+)?(?:focused\s+)?(?:marketing\s+or\s+)?campaign\s+opportunity|suggest\s+(?:next\s+)?marketing\s+focus|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data|recommend\s+what\s+i\s+should)\b/i.test(
+    /\b(?:suggest\s+(?:a\s+)?(?:focused\s+)?(?:marketing\s+or\s+)?campaign\s+opportunity|recommend\s+(?:the\s+next\s+|a\s+)?(?:focused\s+)?campaign\s+opportunity|suggest\s+(?:next\s+)?marketing\s+focus|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data|recommend\s+what\s+i\s+should)\b/i.test(
       messageText
     ) && !/\b(?:create|generate|draft|write|build|simulate|publish)\b/i.test(messageText);
   if (!regenerateReply && !pendingClarification && asksConsultativeGuidance) {
@@ -834,6 +958,21 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
       needsClarification: false,
       clarificationQuestion: null,
     };
+  }
+
+  // Deterministic progression backstop: when an approved/active strategy exists, prevent looping back into STRATEGY and advance to next phase or consultative next steps
+  if (!regenerateReply && !pendingClarification) {
+    const strategyAdvanceOverride = resolveStrategyNextStepIntent(messageText, ctx, relationshipMemory);
+    if (strategyAdvanceOverride && (analysis.intent === 'STRATEGY' || strategyAdvanceOverride.intent !== 'GENERAL_QUESTION' || asksConsultativeGuidance)) {
+      analysis = {
+        ...analysis,
+        ...strategyAdvanceOverride,
+        extractedParams: {
+          ...(analysis.extractedParams || {}),
+          ...(strategyAdvanceOverride.extractedParams || {}),
+        },
+      };
+    }
   }
 
   let retryResearchFindings = [];
@@ -1120,13 +1259,18 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
       const confirmedTotal =
         relationshipMemory.provenanceBreakdown.clientConfirmed.length +
         relationshipMemory.provenanceBreakdown.sourceVerified.length;
+      const activeCampaigns = (relationshipMemory.campaigns || []).filter(
+        (c) => !['CANCELLED', 'COMPLETED'].includes(c.status)
+      );
       if (confirmedTotal < 2 && !ctx.brand.positioning) {
         suggestions.push('We serve B2B buyers and want to grow qualified demo bookings');
       }
       if (!ctx.activeStrategy) {
         suggestions.push(`Create a 90-day marketing strategy for ${ctx.brand.name}`);
-      } else {
-        suggestions.push(`Plan a 4-week launch campaign for ${ctx.brand.name}`);
+      } else if (activeCampaigns.length === 0) {
+        suggestions.push(`Plan a 4-week launch campaign for ${ctx.brand.name} on LinkedIn and Instagram`);
+      } else if (relationshipMemory.contentPlans.length === 0) {
+        suggestions.push(`Build a 2-week content calendar for LinkedIn and Instagram for ${ctx.brand.name}`);
       }
       suggestions.push(`Draft multi-platform posts for LinkedIn and Instagram`);
       if (relationshipMemory.metricsSummary.count === 0) {
@@ -1201,9 +1345,27 @@ Remember:
             }`
           );
         } else {
-          parts.push(
-            `${parts.length + 1}. **Next Growth Opportunity**: Build on active strategy **"${ctx.activeStrategy.title}"** with a focused launch campaign or multi-platform post series.`
+          const activeCampaigns = (relationshipMemory.campaigns || []).filter(
+            (c) => !['CANCELLED', 'COMPLETED'].includes(c.status)
           );
+          if (activeCampaigns.length === 0) {
+            const firstOpp = Array.isArray(ctx.activeStrategy.version?.campaignOpportunities)
+              ? ctx.activeStrategy.version.campaignOpportunities[0]
+              : null;
+            parts.push(
+              `${parts.length + 1}. **Recommended Next Step — Launch Campaign Brief**: Your Marketing Strategy (**"${ctx.activeStrategy.title}"**) is already approved and active. Next, let's build a structured Campaign Brief${
+                firstOpp ? ` (such as **${firstOpp}**)` : ''
+              } with clear milestones and launch copy, or click a quick action below to launch it immediately.`
+            );
+          } else if (relationshipMemory.contentPlans.length === 0) {
+            parts.push(
+              `${parts.length + 1}. **Recommended Next Step — Editorial Content Plan**: Your strategy and campaign (**"${activeCampaigns[0].name}"**) are underway. Next, let's build a 2-week multi-platform content calendar so publishing stays consistent.`
+            );
+          } else {
+            parts.push(
+              `${parts.length + 1}. **Recommended Next Step — Content Production & Distribution**: Strategy, campaign (**"${activeCampaigns[0].name}"**), and content plan are ready. Next, generate fresh social posts or finalize drafts in Content Studio.`
+            );
+          }
         }
         if (m.count > 0) {
           parts.push(

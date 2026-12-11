@@ -375,5 +375,84 @@ export async function decideApproval({
     }),
   ]);
 
+  // Proactively guide the client to logical next steps inside the originating conversation when Strategy or Campaign is approved
+  if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN'].includes(approval.objectType) && approval.workflowId) {
+    try {
+      const [wf, brand] = await Promise.all([
+        prisma.workflow.findFirst({
+          where: { id: approval.workflowId, tenantId },
+          select: { conversationId: true },
+        }),
+        prisma.brand.findFirst({
+          where: { id: approval.brandId, tenantId },
+          select: { name: true },
+        }),
+      ]);
+      const convId = wf?.conversationId;
+      const brandName = brand?.name || 'your brand';
+      if (convId) {
+        const cleanTitle = String(approval.title || '').replace(/^(?:Strategy|Campaign):\s*/i, '').trim();
+        const handoffContent =
+          approval.objectType === 'STRATEGY'
+            ? `Your Marketing Strategy (**${cleanTitle}**) is now **approved and active** for **${brandName}**.\n\nRecommended next steps:\n1. **Launch a Campaign Brief** — turn your strategy pillars into channels, milestones, and launch copy.\n2. **Build a Content Calendar** — map a 2-week multi-platform publishing cadence.\n\nChoose a step below or tell me how you'd like to proceed.`
+            : `Your Campaign (**${cleanTitle}**) is **approved** for **${brandName}**.\n\nRecommended next steps:\n1. **Prepare Launch Posts** — generate and finalize multi-platform post variants in Content Studio.\n2. **Model an Ad Budget** — run an illustrative pre-spend forecast before committing media budget.`;
+
+        const existingHandoff = await prisma.conversationMessage.findFirst({
+          where: {
+            tenantId,
+            conversationId: convId,
+            role: 'AGENCY_MANAGER',
+            content: handoffContent,
+          },
+          select: { id: true },
+        });
+        if (!existingHandoff) {
+          await prisma.conversationMessage.create({
+            data: {
+              tenantId,
+              conversationId: convId,
+              role: 'AGENCY_MANAGER',
+              content: handoffContent,
+              intent: 'GENERAL_QUESTION',
+              riskClass: 'INFORMATIONAL',
+              structuredPayload:
+                approval.objectType === 'STRATEGY'
+                  ? {
+                      type: 'CONSULTATIVE_REPLY',
+                      approvalId: approval.id,
+                      links: [
+                        { label: 'Open Campaigns', path: '/campaigns' },
+                        { label: 'Open Content Studio', path: '/content' },
+                        { label: 'Open Marketing Strategy', path: '/strategy' },
+                      ],
+                      suggestedActions: [
+                        `Plan a 4-week campaign based on our active strategy for ${brandName}`,
+                        `Build a 2-week content calendar for LinkedIn and Instagram for ${brandName}`,
+                        'Draft multi-platform launch posts',
+                      ],
+                    }
+                  : {
+                      type: 'CONSULTATIVE_REPLY',
+                      approvalId: approval.id,
+                      links: [
+                        { label: 'Open Content Studio', path: '/content' },
+                        { label: 'Open Campaigns', path: '/campaigns' },
+                        { label: 'Open Ad Simulation', path: '/performance?tab=simulation' },
+                      ],
+                      suggestedActions: [
+                        `Draft multi-platform launch posts for "${cleanTitle}"`,
+                        'Simulate a $1,500 ad budget over 30 days',
+                      ],
+                    },
+              correlationId,
+            },
+          });
+        }
+      }
+    } catch {
+      // Non-critical conversation handoff failure must never fail approval recording
+    }
+  }
+
   return updatedApproval;
 }
