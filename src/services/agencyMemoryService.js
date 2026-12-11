@@ -524,13 +524,12 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
       workspaceLabel: 'Open Campaigns',
     };
   } else if (memory.ctx.activeStrategy) {
-    const stratName = trimShortText(memory.ctx.activeStrategy.title, 40);
     opportunityCard = {
       id: 'opportunity',
       accent: 'amber',
       icon: 'lightbulb',
       title: 'A campaign opportunity',
-      description: `Turn "${stratName}" into a timely launch campaign.`,
+      description: `Build on your active strategy with a timely launch campaign.`,
       prompt: `Based on our active strategy "${memory.ctx.activeStrategy.title}" for ${brand.name}, recommend a focused campaign opportunity with rationale and next steps.`,
       workspaceHref: '/campaigns',
       workspaceLabel: 'Open Campaigns',
