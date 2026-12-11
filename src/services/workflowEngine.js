@@ -579,7 +579,9 @@ export async function runWorkflow(workflowId, correlationId = null) {
         new Set(completedOutputs.flatMap((o) => o.evidence_refs || []).filter(Boolean))
       ).slice(0, 5);
       const assumptionsList = completedOutputs.flatMap((o) => o.assumptions || []).slice(0, 4);
-      const summaryText = `Completed **${wf.title}** for **${wf.brand.name}** (${completedOutputs.length} specialist step(s)).${
+      const summaryText = `I've finished preparing **${wf.title}** for **${wf.brand.name}**.${
+        approvalNeeded ? '\n\nPlease review the prepared deliverable and let me know if you approve or want adjustments.' : ''
+      }${
         isEmptyPublishCheck && publishReport?.rationale ? `\n\n${publishReport.rationale}` : ''
       }${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
 

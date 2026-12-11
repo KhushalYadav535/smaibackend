@@ -5,6 +5,13 @@ import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
+import {
+  AGENCY_MANAGER_CORE_PROMPT,
+  buildCompactRelationshipPromptContext,
+  extractAndPersistConversationFacts,
+  formatHumanWorkflowSteps,
+  loadClientRelationshipMemory,
+} from './agencyMemoryService.js';
 
 const IntentAnalysisSchema = z.object({
   intent: z.enum([
@@ -105,11 +112,25 @@ function extractPlanTiming(messageText) {
   };
 }
 
+function isConsultativePivotMessage(messageText) {
+  const lower = String(messageText || '').toLowerCase().trim();
+  const isConsultativeAdviceAsk =
+    /\b(?:suggest\s+(?:next\s+)?marketing\s+focus|recommend\s+what\s+i\s+should|help\s+me\s+(?:capture|onboard|clarify|understand)|what\s+should\s+we\s+(?:create|do|focus\s+on)\s+next|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data)\b/i.test(lower) ||
+    (/\bsuggest\b/i.test(lower) && /\bopportunity\b/i.test(lower));
+  const isExplicitProfileShare =
+    /\b(?:we\s+(?:sell|offer|serve|build|manufacture|provide|operate\s+in)|our\s+(?:main\s+|flagship\s+)?(?:products?|services?|customers?|target\s+audience|target\s+market|goal|objective|brand\s+voice|tone)\s+(?:is|are)|update\s+(?:our\s+)?(?:brand\s+)?(?:profile|brain)|remember\s+for\s+our\s+brand)\b/i.test(lower) &&
+    !/\b(?:create|generate|build|draft|write|plan|launch|simulate)\s+(?:a\s+|an\s+|new\s+)?(?:marketing\s+)?(?:strategy|campaign|content|post|posts|calendar|plan|ad)\b/i.test(lower);
+  const asksDifferentWorkflow =
+    /\b(?:latest\s+(?:headlines|news)|live\s+sources?|analyze\s+(?:our\s+)?performance|publish\s+the\s+approved)\b/i.test(lower);
+  return { isConsultativeAdviceAsk, isExplicitProfileShare, asksDifferentWorkflow };
+}
+
 function heuristicIntentClassification(messageText, ctx, pendingClarification) {
   const lower = messageText.toLowerCase();
+  const { isConsultativeAdviceAsk, isExplicitProfileShare, asksDifferentWorkflow } = isConsultativePivotMessage(messageText);
 
-  // If answering a pending clarification question, preserve original intent and merge answer!
-  if (pendingClarification) {
+  // If answering a pending clarification question, preserve original intent and merge answer — UNLESS user pivoted to a different topic/advice ask!
+  if (pendingClarification && !isConsultativeAdviceAsk && !isExplicitProfileShare && !asksDifferentWorkflow) {
     const platforms = [];
     if (lower.includes('linkedin')) platforms.push('LINKEDIN');
     if (lower.includes('instagram') || lower.includes('ig')) platforms.push('INSTAGRAM');
@@ -134,6 +155,27 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
         budget: parsedBudget || 1500,
         durationDays: parsedDurationDays || 30,
       },
+    };
+  }
+
+  // Detect consultative requests / onboarding checks where advice & dialogue come before running workflows
+  if (isExplicitProfileShare) {
+    return {
+      intent: 'PROFILE_UPDATE',
+      riskClass: 'MATERIAL_RECORD_CHANGE',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
+    };
+  }
+
+  if (isConsultativeAdviceAsk && !/\b(?:create|generate|draft|write|build|simulate|publish)\b/i.test(lower)) {
+    return {
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { objective: messageText },
     };
   }
 
@@ -233,6 +275,25 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
   }
 
   if (lower.includes('campaign') || lower.includes('launch')) {
+    if (wordCount <= 4 && !/\b(?:\d+[-\s]*week|linkedIn|instagram)\b/i.test(lower)) {
+      return {
+        intent: 'CAMPAIGN',
+        riskClass: 'MATERIAL_RECORD_CHANGE',
+        needsClarification: true,
+        clarificationQuestion: {
+          field: 'campaign_goal_and_channels',
+          question: `What business goal or offer should this campaign focus on for ${ctx.brand.name}, and which channels or timeframe work best?`,
+          whyItMatters: 'Aligning the campaign objective, target audience, and channel mix up front avoids generic briefs.',
+          required: true,
+          suggestedOptions: [
+            '4-week product launch across LinkedIn & Instagram',
+            '30-day lead-generation campaign on LinkedIn',
+            'Seasonal customer promotion on Instagram & Facebook',
+          ],
+        },
+        extractedParams: {},
+      };
+    }
     return {
       intent: 'CAMPAIGN',
       riskClass: 'MATERIAL_RECORD_CHANGE',
@@ -304,17 +365,21 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification) {
     if (lower.includes('facebook')) platforms.push('FACEBOOK');
     if (lower.includes('twitter') || /\bx\b/.test(lower)) platforms.push('X');
 
-    if (wordCount <= 3 && platforms.length === 0) {
+    if (wordCount <= 4 && platforms.length === 0) {
       return {
         intent: 'POST_GENERATION',
         riskClass: 'INTERNAL_DRAFT',
         needsClarification: true,
         clarificationQuestion: {
           field: 'topic_and_platforms',
-          question: 'Which topic or offer should this post highlight, and which platforms should we adapt it for?',
+          question: `Which topic, product, or announcement should these posts highlight for ${ctx.brand.name}, and which platforms do you want to prioritize?`,
           whyItMatters: 'Platform character limits and visual direction differ substantially across LinkedIn, Instagram, Facebook, and X.',
           required: true,
-          suggestedOptions: ['Product launch on LinkedIn & X', 'Customer story on Instagram & Facebook', 'Educational tip across LinkedIn & Instagram'],
+          suggestedOptions: [
+            'Product launch post for LinkedIn & Instagram',
+            'Customer story post for Instagram & Facebook',
+            'Educational thought-leadership post on LinkedIn & X',
+          ],
         },
         extractedParams: {},
       };
@@ -493,41 +558,50 @@ async function executeHandleAgencyConversationMessage({
     throw new Error('Conversation not found in active tenant scope.');
   }
 
-  const ctx = await getBrandContextPackage({
+  const [ctx, hydratedAssets, hydratedDocs] = await Promise.all([
+    getBrandContextPackage({
+      tenantId,
+      businessId: conversation.businessId,
+      brandId: conversation.brandId,
+    }),
+    attachmentIds?.length
+      ? prisma.creativeAsset.findMany({
+          where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
+          select: {
+            id: true,
+            originalFilename: true,
+            mimeType: true,
+            storageKey: true,
+            width: true,
+            height: true,
+            rightsNotes: true,
+            aiMetadata: true,
+          },
+        })
+      : Promise.resolve([]),
+    attachmentIds?.length
+      ? prisma.knowledgeDocument.findMany({
+          where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
+          select: {
+            id: true,
+            title: true,
+            originalFilename: true,
+            mimeType: true,
+            extractedText: true,
+            proposedFacts: true,
+          },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const relationshipMemory = await loadClientRelationshipMemory({
     tenantId,
     businessId: conversation.businessId,
     brandId: conversation.brandId,
+    ctx,
+    excludeConversationId: conversation.id,
   });
-
-  // Hydrate referenced creative assets / knowledge documents strictly within tenant + brand scope
-  const hydratedAssets = attachmentIds?.length
-    ? await prisma.creativeAsset.findMany({
-        where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
-        select: {
-          id: true,
-          originalFilename: true,
-          mimeType: true,
-          storageKey: true,
-          width: true,
-          height: true,
-          rightsNotes: true,
-          aiMetadata: true,
-        },
-      })
-    : [];
-  const hydratedDocs = attachmentIds?.length
-    ? await prisma.knowledgeDocument.findMany({
-        where: { tenantId, brandId: conversation.brandId, id: { in: attachmentIds } },
-        select: {
-          id: true,
-          title: true,
-          originalFilename: true,
-          mimeType: true,
-          extractedText: true,
-          proposedFacts: true,
-        },
-      })
-    : [];
+  const relationshipPromptContext = buildCompactRelationshipPromptContext(relationshipMemory);
 
   // Also include recent attachments uploaded earlier in this thread if no new IDs were passed
   let threadContextAssets = hydratedAssets;
@@ -621,14 +695,29 @@ async function executeHandleAgencyConversationMessage({
   });
 
   // 2. Classify intent, risk, and whether material clarification is needed
-  const pendingClarification = conversation.pendingClarification;
-  const systemPrompt = `You are the Agency Manager, the central orchestrator of an AI digital marketing agency for brand "${ctx.brand.name}".
-Analyze the user's message alongside confirmed Brand Brain facts and any pending clarification state.
-RULES (Progressive Discovery v2.0 Section 4.3):
+  const pivotSignals = isConsultativePivotMessage(messageText);
+  const pendingClarification =
+    conversation.pendingClarification &&
+    !pivotSignals.isConsultativeAdviceAsk &&
+    !pivotSignals.isExplicitProfileShare &&
+    !pivotSignals.asksDifferentWorkflow
+      ? conversation.pendingClarification
+      : null;
+  if (conversation.pendingClarification && !pendingClarification && !regenerateReply) {
+    await prisma.conversation.update({
+      where: { id: conversation.id },
+      data: { pendingClarification: null },
+    });
+  }
+  const systemPrompt = `${AGENCY_MANAGER_CORE_PROMPT}
+
+Classify the client's message for brand "${ctx.brand.name}" using loaded Relationship Memory and pending clarification state.
+ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
+- CONSULTATIVE ADVICE & ONBOARDING: Open-ended strategic discussions, "Suggest next marketing focus", recommending what to approve first, or onboarding conversations MUST be classified as intent="GENERAL_QUESTION" unless the user asks to create/generate a specific strategy, campaign plan, content plan, post, or simulation. When the client shares new brand/business/audience/objective facts to remember, classify as intent="PROFILE_UPDATE".
 - RESEARCH ROUTING RULE: Any request asking for latest/recent news, current headlines, live web sources/links, citations, competitor analysis, or market/industry trends MUST be classified as intent="RESEARCH" (riskClass="RECOMMENDATION") with extractedParams.researchCategory set appropriately — NEVER classify these as GENERAL_QUESTION.
 - CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
 - PERFORMANCE_ANALYSIS vs AD_SIMULATION RULE: Questions asking to analyze performance, identify top-performing channels, CTR, CPC, CPL, cost per lead, or imported metrics are ALWAYS intent="PERFORMANCE_ANALYSIS". Only pick "AD_SIMULATION" when the user explicitly asks to simulate, forecast, or model a hypothetical ad budget/spend scenario.
-- Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
+- Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy/campaign request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
 - If the user provided enough context OR is answering a pending clarification question, set needsClarification: false and extract parameters cleanly.
 - Never ask for facts already confirmed in Brand Brain.`;
 
@@ -636,11 +725,7 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     messageText,
     pendingClarification,
     skipClarification,
-    brandName: ctx.brand.name,
-    brandPreferredChannels: ctx.brand.preferredChannels,
-    brandAudience: ctx.brand.targetAudience,
-    confirmedBrainFacts: ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`),
-    hasActiveStrategy: Boolean(ctx.activeStrategy),
+    relationshipMemory: relationshipPromptContext,
     attachedAssets: hydratedAssets.map((a) => ({ id: a.id, filename: a.originalFilename, rightsNotes: a.rightsNotes })),
     attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title, excerpt: (d.extractedText || '').slice(0, 600) })),
     recentHistory: conversation.messages.slice(0, 4).reverse().map((m) => ({ role: m.role, content: m.content.slice(0, 200) })),
@@ -733,6 +818,21 @@ RULES (Progressive Discovery v2.0 Section 4.3):
           ? 'MARKET_INDUSTRY'
           : 'GENERAL_WEB',
       },
+    };
+  }
+
+  // Deterministic consultative backstop: advisory & onboarding briefing prompts stay in Consultative Mode instead of prematurely spawning records
+  const asksConsultativeGuidance =
+    /\b(?:suggest\s+(?:a\s+)?(?:focused\s+)?(?:marketing\s+or\s+)?campaign\s+opportunity|suggest\s+(?:next\s+)?marketing\s+focus|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data|recommend\s+what\s+i\s+should)\b/i.test(
+      messageText
+    ) && !/\b(?:create|generate|draft|write|build|simulate|publish)\b/i.test(messageText);
+  if (!regenerateReply && !pendingClarification && asksConsultativeGuidance) {
+    analysis = {
+      ...analysis,
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
     };
   }
 
@@ -881,36 +981,40 @@ RULES (Progressive Discovery v2.0 Section 4.3):
 
   // 3. Handle immediate informational / status queries directly
   if (effectiveIntent === 'ACTIVITY_STATUS') {
-    const [workflows, pendingApprovals] = await Promise.all([
-      prisma.workflow.findMany({
-        where: { tenantId, brandId: conversation.brandId },
-        orderBy: { updatedAt: 'desc' },
-        take: 5,
-      }),
-      prisma.approval.findMany({
-        where: { tenantId, brandId: conversation.brandId, status: 'PENDING' },
-        take: 5,
-      }),
-    ]);
+    const workflows = relationshipMemory.workflows || [];
+    const pendingApprovals = relationshipMemory.pendingApprovals || [];
 
     const statusLines =
       workflows.length > 0
-        ? workflows.map((w) => `• **${w.title}** — \`${w.status}\` (${w.progressPct}%)`).join('\n')
-        : 'No workflows have run yet for this brand.';
+        ? workflows.map((w) => `• **${w.title}** — \`${w.status.replace(/_/g, ' ')}\` (${w.progressPct}%)${w.nextAction ? ` — ${w.nextAction}` : ''}`).join('\n')
+        : `No agency deliverables are currently in progress for **${ctx.brand.name}**.`;
+
+    const approvalGuidance =
+      pendingApprovals.length > 0
+        ? `\n\n**Needs your sign-off (${pendingApprovals.length}):**\n${pendingApprovals
+            .slice(0, 4)
+            .map((a) => `• ${a.objectType.replace(/_/g, ' ')}: **${a.title}**`)
+            .join('\n')}\n\nRecommended next step: review these pending items in the Approvals queue so we can move them forward.`
+        : '\n\nYour approval queue is completely clear.';
+
+    const links = [
+      ...(pendingApprovals.length > 0 ? [{ label: 'Open Approvals Queue', path: '/activities?tab=approvals' }] : []),
+      { label: 'Open Agency Activities', path: '/activities' },
+    ];
 
     const assistantMsg = await prisma.conversationMessage.create({
       data: {
         tenantId,
         conversationId: conversation.id,
         role: 'AGENCY_MANAGER',
-        content: `Here is the live agency status for **${ctx.brand.name}**:\n\n${statusLines}\n\nPending human approvals: **${pendingApprovals.length}**.`,
+        content: `Here is where things stand for **${ctx.brand.name}**:\n\n${statusLines}${approvalGuidance}`,
         intent: 'ACTIVITY_STATUS',
         riskClass: 'INFORMATIONAL',
         structuredPayload: {
           type: 'STATUS_SUMMARY',
           workflows,
           pendingApprovalsCount: pendingApprovals.length,
-          links: [{ label: 'Open Agency Activities', path: '/activities' }],
+          links,
         },
         correlationId,
       },
@@ -934,32 +1038,40 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       facts: Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`) : [],
     }));
     const latestAssistant = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER');
-    const recentBrandWorkflows = regenerateReply
-      ? await prisma.workflow.findMany({
-          where: { tenantId, brandId: conversation.brandId },
-          orderBy: { updatedAt: 'desc' },
-          select: { title: true, intent: true, status: true, nextAction: true },
-          take: 3,
-        })
-      : [];
-    const enrichedUserPrompt =
-      attachedAssetsSummary.length > 0 || attachedDocsSummary.length > 0 || regenerateReply
-        ? JSON.stringify({
-            question: messageText,
-            ...(attachedAssetsSummary.length ? { attachedImages: attachedAssetsSummary } : {}),
-            ...(attachedDocsSummary.length ? { attachedDocuments: attachedDocsSummary } : {}),
-            ...(retryResearchFindings.length ? { liveResearchFindings: retryResearchFindings } : {}),
-            ...(regenerateReply
-              ? {
-                  retryInstruction: retryResearchFindings.length
-                    ? 'Provide a fresh, distinct research synthesis citing the supplied liveResearchFindings URLs and publishers without launching duplicate workflows. NEVER say you lack access to live sources.'
-                    : 'Provide a fresh, distinct restatement or next-step recommendation without launching duplicate workflows.',
-                  previousReply: latestAssistant?.content?.slice(0, 600) || '',
-                  recentWorkflows: recentBrandWorkflows,
-                }
-              : {}),
-          })
-        : messageText;
+    const recentBrandWorkflows = regenerateReply ? relationshipMemory.workflows.slice(0, 3) : [];
+
+    let profileSaveResult = null;
+    if (effectiveIntent === 'PROFILE_UPDATE' && !regenerateReply) {
+      profileSaveResult = await extractAndPersistConversationFacts({
+        tenantId,
+        businessId: conversation.businessId,
+        brandId: conversation.brandId,
+        brandName: ctx.brand.name,
+        conversationTitle: conversation.title,
+        messageText,
+        userId,
+        correlationId,
+      }).catch(() => ({ savedFacts: [], conflicts: [] }));
+    }
+
+    const enrichedUserPrompt = JSON.stringify({
+      clientMessage: messageText,
+      relationshipMemory: relationshipPromptContext,
+      ...(profileSaveResult?.savedFacts?.length ? { newlyConfirmedAndSavedToBrandBrain: profileSaveResult.savedFacts } : {}),
+      ...(profileSaveResult?.conflicts?.length ? { brandBrainConflictsRequiringResolution: profileSaveResult.conflicts } : {}),
+      ...(attachedAssetsSummary.length ? { attachedImages: attachedAssetsSummary } : {}),
+      ...(attachedDocsSummary.length ? { attachedDocuments: attachedDocsSummary } : {}),
+      ...(retryResearchFindings.length ? { liveResearchFindings: retryResearchFindings } : {}),
+      ...(regenerateReply
+        ? {
+            retryInstruction: retryResearchFindings.length
+              ? 'Provide a fresh, distinct research synthesis citing the supplied liveResearchFindings URLs and publishers without launching duplicate deliverables. NEVER say you lack access to live sources.'
+              : 'Provide a fresh, distinct consultative perspective or next-step recommendation without launching duplicate deliverables.',
+            previousReply: latestAssistant?.content?.slice(0, 600) || '',
+            recentActivities: recentBrandWorkflows,
+          }
+        : {}),
+    });
 
     const formatResearchFallback = () => {
       const bullets = retryResearchFindings
@@ -968,42 +1080,141 @@ RULES (Progressive Discovery v2.0 Section 4.3):
       return `Alternative live research synthesis for **${ctx.brand.name}** (${retryResearchFindings.length} verified source(s)):\n\n${bullets}\n\nNext step: apply these findings in Brand Brain Research History or launch an updated strategy draft.`;
     };
 
+    const buildConsultativeLinks = () => {
+      const links = [];
+      const pushLink = (label, path) => {
+        if (!links.some((l) => l.path === path)) links.push({ label, path });
+      };
+      const lowerMsg = messageText.toLowerCase();
+      if (retryLinkedResearchWorkflowId) {
+        pushLink('Open Agency Activities', '/activities');
+      }
+      if (relationshipMemory.pendingApprovals.length > 0 && /\b(?:review|approv|feedback|pending)\b/.test(lowerMsg)) {
+        pushLink('Open Approvals Queue', '/activities?tab=approvals');
+      }
+      if (/\b(?:draft|content|post|posts|publish|copy)\b/.test(lowerMsg)) {
+        pushLink('Open Content Studio', '/content');
+      }
+      if (/\b(?:campaign|launch|offer|opportunity)\b/.test(lowerMsg)) {
+        pushLink('Open Campaigns', '/campaigns');
+      }
+      if (/\b(?:strategy|positioning|focus|roadmap|channel)\b/.test(lowerMsg)) {
+        pushLink('Open Marketing Strategy', '/strategy');
+      }
+      if (/\b(?:performance|metric|metrics|kpi|roi|budget|ad)\b/.test(lowerMsg)) {
+        pushLink('Open Performance & Ad Simulation', '/performance');
+      }
+      if (/\b(?:onboard|brand|audience|product|profile|brain)\b/.test(lowerMsg) || effectiveIntent === 'PROFILE_UPDATE') {
+        pushLink('Open Brand Brain', '/brands');
+      }
+      if (links.length === 0) {
+        if (relationshipMemory.pendingApprovals.length > 0) pushLink('Open Approvals Queue', '/activities?tab=approvals');
+        if (ctx.activeStrategy) pushLink('Open Marketing Strategy', '/strategy');
+        pushLink('Open Brand Brain', '/brands');
+      }
+      return links.slice(0, 3);
+    };
+
+    const buildSuggestedFollowUps = () => {
+      const suggestions = [];
+      const confirmedTotal =
+        relationshipMemory.provenanceBreakdown.clientConfirmed.length +
+        relationshipMemory.provenanceBreakdown.sourceVerified.length;
+      if (confirmedTotal < 2 && !ctx.brand.positioning) {
+        suggestions.push('We serve B2B buyers and want to grow qualified demo bookings');
+      }
+      if (!ctx.activeStrategy) {
+        suggestions.push(`Create a 90-day marketing strategy for ${ctx.brand.name}`);
+      } else {
+        suggestions.push(`Plan a 4-week launch campaign for ${ctx.brand.name}`);
+      }
+      suggestions.push(`Draft multi-platform posts for LinkedIn and Instagram`);
+      if (relationshipMemory.metricsSummary.count === 0) {
+        suggestions.push('Simulate a $1,500 multi-channel ad budget over 30 days');
+      } else {
+        suggestions.push(`Analyze our performance for ${ctx.brand.name} and top channels`);
+      }
+      return suggestions.slice(0, 3);
+    };
+
     const textRes = await generateText({
       capability: 'default',
       temperature: allowDuplicate || regenerateReply ? 0.65 : 0.35,
-      systemPrompt: `You are the Agency Manager for brand "${ctx.brand.name}". Answer clearly, concisely, and helpfully for a business owner without marketing jargon. Always stay grounded in confirmed facts (${JSON.stringify(
-        ctx.confirmedFacts.map((f) => `${f.title}: ${f.value}`)
-      )}).${
+      systemPrompt: `${AGENCY_MANAGER_CORE_PROMPT}
+
+Active client brand: "${ctx.brand.name}" (Business: "${ctx.business?.name || 'Client Business'}").
+Remember:
+- Use the supplied relationshipMemory (clientConfirmed vs sourceVerified vs unconfirmedOrInferred facts) accurately — never repeat questions already confirmed, never treat AI-inferred/unconfirmed facts as confirmed, and never mention other brands.
+- If newlyConfirmedAndSavedToBrandBrain is present, concisely confirm what you recorded in Brand Brain and ask if anything should be refined or if they are ready for the next marketing step.
+- If the user asks what to focus on next, review pending approvals, campaign/strategy gaps, and performance trends, give 1-2 clear prioritized recommendations with rationale and trade-offs, and offer to prepare the deliverable or ask a focused question.
+- Keep responses concise, warm, structured, and written in business English.${
         retryResearchFindings.length
-          ? ' CRITICAL RESEARCH RULE: liveResearchFindings contains real, verified public web sources already fetched by the Research Agent. Synthesize them using a fresh framing and include the exact https:// source URLs and publishers verbatim. NEVER claim that you lack access to live news sources, real-time updates, or links.'
+          ? '\n- CRITICAL RESEARCH RULE: liveResearchFindings contains real, verified public web sources already fetched. Synthesize them using fresh framing and include exact https:// source URLs and publishers verbatim. NEVER claim you lack live sources or links.'
           : regenerateReply
-          ? ' Write a fresh, varied response angle and actionable next-step guidance based on existing workflows and Brand Brain context without duplicating prior phrasing.'
+          ? '\n- Provide a fresh, varied consultative angle and actionable next-step guidance without duplicating prior phrasing.'
           : ''
-      } When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly in your answer instead of claiming you cannot view images. Never invent metrics or fake claims.`,
+      }
+- When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly instead of claiming you cannot view images.`,
       userPrompt: enrichedUserPrompt,
       imageParts: assetImageParts,
       offlineFallback: () => {
         if (retryResearchFindings.length > 0) {
           return formatResearchFallback();
         }
+        if (profileSaveResult?.savedFacts?.length) {
+          const savedList = profileSaveResult.savedFacts.map((f) => `• **${f.title}**: ${f.value}`).join('\n');
+          const conflictNote = profileSaveResult.conflicts?.length
+            ? `\n\nNotice: ${profileSaveResult.conflicts.map((c) => `"${c.title}" conflicts with your previously confirmed note — you can resolve it in Brand Brain`).join('; ')}.`
+            : '';
+          return `Thank you — I've saved these confirmed details into **${ctx.brand.name}**'s Brand Brain:\n\n${savedList}${conflictNote}\n\nWould you like me to build a focused marketing strategy around this next, or refine any of those details first?`;
+        }
         if (regenerateReply) {
           const wfSummary = recentBrandWorkflows[0]
-            ? ` Latest activity "${recentBrandWorkflows[0].title}" is ${recentBrandWorkflows[0].status}.`
+            ? ` Your most recent deliverable ("${recentBrandWorkflows[0].title}") is currently ${recentBrandWorkflows[0].status.replace(/_/g, ' ').toLowerCase()}.`
             : '';
-          return `Alternative summary for **${ctx.brand.name}** (${ctx.confirmedFacts.length} confirmed Brand Brain facts):${wfSummary} Next steps: review pending approvals in Agency Activities or refine deliverables directly in Strategy, Campaigns, or Content Studio.`;
+          return `Looking at **${ctx.brand.name}** with fresh eyes:${wfSummary} With ${ctx.confirmedFacts.length} verified Brand Brain insights loaded, my recommendation is to review any items awaiting approval first, then focus on your highest-leverage channel mix.`;
         }
         if (attachedAssetsSummary.length > 0) {
           const img = attachedAssetsSummary[0];
-          return `For **${ctx.brand.name}**, looking at attached image **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'Visual creative asset is attached and ready for campaign/post use.'}`;
+          return `For **${ctx.brand.name}**, reviewing attached visual **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'The visual is attached and ready to anchor an upcoming post or campaign brief.'} Would you like me to draft post copy tailored around this visual?`;
         }
-        if (allowDuplicate && latestAssistant?.content) {
-          return `Fresh perspective for **${ctx.brand.name}**: with ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
-            ctx.activeStrategy ? ` and active strategy "${ctx.activeStrategy.title}"` : ''
-          }, focus your next step on approving queued deliverables or testing channel-specific variants.`;
+        const pendingCount = relationshipMemory.pendingApprovals.length;
+        const m = relationshipMemory.metricsSummary;
+        const confirmedCount =
+          relationshipMemory.provenanceBreakdown.clientConfirmed.length +
+          relationshipMemory.provenanceBreakdown.sourceVerified.length;
+        const parts = [];
+        if (pendingCount > 0) {
+          parts.push(
+            `1. **Immediate Priority — Review Pending Deliverables (${pendingCount})**: Clear ${pendingCount === 1 ? 'this item' : 'these items'} awaiting your sign-off (${relationshipMemory.pendingApprovals
+              .slice(0, 2)
+              .map((a) => `"${a.title}"`)
+              .join(', ')}) so work stays moving.`
+          );
         }
-        return `For **${ctx.brand.name}**, I have ${ctx.confirmedFacts.length} confirmed Brand Brain facts loaded${
-          ctx.activeStrategy ? ` and an active strategy ("${ctx.activeStrategy.title}")` : ''
-        }. Tell me whenever you'd like me to:\n1. Generate a marketing strategy\n2. Plan a campaign brief\n3. Draft multi-platform posts\n4. Simulate advertising costs across Meta, Google, or LinkedIn.`;
+        if (!ctx.activeStrategy) {
+          parts.push(
+            `${parts.length + 1}. **Foundation**: ${
+              confirmedCount < 2
+                ? `Share a quick sentence on ${ctx.brand.name}'s core offer and ideal customers so we can align your 90-day strategy.`
+                : `You have ${confirmedCount} verified Brand Brain insights ready — let's turn them into an active Marketing Strategy to guide campaigns and posts.`
+            }`
+          );
+        } else {
+          parts.push(
+            `${parts.length + 1}. **Next Growth Opportunity**: Build on active strategy **"${ctx.activeStrategy.title}"** with a focused launch campaign or multi-platform post series.`
+          );
+        }
+        if (m.count > 0) {
+          parts.push(
+            `${parts.length + 1}. **Performance Snapshot**: Across ${m.count} recorded entr${m.count === 1 ? 'y' : 'ies'}, you have **${m.totalImpressions.toLocaleString()} impressions**, **${m.totalEngagements.toLocaleString()} engagements**, and **${m.totalLeads} leads**.`
+          );
+        } else {
+          parts.push(
+            `${parts.length + 1}. **Measurement & Budget**: No metrics are imported yet — we can define key target KPIs or run an illustrative pre-spend budget simulation before committing spend.`
+          );
+        }
+        return `Here is my recommendation for **${ctx.brand.name}**:\n\n${parts.join('\n\n')}\n\nWhat would you like to tackle first?`;
       },
     });
 
@@ -1013,6 +1224,8 @@ RULES (Progressive Discovery v2.0 Section 4.3):
         ? formatResearchFallback()
         : textRes.text;
 
+    const contextualLinks = buildConsultativeLinks();
+    const suggestedActions = buildSuggestedFollowUps();
     const assistantMsg = await prisma.conversationMessage.create({
       data: {
         tenantId,
@@ -1021,15 +1234,18 @@ RULES (Progressive Discovery v2.0 Section 4.3):
         content: finalReplyText,
         intent: effectiveIntent,
         riskClass: effectiveIntent === 'RESEARCH' ? 'RECOMMENDATION' : 'INFORMATIONAL',
-        ...(retryLinkedResearchWorkflowId
+        structuredPayload: retryLinkedResearchWorkflowId
           ? {
-              structuredPayload: {
-                type: 'WORKFLOW_LAUNCHED',
-                workflowId: retryLinkedResearchWorkflowId,
-                links: [{ label: 'View Activity & Tasks', path: '/activities', id: retryLinkedResearchWorkflowId }],
-              },
+              type: 'WORKFLOW_LAUNCHED',
+              workflowId: retryLinkedResearchWorkflowId,
+              links: [{ label: 'View Activity & Tasks', path: '/activities', id: retryLinkedResearchWorkflowId }],
             }
-          : {}),
+          : {
+              type: 'CONSULTATIVE_REPLY',
+              links: contextualLinks,
+              suggestedActions,
+              ...(profileSaveResult?.savedFacts?.length ? { savedFacts: profileSaveResult.savedFacts } : {}),
+            },
         correlationId,
       },
     });
@@ -1283,16 +1499,14 @@ RULES (Progressive Discovery v2.0 Section 4.3):
     correlationId,
   });
 
-  const planStepsText = taskDefinitions
-    .map((t, i) => `${i + 1}. **${t.assignedCapability.replace('_', ' ')}** — ${t.objective}`)
-    .join('\n');
+  const planStepsText = formatHumanWorkflowSteps(taskDefinitions);
 
   const assistantMsg = await prisma.conversationMessage.create({
     data: {
       tenantId,
       conversationId: conversation.id,
       role: 'AGENCY_MANAGER',
-      content: `On it! I've started a workflow for **${ctx.brand.name}** (**${workflowTitle}**):\n\n${planStepsText}\n\nYou can track real-time progress right here or in **Agency Activities**.`,
+      content: `I'm on it for **${ctx.brand.name}** (**${workflowTitle}**). Here is what our agency team is preparing:\n\n${planStepsText}\n\nYour deliverables will appear right here as soon as they're ready, and anything requiring your approval will be queued for review.`,
       intent: effectiveIntent,
       riskClass: analysis.riskClass,
       structuredPayload: {

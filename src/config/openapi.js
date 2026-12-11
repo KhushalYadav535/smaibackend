@@ -83,6 +83,7 @@ export const openApiDocument = {
       patch: { summary: 'Update brand research permissions' },
     },
     '/brands/{brandId}/research-jobs': { post: { summary: 'Execute permitted research job' } },
+    '/brands/{brandId}/agency-briefing': { get: { summary: 'Get proactive Agency Manager greeting and three workspace-grounded briefing cards' } },
     '/conversations': {
       get: { summary: 'List conversations for brand' },
       post: { summary: 'Create new conversation thread' },

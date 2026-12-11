@@ -3775,3 +3775,200 @@ test('28. Run 15 QA regressions: Z10 rapid double-submit dedup, S7 word-boundary
   assert.equal(exportRes.status, 200);
   assert.equal(exportRes.data.interaction.status, 'EXPORTED');
 });
+
+
+test('29. Agency Manager first-screen briefing API, relationship memory, conversational fact capture, consultative mode & isolation', async () => {
+  const uniq = Date.now() + 929;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Santosh Founder',
+      email: `santosh_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `FirstScreen Co ${uniq}`,
+      businessName: 'Verdant Home Test',
+      brandName: 'Verdant Spray',
+    },
+  });
+  assert.equal(reg.status, 201);
+  createdTenantIds.push(reg.data.tenant.id);
+
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandAId = reg.data.defaultBrandId;
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Isolated Brand B' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandBId = brandBRes.data.brand.id;
+
+  // Initial briefing for sparse onboarding brand (honest zero-metrics, 3 cards)
+  const initialBrief = await api(`/brands/${brandAId}/agency-briefing`, { token });
+  assert.equal(initialBrief.status, 200);
+  const b1 = initialBrief.data.briefing;
+  assert.equal(b1.userFirstName, 'Santosh');
+  assert.equal(b1.needsOnboarding, true);
+  assert.equal(b1.cards.length, 3);
+  assert.equal(b1.cards[0].id, 'review');
+  assert.equal(b1.cards[2].id, 'performance');
+  assert.match(b1.cards[2].description, /No metrics imported yet/i);
+  assert.equal(b1.memorySnapshot.metricsCount, 0);
+
+  // Create conversation and test consultative PROFILE_UPDATE + CLARIFICATION + CONSULTATIVE_REPLY
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId: brandAId, title: 'Santosh Onboarding Session' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+
+  const shareFactsMsg = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message:
+        'We sell refillable home sprays, our target audience is eco-conscious families in Canada, and our goal is 500 monthly subscriptions.',
+    },
+  });
+  assert.equal(shareFactsMsg.status, 201);
+  assert.equal(shareFactsMsg.data.assistantMessage.intent, 'PROFILE_UPDATE');
+  assert.ok((shareFactsMsg.data.assistantMessage.structuredPayload?.savedFacts || []).length >= 2);
+
+  const brainAfterShare = await api(`/brands/${brandAId}/brain`, { token });
+  assert.equal(brainAfterShare.status, 200);
+  assert.ok(brainAfterShare.data.confirmedFacts.length >= 2);
+  assert.ok(brainAfterShare.data.confirmedFacts.some((f) => /Canada|families/i.test(f.value)));
+
+  // Vague 3-word "Plan a campaign" asks a focused consultative question instead of blindly spawning
+  const vagueCampMsg = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Plan a campaign' },
+  });
+  assert.equal(vagueCampMsg.status, 201);
+  assert.equal(vagueCampMsg.data.workflow, null);
+  assert.equal(vagueCampMsg.data.assistantMessage.structuredPayload?.type, 'CLARIFICATION_CARD');
+
+  // Consultative starter ask provides plain business guidance + workspace links + follow-ups without exposing agent IDs
+  const adviceMsg = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Suggest next marketing focus' },
+  });
+  assert.equal(adviceMsg.status, 201);
+  assert.equal(adviceMsg.data.workflow, null);
+  assert.equal(adviceMsg.data.assistantMessage.structuredPayload?.type, 'CONSULTATIVE_REPLY');
+  assert.ok((adviceMsg.data.assistantMessage.structuredPayload?.links || []).length >= 1);
+  assert.ok((adviceMsg.data.assistantMessage.structuredPayload?.suggestedActions || []).length >= 1);
+  assert.equal(/\b(?:campaign_planner|content_creator|marketing_strategist)\b/.test(adviceMsg.data.assistantMessage.content), false);
+
+  // Add 1 pending content approval, 1 campaign, and 2 metric periods (+28% genuine engagement delta)
+  const contentRes = await api(`/brands/${brandAId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Verdant Spring Refill Drop',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      coreCopy: 'Switch to reusable glass home care.',
+    },
+  });
+  assert.equal(contentRes.status, 201);
+  const subRes = await api(`/content/${contentRes.data.contentItem.id}/submit`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(subRes.status, 200);
+
+  const campRes = await api(`/brands/${brandAId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      name: 'Spring Refill Launch',
+      objective: 'Drive refill starter kit trials',
+      audience: 'Eco-conscious families',
+      coreMessage: 'Switch to reusable glass home care.',
+      offerCta: 'Order starter kit',
+      channels: ['INSTAGRAM', 'LINKEDIN'],
+    },
+  });
+  assert.equal(campRes.status, 201);
+
+  const imp1 = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: {
+      brandId: brandAId,
+      sourceType: 'MANUAL',
+      periodStart: '2026-10-01',
+      periodEnd: '2026-10-15',
+      rows: [{ platform: 'INSTAGRAM', label: 'Oct Window', impressions: 5000, engagements: 100, clicks: 40, spend: 100 }],
+    },
+  });
+  assert.equal(imp1.status, 201);
+
+  const imp2 = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: {
+      brandId: brandAId,
+      sourceType: 'MANUAL',
+      periodStart: '2026-11-01',
+      periodEnd: '2026-11-15',
+      rows: [{ platform: 'INSTAGRAM', label: 'Nov Window', impressions: 6400, engagements: 128, clicks: 55, spend: 110 }],
+    },
+  });
+  assert.equal(imp2.status, 201);
+
+  const updatedBriefRes = await api(`/brands/${brandAId}/agency-briefing`, { token });
+  assert.equal(updatedBriefRes.status, 200);
+  const b2 = updatedBriefRes.data.briefing;
+  assert.equal(b2.needsOnboarding, false);
+  assert.equal(b2.cards[0].title, 'Content ready for review');
+  assert.match(b2.cards[0].description, /1 post is awaiting your feedback/i);
+  assert.equal(b2.cards[1].title, 'A campaign opportunity');
+  assert.match(b2.cards[1].description, /Spring Refill Launch/);
+  assert.equal(b2.cards[2].title, "Let's review performance");
+  assert.match(b2.cards[2].description, /up by 28%/i);
+
+  // Verify strict Brand B isolation and restricted member RBAC enforcement
+  const brandBBrief = await api(`/brands/${brandBId}/agency-briefing`, { token });
+  assert.equal(brandBBrief.status, 200);
+  assert.equal(brandBBrief.data.briefing.memorySnapshot.pendingApprovalsCount, 0);
+  assert.equal(brandBBrief.data.briefing.memorySnapshot.campaignsCount, 0);
+  assert.equal(brandBBrief.data.briefing.memorySnapshot.metricsCount, 0);
+
+  const invOp = await api('/team/members', {
+    method: 'POST',
+    token,
+    body: {
+      name: 'BrandB Operator',
+      email: `op_b_${uniq}@test.local`,
+      password: 'Password123!',
+      role: 'OPERATOR',
+    },
+  });
+  assert.equal(invOp.status, 201);
+  // Restrict brandAId via BrandMembership to the Owner; Operator has no membership on brandAId -> 403
+  const assignOwner = await api(`/brands/${brandAId}/members`, {
+    method: 'POST',
+    token,
+    body: { userId: reg.data.user.id, role: 'OWNER' },
+  });
+  assert.equal(assignOwner.status, 201);
+  const opLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: `op_b_${uniq}@test.local`, password: 'Password123!' },
+  });
+  assert.equal(opLogin.status, 200);
+  const forbiddenBrief = await api(`/brands/${brandAId}/agency-briefing`, { token: opLogin.data.token });
+  assert.equal(forbiddenBrief.status, 403);
+  const ownerStillAllowed = await api(`/brands/${brandAId}/agency-briefing`, { token });
+  assert.equal(ownerStillAllowed.status, 200);
+});

@@ -5,6 +5,7 @@ import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
 import { handleAgencyConversationMessage } from '../services/agencyManagerService.js';
+import { getAgencyManagerBriefing } from '../services/agencyMemoryService.js';
 import { saveUploadedCreativeAsset } from '../services/assetService.js';
 import { ingestKnowledgeFile } from '../services/brainService.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
@@ -12,6 +13,17 @@ import { NotFoundError, ValidationError } from '../utils/errors.js';
 const router = Router();
 router.use(authenticate);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
+
+router.get('/brands/:brandId/agency-briefing', async (req, res) => {
+  const briefing = await getAgencyManagerBriefing({
+    tenantId: req.auth.tenantId,
+    brandId: req.params.brandId,
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+    userName: req.auth.name,
+  });
+  res.json({ briefing });
+});
 
 router.get('/conversations', async (req, res) => {
   const { brandId, status } = req.query;
