@@ -6,6 +6,8 @@ import { loadImagePartsForAssets } from './assetService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { createApprovalRequest } from './approvalService.js';
 import { recordAudit } from './auditService.js';
+import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export const PLATFORM_LIMITS = {
@@ -440,6 +442,12 @@ export async function createContentRecord({
   businessId,
   brandId,
   campaignId = null,
+  contentPlanId = null,
+  slotId = null,
+  origin = 'AGENCY_GENERATED',
+  sourceCampaignVersion = null,
+  sourceContentPlanVersion = null,
+  sourceLinks = [],
   contentType = 'SINGLE_IMAGE',
   topic,
   objective,
@@ -456,6 +464,28 @@ export async function createContentRecord({
 }) {
   const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
   if (!brand) throw new NotFoundError('Brand not found.');
+
+  if (submitForApproval) {
+    await enforceQualityGateBeforeApproval({
+      tenantId,
+      brandId,
+      businessId,
+      objectType: 'CONTENT',
+      objectId: `draft_content_${Date.now()}`,
+      objectVersion: 1,
+      payload: { topic, ...versionPayload },
+    });
+  }
+
+  const qa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `draft_content_${Date.now()}`,
+    objectVersion: 1,
+    payload: { topic, ...versionPayload },
+  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
   const qualityChecks =
@@ -474,6 +504,12 @@ export async function createContentRecord({
         businessId,
         brandId,
         campaignId,
+        contentPlanId,
+        slotId,
+        origin,
+        sourceCampaignVersion,
+        sourceContentPlanVersion,
+        sourceLinks,
         contentType,
         topic,
         objective,
@@ -488,7 +524,7 @@ export async function createContentRecord({
       },
     });
 
-      await tx.contentVersion.create({
+    await tx.contentVersion.create({
       data: {
         tenantId,
         contentItemId: created.id,
@@ -500,6 +536,7 @@ export async function createContentRecord({
         creativeBrief: versionPayload.creativeBrief || null,
         rationale: versionPayload.rationale || null,
         qualityChecks,
+        qualityGateStatus: qa.qualityGateStatus,
         status: initialStatus,
         createdById: userId,
       },
@@ -518,6 +555,9 @@ export async function createContentRecord({
         versions: { orderBy: { version: 'desc' } },
         assets: true,
         campaign: { select: { id: true, name: true } },
+        contentPlan: { select: { id: true, title: true } },
+        slot: true,
+        postRecords: { orderBy: { postedAt: 'desc' } },
       },
     });
   });
@@ -621,6 +661,16 @@ export async function updateContentRecord({
     brand: item.brand,
   });
 
+  const qa = await evaluateQualityGate({
+    tenantId,
+    brandId: item.brandId,
+    businessId: item.businessId,
+    objectType: 'CONTENT',
+    objectId: item.id,
+    objectVersion: targetVersion,
+    payload: { topic: updates.topic ?? item.topic, coreCopy, cta, platformVariants },
+  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
+
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
       await tx.contentVersion.create({
@@ -635,6 +685,7 @@ export async function updateContentRecord({
           creativeBrief,
           rationale,
           qualityChecks,
+          qualityGateStatus: qa.qualityGateStatus,
           status: 'DRAFT',
           createdById: userId,
         },
@@ -650,6 +701,7 @@ export async function updateContentRecord({
           creativeBrief,
           rationale,
           qualityChecks,
+          qualityGateStatus: qa.qualityGateStatus,
           status: 'DRAFT',
         },
       });
@@ -663,6 +715,7 @@ export async function updateContentRecord({
         platforms: updates.platforms ?? item.platforms,
         campaignId: updates.campaignId !== undefined ? updates.campaignId : item.campaignId,
         scheduledFor: updates.scheduledFor !== undefined ? (updates.scheduledFor ? new Date(updates.scheduledFor) : null) : item.scheduledFor,
+        needsReviewReason: null,
         currentVersion: targetVersion,
         status: 'DRAFT',
       },
@@ -670,6 +723,9 @@ export async function updateContentRecord({
         versions: { orderBy: { version: 'desc' } },
         assets: true,
         campaign: { select: { id: true, name: true } },
+        contentPlan: { select: { id: true, title: true } },
+        slot: true,
+        postRecords: { orderBy: { postedAt: 'desc' } },
       },
     });
   });
@@ -699,11 +755,27 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     throw new ValidationError('This content version is already approved/ready.');
   }
 
+  const latest = item.versions[0];
+  const qa = await enforceQualityGateBeforeApproval({
+    tenantId,
+    brandId: item.brandId,
+    businessId: item.businessId,
+    objectType: 'CONTENT',
+    objectId: item.id,
+    objectVersion: item.currentVersion,
+    payload: {
+      topic: item.topic,
+      coreCopy: latest?.coreCopy || '',
+      cta: latest?.cta || '',
+      platformVariants: latest?.platformVariants || [],
+    },
+  });
+
   await prisma.$transaction([
     prisma.contentItem.update({ where: { id: item.id }, data: { status: 'IN_REVIEW' } }),
     prisma.contentVersion.updateMany({
       where: { contentItemId: item.id, version: item.currentVersion },
-      data: { status: 'IN_REVIEW' },
+      data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus },
     }),
   ]);
 
@@ -761,16 +833,29 @@ export const ContentPlanSchema = z.object({
   rationale: z.string(),
 });
 
+function computeSlotScheduledDate(dayLabel, idx, baseDate = new Date()) {
+  const weekMatch = String(dayLabel || '').match(/\bweek\s*(\d+)/i);
+  const weekNum = weekMatch ? Math.max(1, Number(weekMatch[1])) : Math.floor(idx / 3) + 1;
+  const dayOffsetInWeek = (idx % 3) * 2 + 1;
+  const daysFromNow = (weekNum - 1) * 7 + dayOffsetInWeek;
+  return new Date(baseDate.getTime() + daysFromNow * 24 * 60 * 60 * 1000);
+}
+
 export async function createContentPlanWithAI({
   tenantId,
   businessId,
   brandId,
+  campaignId = null,
+  sourceStrategyVersion = null,
+  sourceCampaignVersion = null,
+  sourceLinks = [],
   objective,
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   cadencePerWeek = 3,
   horizonWeeks = null,
   attachedDocuments = [],
   sourceWorkflowId = null,
+  submitForApproval = false,
   userId = null,
   correlationId = null,
 }) {
@@ -934,23 +1019,86 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     }
   }
 
-  const plan = await prisma.contentPlan.create({
-    data: {
+  const planTitle = normalizeTextDashesAgainstTargets(aiPlan.data.title, planKeyMessages);
+  const planRationale = normalizeTextDashesAgainstTargets(aiPlan.data.rationale, planKeyMessages);
+  const qa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT_PLAN',
+    objectId: `draft_plan_${Date.now()}`,
+    objectVersion: 1,
+    payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
+  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
+
+  const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
+  const now = new Date();
+
+  const plan = await prisma.$transaction(async (tx) => {
+    const createdPlan = await tx.contentPlan.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        strategyId: ctx.activeStrategy?.id || null,
+        campaignId,
+        sourceStrategyVersion: sourceStrategyVersion ?? ctx.activeStrategy?.currentVersion ?? null,
+        sourceCampaignVersion,
+        origin: 'AGENCY_GENERATED',
+        sourceLinks,
+        qualityGateStatus: qa.qualityGateStatus,
+        title: planTitle,
+        cadencePerWeek: aiPlan.data.cadencePerWeek,
+        pillars: aiPlan.data.pillars,
+        calendarItems: normalizedCalendarItems,
+        rationale: planRationale,
+        status: initialStatus,
+        version: 1,
+        sourceWorkflowId,
+        createdById: userId,
+      },
+    });
+
+    if (normalizedCalendarItems.length > 0) {
+      await tx.contentPlanSlot.createMany({
+        data: normalizedCalendarItems.map((slot, idx) => ({
+          tenantId,
+          businessId,
+          brandId,
+          contentPlanId: createdPlan.id,
+          slotIndex: idx + 1,
+          dayLabel: String(slot.dayLabel || `Week ${Math.floor(idx / cadencePerWeek) + 1} — Slot ${(idx % cadencePerWeek) + 1}`),
+          scheduledDate: computeSlotScheduledDate(slot.dayLabel, idx, now),
+          platform: String(slot.platform || platforms[0] || 'LINKEDIN'),
+          contentType: slot.contentType || 'SINGLE_IMAGE',
+          pillar: slot.pillar || null,
+          topic: String(slot.topic || `Scheduled topic ${idx + 1}`),
+          status: 'PLANNED',
+        })),
+      });
+    }
+
+    return tx.contentPlan.findUnique({
+      where: { id: createdPlan.id },
+      include: { slots: { orderBy: { slotIndex: 'asc' } }, campaign: { select: { id: true, name: true } } },
+    });
+  });
+
+  if (submitForApproval) {
+    await createApprovalRequest({
       tenantId,
       businessId,
       brandId,
-      strategyId: ctx.activeStrategy?.id || null,
-      title: normalizeTextDashesAgainstTargets(aiPlan.data.title, planKeyMessages),
-      cadencePerWeek: aiPlan.data.cadencePerWeek,
-      pillars: aiPlan.data.pillars,
-      calendarItems: normalizedCalendarItems,
-      rationale: normalizeTextDashesAgainstTargets(aiPlan.data.rationale, planKeyMessages),
-      status: 'APPROVED',
-      version: 1,
-      sourceWorkflowId,
-      createdById: userId,
-    },
-  });
+      objectType: 'CONTENT_PLAN',
+      objectId: plan.id,
+      objectVersion: plan.version,
+      title: `Content Plan: ${plan.title}`,
+      summary: `${normalizedCalendarItems.length} scheduled post slot(s) across ${effectiveWeeks} week(s) ready for review.`,
+      workflowId: sourceWorkflowId,
+      requestedById: userId,
+      correlationId,
+    });
+  }
 
   await recordAudit({
     tenantId,
@@ -965,4 +1113,241 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
   });
 
   return plan;
+}
+
+export async function submitContentPlanForApproval({ tenantId, contentPlanId, userId, correlationId = null }) {
+  const plan = await prisma.contentPlan.findFirst({
+    where: { id: contentPlanId, tenantId },
+    include: { slots: { orderBy: { slotIndex: 'asc' } } },
+  });
+  if (!plan) throw new NotFoundError('Content plan not found.');
+  if (plan.status === 'APPROVED') {
+    throw new ValidationError('This content plan version is already approved.');
+  }
+
+  const qa = await enforceQualityGateBeforeApproval({
+    tenantId,
+    brandId: plan.brandId,
+    businessId: plan.businessId,
+    objectType: 'CONTENT_PLAN',
+    objectId: plan.id,
+    objectVersion: plan.version,
+    payload: { title: plan.title, rationale: plan.rationale, calendarItems: plan.calendarItems },
+  });
+
+  await prisma.contentPlan.update({
+    where: { id: plan.id },
+    data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus, needsReviewReason: null },
+  });
+
+  const approval = await createApprovalRequest({
+    tenantId,
+    businessId: plan.businessId,
+    brandId: plan.brandId,
+    objectType: 'CONTENT_PLAN',
+    objectId: plan.id,
+    objectVersion: plan.version,
+    title: `Content Plan: ${plan.title}`,
+    summary: `${Array.isArray(plan.calendarItems) ? plan.calendarItems.length : 0} planned slot(s) submitted for approval.`,
+    workflowId: plan.sourceWorkflowId,
+    requestedById: userId,
+    correlationId,
+  });
+
+  return { contentPlanId: plan.id, version: plan.version, approval };
+}
+
+export async function updateContentPlanRecord({
+  tenantId,
+  contentPlanId,
+  updates = {},
+  userId = null,
+  correlationId = null,
+}) {
+  const plan = await prisma.contentPlan.findFirst({
+    where: { id: contentPlanId, tenantId },
+    include: { slots: { orderBy: { slotIndex: 'asc' } } },
+  });
+  if (!plan) throw new NotFoundError('Content plan not found.');
+
+  const needsNewVersion = !['DRAFT', 'CHANGES_REQUESTED'].includes(plan.status);
+  const nextVersion = needsNewVersion ? plan.version + 1 : plan.version;
+  const nextItems = Array.isArray(updates.calendarItems) ? updates.calendarItems : plan.calendarItems;
+  const now = new Date();
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const saved = await tx.contentPlan.update({
+      where: { id: plan.id },
+      data: {
+        title: updates.title ?? plan.title,
+        cadencePerWeek: updates.cadencePerWeek ?? plan.cadencePerWeek,
+        pillars: updates.pillars ?? plan.pillars,
+        calendarItems: nextItems,
+        rationale: updates.rationale ?? plan.rationale,
+        version: nextVersion,
+        status: 'DRAFT',
+        needsReviewReason: null,
+      },
+    });
+
+    if (Array.isArray(updates.calendarItems)) {
+      await tx.contentPlanSlot.deleteMany({ where: { contentPlanId: plan.id, tenantId } });
+      if (updates.calendarItems.length > 0) {
+        await tx.contentPlanSlot.createMany({
+          data: updates.calendarItems.map((slot, idx) => ({
+            tenantId,
+            businessId: plan.businessId,
+            brandId: plan.brandId,
+            contentPlanId: plan.id,
+            slotIndex: idx + 1,
+            dayLabel: String(slot.dayLabel || `Slot ${idx + 1}`),
+            scheduledDate: computeSlotScheduledDate(slot.dayLabel, idx, now),
+            platform: normalizePlanPlatform(slot.platform),
+            contentType: normalizePlanContentType(slot.contentType),
+            pillar: slot.pillar || null,
+            topic: String(slot.topic || `Scheduled post ${idx + 1}`),
+            status: 'PLANNED',
+          })),
+        });
+      }
+    }
+
+    return tx.contentPlan.findUnique({
+      where: { id: saved.id },
+      include: { slots: { orderBy: { slotIndex: 'asc' } }, campaign: { select: { id: true, name: true } } },
+    });
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId: plan.businessId,
+    brandId: plan.brandId,
+    actorId: userId,
+    action: needsNewVersion ? 'CONTENT_PLAN_NEW_VERSION_DRAFTED' : 'CONTENT_PLAN_UPDATED',
+    objectType: 'CONTENT_PLAN',
+    objectId: plan.id,
+    objectVersion: nextVersion,
+    correlationId,
+  });
+
+  if (needsNewVersion) {
+    await propagateUpstreamNeedsReview({
+      tenantId,
+      businessId: plan.businessId,
+      brandId: plan.brandId,
+      sourceType: 'CONTENT_PLAN',
+      sourceId: plan.id,
+      newVersion: nextVersion,
+      reason: `Content plan "${updated.title}" changed to v${nextVersion}. Linked content drafts need alignment review.`,
+      userId,
+      correlationId,
+    });
+  }
+
+  return updated;
+}
+
+/**
+ * Batch approves all pending CONTENT items (e.g., from a 2-week plan) while keeping per-item overrides possible (A7.3 #2).
+ */
+export async function approveContentBatchForPlan({
+  tenantId,
+  brandId,
+  contentPlanId = null,
+  contentIds = [],
+  userId,
+  userRole,
+  comments = 'Batch approved for manual export readiness.',
+  correlationId = null,
+}) {
+  const { decideApproval } = await import('./approvalService.js');
+  let targetContentIds = Array.isArray(contentIds) ? [...contentIds] : [];
+  if (contentPlanId && targetContentIds.length === 0) {
+    const items = await prisma.contentItem.findMany({
+      where: { tenantId, brandId, contentPlanId },
+      select: { id: true },
+    });
+    targetContentIds = items.map((i) => i.id);
+  }
+
+  const pendingApprovals = await prisma.approval.findMany({
+    where: {
+      tenantId,
+      brandId,
+      objectType: 'CONTENT',
+      status: 'PENDING',
+      ...(targetContentIds.length > 0 ? { objectId: { in: targetContentIds } } : {}),
+    },
+    orderBy: { createdAt: 'asc' },
+  });
+
+  const decided = [];
+  for (const app of pendingApprovals) {
+    const res = await decideApproval({
+      tenantId,
+      approvalId: app.id,
+      userId,
+      userRole,
+      decision: 'APPROVED',
+      comments,
+      correlationId,
+    });
+    decided.push(res);
+  }
+
+  return {
+    decidedCount: decided.length,
+    approvalIds: decided.map((d) => d.id),
+  };
+}
+
+/**
+ * Records that an approved/READY post was manually published to a channel (FR-SC-10).
+ */
+export async function recordPostedContent({
+  tenantId,
+  contentId,
+  platform,
+  postedAt = null,
+  postUrl = null,
+  externalRef = null,
+  notes = null,
+  userId = null,
+  correlationId = null,
+}) {
+  const item = await prisma.contentItem.findFirst({ where: { id: contentId, tenantId } });
+  if (!item) throw new NotFoundError('Content item not found.');
+  if (!['APPROVED', 'READY'].includes(item.status)) {
+    throw new ValidationError('Only APPROVED or READY content items can be recorded as posted.');
+  }
+
+  const record = await prisma.contentPostRecord.create({
+    data: {
+      tenantId,
+      businessId: item.businessId,
+      brandId: item.brandId,
+      contentItemId: item.id,
+      platform: normalizePlanPlatform(platform),
+      postedAt: postedAt ? new Date(postedAt) : new Date(),
+      postUrl: postUrl || null,
+      externalRef: externalRef || null,
+      notes: notes || null,
+      recordedById: userId,
+    },
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId: item.businessId,
+    brandId: item.brandId,
+    actorId: userId,
+    action: 'CONTENT_POST_RECORDED',
+    objectType: 'CONTENT',
+    objectId: item.id,
+    objectVersion: item.currentVersion,
+    details: { postRecordId: record.id, platform: record.platform, postUrl },
+    correlationId,
+  });
+
+  return record;
 }

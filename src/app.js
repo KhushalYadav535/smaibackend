@@ -78,6 +78,27 @@ export function createApp() {
   app.get('/api/v1/assets/:assetId/file', serveSignedAssetFile);
   app.use('/api/v1/auth', authLimiter);
   app.use('/api/v1', apiLimiter);
+
+  // FR-SC-9: External Cron Scheduler Endpoint protected by shared secret header
+  app.post('/api/v1/internal/scheduler/tick', async (req, res) => {
+    const expected = process.env.SCHEDULER_SECRET || process.env.JWT_SECRET || '';
+    const provided = String(req.headers['x-scheduler-secret'] || '');
+    if (!expected || provided !== expected) {
+      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid scheduler secret.' } });
+    }
+    const [{ runAllScheduledChecks }, { runWorkflow }] = await Promise.all([
+      import('./services/schedulerService.js'),
+      import('./services/workflowEngine.js'),
+    ]);
+    const result = await runAllScheduledChecks({
+      ...(req.body?.tenantId ? { tenantId: req.body.tenantId } : {}),
+      triggerSource: 'CRON',
+      respectQuietHours: req.body?.respectQuietHours ?? true,
+      runWorkflowFn: (wfId) => runWorkflow(wfId, req.correlationId),
+    });
+    res.json({ ok: true, ...result });
+  });
+
   app.use('/api/v1', authRoutes);
   app.use('/api/v1', businessBrandRoutes);
   app.use('/api/v1', brainResearchRoutes);

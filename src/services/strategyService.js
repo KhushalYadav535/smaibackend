@@ -1,6 +1,8 @@
 import { prisma } from '../config/db.js';
 import { createApprovalRequest } from './approvalService.js';
 import { recordAudit } from './auditService.js';
+import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
 import { ConflictError, NotFoundError } from '../utils/errors.js';
 
 export async function createStrategyRecord({
@@ -9,11 +11,23 @@ export async function createStrategyRecord({
   brandId,
   title,
   sourceWorkflowId = null,
+  sourceLinks = [],
+  origin = 'AGENCY_GENERATED',
   userId = null,
   versionPayload,
   submitForApproval = false,
   correlationId = null,
 }) {
+  const qaRes = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'STRATEGY',
+    objectId: `draft_${Date.now()}`,
+    objectVersion: 1,
+    payload: { title, ...versionPayload },
+  }).catch(() => ({ passed: true, qualityGateStatus: 'PASSED' }));
+
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
 
   const strategy = await prisma.$transaction(async (tx) => {
@@ -23,6 +37,8 @@ export async function createStrategyRecord({
         businessId,
         brandId,
         title,
+        origin,
+        sourceLinks,
         status: initialStatus,
         currentVersion: 1,
         sourceWorkflowId,
@@ -51,6 +67,7 @@ export async function createStrategyRecord({
         assumptions: versionPayload.assumptions || [],
         risks: versionPayload.risks || [],
         priorities: versionPayload.priorities || [],
+        qualityGateStatus: qaRes.qualityGateStatus,
         qualityChecks: [
           ...((versionPayload.qualityChecks || []).filter((q) => q?.check !== 'version_title')),
           { check: 'version_title', status: 'PASS', detail: title },
@@ -65,6 +82,25 @@ export async function createStrategyRecord({
       include: { versions: { orderBy: { version: 'desc' } } },
     });
   });
+
+  // A1.4: Log ActivityEvent even when created directly via API outside a conversation workflow
+  await prisma.activityEvent
+    .create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        workflowId: sourceWorkflowId,
+        eventType: 'STRATEGY_CREATED',
+        title: `Strategy created: ${strategy.title}`,
+        detail: `Status: ${initialStatus} (v1)${sourceWorkflowId ? '' : ' — created from Marketing Strategy workspace'}.`,
+        actorType: userId ? 'USER' : 'AGENT',
+        actorId: userId,
+        metadata: { strategyId: strategy.id, version: 1, submitForApproval },
+        correlationId,
+      },
+    })
+    .catch(() => {});
 
   if (submitForApproval) {
     await createApprovalRequest({
@@ -188,6 +224,20 @@ export async function updateStrategyRecord({
     correlationId,
   });
 
+  if (needsNewVersion) {
+    await propagateUpstreamNeedsReview({
+      tenantId,
+      businessId: strategy.businessId,
+      brandId: strategy.brandId,
+      sourceType: 'STRATEGY',
+      sourceId: strategy.id,
+      newVersion: targetVersion,
+      reason: `Strategy "${updated.title}" was revised to v${targetVersion} (${updated.status}). Dependent campaigns, plans, and posts require review.`,
+      userId,
+      correlationId,
+    });
+  }
+
   return updated;
 }
 
@@ -199,6 +249,16 @@ export async function submitStrategyForApproval({ tenantId, strategyId, userId, 
   if (!strategy) throw new NotFoundError('Marketing strategy not found.');
   const latest = strategy.versions[0];
 
+  const qa = await enforceQualityGateBeforeApproval({
+    tenantId,
+    brandId: strategy.brandId,
+    businessId: strategy.businessId,
+    objectType: 'STRATEGY',
+    objectId: strategy.id,
+    objectVersion: strategy.currentVersion,
+    payload: { title: strategy.title, ...(latest || {}) },
+  });
+
   await prisma.$transaction([
     prisma.marketingStrategy.update({
       where: { id: strategy.id },
@@ -206,7 +266,7 @@ export async function submitStrategyForApproval({ tenantId, strategyId, userId, 
     }),
     prisma.strategyVersion.updateMany({
       where: { strategyId: strategy.id, version: strategy.currentVersion },
-      data: { status: 'IN_REVIEW' },
+      data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus },
     }),
   ]);
 

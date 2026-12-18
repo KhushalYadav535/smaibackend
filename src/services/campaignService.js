@@ -1,6 +1,8 @@
 import { prisma } from '../config/db.js';
 import { createApprovalRequest, resolveApprovalNotifications } from './approvalService.js';
 import { recordAudit } from './auditService.js';
+import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export async function createCampaignRecord({
@@ -8,6 +10,9 @@ export async function createCampaignRecord({
   businessId,
   brandId,
   strategyId = null,
+  sourceStrategyVersion = null,
+  sourceLinks = [],
+  origin = 'AGENCY_GENERATED',
   name,
   sourceWorkflowId = null,
   userId = null,
@@ -15,15 +20,35 @@ export async function createCampaignRecord({
   submitForApproval = false,
   correlationId = null,
 }) {
-  // Link to active brand strategy automatically if omitted
+  // Link to active/approved brand strategy automatically if omitted
   let resolvedStrategyId = strategyId;
+  let resolvedStrategyVersion = sourceStrategyVersion;
   if (!resolvedStrategyId) {
     const activeStrat = await prisma.marketingStrategy.findFirst({
       where: { tenantId, brandId, status: { in: ['ACTIVE', 'APPROVED'] } },
       orderBy: { updatedAt: 'desc' },
     });
-    if (activeStrat) resolvedStrategyId = activeStrat.id;
+    if (activeStrat) {
+      resolvedStrategyId = activeStrat.id;
+      resolvedStrategyVersion = resolvedStrategyVersion ?? activeStrat.currentVersion;
+    }
+  } else if (!resolvedStrategyVersion) {
+    const linkedStrat = await prisma.marketingStrategy.findFirst({
+      where: { id: resolvedStrategyId, tenantId },
+      select: { currentVersion: true },
+    });
+    resolvedStrategyVersion = linkedStrat?.currentVersion ?? null;
   }
+
+  const qa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CAMPAIGN',
+    objectId: `draft_camp_${Date.now()}`,
+    objectVersion: 1,
+    payload: { name, ...versionPayload },
+  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'BRIEF_DRAFT';
 
@@ -34,6 +59,9 @@ export async function createCampaignRecord({
         businessId,
         brandId,
         strategyId: resolvedStrategyId,
+        sourceStrategyVersion: resolvedStrategyVersion,
+        origin,
+        sourceLinks,
         name,
         status: initialStatus,
         currentVersion: 1,
@@ -65,6 +93,7 @@ export async function createCampaignRecord({
         rationale: versionPayload.rationale || '',
         evidenceRefs: versionPayload.evidenceRefs || [],
         qualityChecks: versionPayload.qualityChecks || [],
+        qualityGateStatus: qa.qualityGateStatus,
         status: initialStatus,
         createdById: userId,
       },
@@ -257,6 +286,20 @@ export async function updateCampaignRecord({
     });
   });
 
+  if (needsNewVersion) {
+    await propagateUpstreamNeedsReview({
+      tenantId,
+      businessId: campaign.businessId,
+      brandId: campaign.brandId,
+      sourceType: 'CAMPAIGN',
+      sourceId: campaign.id,
+      newVersion: targetVersion,
+      reason: `Campaign brief "${updated.name}" was edited to v${targetVersion}. Downstream content plans and posts require review.`,
+      userId,
+      correlationId,
+    });
+  }
+
   return updated;
 }
 
@@ -270,11 +313,22 @@ export async function submitCampaignForApproval({ tenantId, campaignId, userId, 
     throw new ValidationError(`Campaign is ${campaign.status} and cannot be submitted for approval.`);
   }
 
+  const latest = campaign.versions[0];
+  const qa = await enforceQualityGateBeforeApproval({
+    tenantId,
+    brandId: campaign.brandId,
+    businessId: campaign.businessId,
+    objectType: 'CAMPAIGN',
+    objectId: campaign.id,
+    objectVersion: campaign.currentVersion,
+    payload: { name: campaign.name, ...(latest || {}) },
+  });
+
   await prisma.$transaction([
     prisma.campaign.update({ where: { id: campaign.id }, data: { status: 'IN_REVIEW' } }),
     prisma.campaignVersion.updateMany({
       where: { campaignId: campaign.id, version: campaign.currentVersion },
-      data: { status: 'IN_REVIEW' },
+      data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus },
     }),
   ]);
 

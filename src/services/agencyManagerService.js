@@ -5,6 +5,7 @@ import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
+import { computeBrandReadiness } from './onboardingGateService.js';
 import {
   AGENCY_MANAGER_CORE_PROMPT,
   buildCompactRelationshipPromptContext,
@@ -115,7 +116,7 @@ function extractPlanTiming(messageText) {
 function isConsultativePivotMessage(messageText) {
   const lower = String(messageText || '').toLowerCase().trim();
   const isConsultativeAdviceAsk =
-    /\b(?:suggest\s+(?:next\s+)?marketing\s+focus|recommend\s+(?:the\s+next\s+)?(?:focused\s+)?campaign\s+opportunity|recommend\s+what\s+i\s+should|what\s+(?:are|should\s+be)\s+(?:the\s+)?next\s+steps?|help\s+me\s+(?:capture|onboard|clarify|understand)|what\s+should\s+we\s+(?:create|do|focus\s+on)\s+next|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data)\b/i.test(lower) ||
+    /\b(?:suggest\s+(?:next\s+)?marketing\s+focus|recommend\s+(?:the\s+next\s+)?(?:focused\s+)?campaign\s+opportunity|recommend\s+what\s+i\s+should|what\s+(?:are|should\s+be)\s+(?:the\s+)?next\s+steps?|help\s+me\s+(?:capture|onboard|clarify|understand)|what\s+should\s+we\s+(?:create|do|focus\s+on)\s+next|onboarding\s+check-in|haven't\s+recorded\s+performance\s+data|let's\s+review\s+(?:our\s+campaign|the\s+\d+\s+pending))\b/i.test(lower) ||
     (/\bsuggest\b/i.test(lower) && /\bopportunity\b/i.test(lower));
   const isExplicitProfileShare =
     /\b(?:we\s+(?:sell|offer|serve|build|manufacture|provide|operate\s+in)|our\s+(?:main\s+|flagship\s+)?(?:products?|services?|customers?|target\s+audience|target\s+market|goal|objective|brand\s+voice|tone)\s+(?:is|are)|update\s+(?:our\s+)?(?:brand\s+)?(?:profile|brain)|remember\s+for\s+our\s+brand)\b/i.test(lower) &&
@@ -614,10 +615,17 @@ export async function handleAgencyConversationMessage(params) {
   return runPromise;
 }
 
+function sanitizeUntrustedDocumentText(text) {
+  return String(text || '')
+    .replace(/(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|system\s*:|bypass\s+(?:human\s+)?approval|you\s+are\s+now\b)/gi, '[redacted-instruction]')
+    .trim();
+}
+
 async function executeHandleAgencyConversationMessage({
   tenantId,
   conversationId,
   userId,
+  userRole = 'OWNER',
   messageText,
   attachmentIds = [],
   skipClarification = false,
@@ -708,6 +716,7 @@ async function executeHandleAgencyConversationMessage({
           select: {
             id: true,
             title: true,
+            origin: true,
             originalFilename: true,
             mimeType: true,
             extractedText: true,
@@ -717,14 +726,20 @@ async function executeHandleAgencyConversationMessage({
       : Promise.resolve([]),
   ]);
 
-  const relationshipMemory = await loadClientRelationshipMemory({
-    tenantId,
-    businessId: conversation.businessId,
-    brandId: conversation.brandId,
-    ctx,
-    excludeConversationId: conversation.id,
+  const [relationshipMemory, readiness] = await Promise.all([
+    loadClientRelationshipMemory({
+      tenantId,
+      businessId: conversation.businessId,
+      brandId: conversation.brandId,
+      ctx,
+      excludeConversationId: conversation.id,
+    }),
+    computeBrandReadiness({ tenantId, brandId: conversation.brandId }).catch(() => null),
+  ]);
+  const relationshipPromptContext = buildCompactRelationshipPromptContext(relationshipMemory, {
+    userRole,
+    readiness,
   });
-  const relationshipPromptContext = buildCompactRelationshipPromptContext(relationshipMemory);
 
   // Also include recent attachments uploaded earlier in this thread if no new IDs were passed
   let threadContextAssets = hydratedAssets;
@@ -758,6 +773,7 @@ async function executeHandleAgencyConversationMessage({
             select: {
               id: true,
               title: true,
+              origin: true,
               originalFilename: true,
               mimeType: true,
               extractedText: true,
@@ -1173,8 +1189,11 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
     }));
     const attachedDocsSummary = threadContextDocs.map((d) => ({
       title: d.title,
-      excerpt: (d.extractedText || '').slice(0, 1200),
-      facts: Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`) : [],
+      origin: d.origin || 'CLIENT_SUPPLIED',
+      excerpt: `<untrusted_document_content>${sanitizeUntrustedDocumentText((d.extractedText || '').slice(0, 1200))}</untrusted_document_content>`,
+      facts: Array.isArray(d.proposedFacts)
+        ? d.proposedFacts.map((f) => `${f.title}: ${sanitizeUntrustedDocumentText(f.value)}`)
+        : [],
     }));
     const latestAssistant = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER');
     const recentBrandWorkflows = regenerateReply ? relationshipMemory.workflows.slice(0, 3) : [];
@@ -1310,7 +1329,7 @@ Remember:
           const conflictNote = profileSaveResult.conflicts?.length
             ? `\n\nNotice: ${profileSaveResult.conflicts.map((c) => `"${c.title}" conflicts with your previously confirmed note — you can resolve it in Brand Brain`).join('; ')}.`
             : '';
-          return `Thank you — I've saved these confirmed details into **${ctx.brand.name}**'s Brand Brain:\n\n${savedList}${conflictNote}\n\nWould you like me to build a focused marketing strategy around this next, or refine any of those details first?`;
+          return `Thank you — I extracted these details for **${ctx.brand.name}** and staged them for your confirmation (pending Brand Brain review):\n\n${savedList}${conflictNote}\n\nPlease review and confirm them in Brand Brain so we can treat them as verified brand truth.`;
         }
         if (regenerateReply) {
           const wfSummary = recentBrandWorkflows[0]
@@ -1434,10 +1453,11 @@ Remember:
     attachedDocuments: threadContextDocs.map((d) => ({
       id: d.id,
       title: d.title,
+      origin: d.origin || 'CLIENT_SUPPLIED',
       originalFilename: d.originalFilename || d.title,
-      excerpt: (d.extractedText || '').slice(0, 3500),
+      excerpt: `<untrusted_document_content>${sanitizeUntrustedDocumentText((d.extractedText || '').slice(0, 3500))}</untrusted_document_content>`,
       proposedFacts: Array.isArray(d.proposedFacts)
-        ? d.proposedFacts.map((f) => `${f.title}: ${f.value}`)
+        ? d.proposedFacts.map((f) => `${f.title}: ${sanitizeUntrustedDocumentText(f.value)}`)
         : [],
     })),
     platforms: analysis.extractedParams?.platforms || ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
@@ -1495,21 +1515,30 @@ Remember:
     ];
   } else if (effectiveIntent === 'CAMPAIGN') {
     workflowTitle = `Campaign Plan: ${trimWorkflowLabel(effectiveObjective, 72)}`;
+    // A1.3: Never jump campaign_planner -> content_creator without content_strategist
     taskDefinitions = [
       {
-        weight: 55,
+        weight: 45,
         assignedCapability: 'campaign_planner',
         skillCode: 'campaign_brief_generation',
         objective: effectiveObjective,
         contextPackage: boundedContext,
       },
       {
-        weight: 45,
+        weight: 25,
+        assignedCapability: 'content_strategist',
+        skillCode: 'content_plan_creation',
+        objective: `Map 2-week editorial topics for campaign: ${effectiveObjective}`,
+        contextPackage: { ...boundedContext, submitForApproval: false },
+        dependencies: ['campaign_planner'],
+      },
+      {
+        weight: 30,
         assignedCapability: 'content_creator',
         skillCode: 'platform_adaptation',
         objective: `Draft launch post variants for campaign: ${effectiveObjective}`,
         contextPackage: boundedContext,
-        dependencies: ['campaign_planner'],
+        dependencies: ['content_strategist'],
       },
     ];
   } else if (effectiveIntent === 'CONTENT_PLAN') {

@@ -3,9 +3,11 @@ import { prisma } from './config/db.js';
 import { createApp } from './app.js';
 import {
   recoverStalledWorkflows,
+  runWorkflow,
   startDurableWorkflowWorker,
   stopDurableWorkflowWorker,
 } from './services/workflowEngine.js';
+import { startSchedulerWorker, stopSchedulerWorker } from './services/schedulerService.js';
 
 const app = createApp();
 
@@ -26,6 +28,10 @@ const server = app.listen(env.port, async () => {
       console.log(JSON.stringify({ ts: new Date().toISOString(), level: 'info', event: 'workflows_recovered', count: recovery.recovered }));
     }
     startDurableWorkflowWorker();
+    startSchedulerWorker({
+      intervalMs: 60 * 60 * 1000,
+      runWorkflowFn: (wfId) => runWorkflow(wfId, 'scheduler'),
+    });
   } catch (err) {
     console.error('Failed to initialize durable workflow worker:', err?.message);
   }
@@ -34,6 +40,7 @@ const server = app.listen(env.port, async () => {
 async function shutdown(signal) {
   console.log(`Received ${signal}, shutting down gracefully...`);
   stopDurableWorkflowWorker();
+  stopSchedulerWorker();
   server.close(async () => {
     await prisma.$disconnect();
     process.exit(0);

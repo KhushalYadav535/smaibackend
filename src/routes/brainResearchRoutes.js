@@ -5,10 +5,12 @@ import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope, assertBusinessScope, assertDirectRecordScope } from '../middleware/scope.js';
 import {
+  adoptAgencyArtifactAsFact,
   confirmDocumentExtraction,
   getBrandContextPackage,
   ingestKnowledgeFile,
   ingestKnowledgeUrl,
+  replaceKnowledgeDocument,
   resolveFactConflict,
   upsertBrainFact,
 } from '../services/brainService.js';
@@ -36,6 +38,8 @@ router.get('/brands/:brandId/brain', async (req, res) => {
       where: {
         tenantId: req.auth.tenantId,
         businessId: brand.businessId,
+        erasedAt: null,
+        isReplaced: false,
         OR: [{ brandId: brand.id }, ...(brand.shareBusinessFacts ? [{ brandId: null }] : [])],
       },
       orderBy: { createdAt: 'desc' },
@@ -223,6 +227,11 @@ router.post(
       }
     }
 
+    const resolvedOrigin =
+      req.body.origin === 'THIRD_PARTY_REFERENCE' || req.body.isThirdParty === 'true' || req.body.isThirdParty === true
+        ? 'THIRD_PARTY_REFERENCE'
+        : 'CLIENT_SUPPLIED';
+
     if (req.file) {
       const doc = await ingestKnowledgeFile({
         tenantId: req.auth.tenantId,
@@ -230,6 +239,7 @@ router.post(
         brandId,
         file: req.file,
         title: req.body.title,
+        origin: resolvedOrigin,
         userId: req.auth.userId,
         correlationId: req.correlationId,
       });
@@ -243,6 +253,7 @@ router.post(
         brandId,
         url: req.body.url,
         title: req.body.title,
+        origin: resolvedOrigin,
         userId: req.auth.userId,
         correlationId: req.correlationId,
       });
@@ -320,6 +331,101 @@ router.post('/knowledge/documents/:documentId/confirm-extraction', requireRole('
   });
 
   res.json(result);
+});
+
+router.post(
+  '/knowledge/documents/:documentId/replace',
+  requireRole('OWNER', 'ADMIN', 'OPERATOR'),
+  upload.single('file'),
+  async (req, res) => {
+    const existingDoc = await prisma.knowledgeDocument.findFirst({
+      where: { id: req.params.documentId, tenantId: req.auth.tenantId },
+    });
+    if (!existingDoc) throw new NotFoundError('Knowledge document not found.');
+    await assertDirectRecordScope({
+      tenantId: req.auth.tenantId,
+      userId: req.auth.userId,
+      businessId: existingDoc.businessId,
+      brandId: existingDoc.brandId,
+    });
+    const replacedOrigin =
+      req.body.origin === 'THIRD_PARTY_REFERENCE' || req.body.origin === 'CLIENT_SUPPLIED'
+        ? req.body.origin
+        : existingDoc.origin;
+
+    const newDocument = await replaceKnowledgeDocument({
+      tenantId: req.auth.tenantId,
+      documentId: existingDoc.id,
+      file: req.file || null,
+      url: req.body.url || null,
+      title: req.body.title || null,
+      origin: replacedOrigin,
+      userId: req.auth.userId,
+      correlationId: req.correlationId,
+    });
+
+    res.status(201).json({ document: newDocument, replacedDocumentId: existingDoc.id });
+  }
+);
+
+router.post('/brain/adopt-artifact', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      objectType: z.enum(['STRATEGY', 'CAMPAIGN', 'CONTENT', 'BRAND_SLOGAN']),
+      objectId: z.string().uuid(),
+      objectVersion: z.number().int().positive().optional(),
+      phrase: z.string().min(3),
+      title: z.string().optional(),
+      category: z.string().optional(),
+    })
+    .parse(req.body);
+
+  await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const fact = await adoptAgencyArtifactAsFact({
+    ...input,
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ fact });
+});
+
+router.post('/brain/confirm-pending', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const input = z
+    .object({
+      brandId: z.string().uuid(),
+      factIds: z.array(z.string().uuid()).optional(),
+    })
+    .parse(req.body);
+
+  const brand = await assertBrandScope(req.auth.tenantId, input.brandId, req.auth.userId);
+  const where = {
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    origin: { not: 'THIRD_PARTY_REFERENCE' },
+    provenance: 'PENDING_CONFIRMATION',
+    ...(input.factIds?.length ? { id: { in: input.factIds } } : {}),
+  };
+
+  const pending = await prisma.brainFact.findMany({ where, select: { id: true } });
+  const ids = pending.map((f) => f.id);
+  if (ids.length > 0) {
+    await prisma.brainFact.updateMany({
+      where: { id: { in: ids }, tenantId: req.auth.tenantId },
+      data: {
+        provenance: 'USER_CONFIRMED',
+        confirmedById: req.auth.userId,
+        confirmedAt: new Date(),
+      },
+    });
+  }
+  const confirmed = ids.length
+    ? await prisma.brainFact.findMany({ where: { id: { in: ids }, tenantId: req.auth.tenantId } })
+    : [];
+  res.json({ confirmedCount: confirmed.length, facts: confirmed });
 });
 
 router.get('/brands/:brandId/research-permissions', async (req, res) => {

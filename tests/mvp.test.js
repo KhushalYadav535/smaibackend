@@ -12,8 +12,11 @@ import {
   resolveFactConflict,
   extractProposedFactsFromText,
   ingestKnowledgeFile,
+  confirmDocumentExtraction,
 } from '../src/services/brainService.js';
 import { createStrategyRecord, updateStrategyRecord } from '../src/services/strategyService.js';
+import { reconcileApprovedObjectSuccessors } from '../src/services/marketingDeliveryService.js';
+import { evaluateQualityGate } from '../src/services/qualityGateService.js';
 import { calculateChannelScenario } from '../src/services/adSimulationService.js';
 import { resolveActiveSkillInstructions } from '../src/services/skillRuntimeService.js';
 import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEngine.js';
@@ -426,6 +429,20 @@ test('5. Agency Manager progressive discovery, workflow execution, and strategy 
   assert.equal(vagueRes.status, 201);
   assert.equal(vagueRes.data.assistantMessage.structuredPayload.type, 'CLARIFICATION_CARD');
   assert.equal(vagueRes.data.workflow, null);
+
+  // Satisfy A2 minimum onboarding readiness alongside clarification response
+  const onboardRes = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'B2B enterprise workflow automation platform for mid-market operations teams',
+      targetAudience: ['B2B operations leaders', 'VP of Operations'],
+      marketingGoal: 'Generate qualified B2B pipeline leads',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN'],
+    },
+  });
+  assert.equal(onboardRes.status, 200);
 
   // Answer clarification -> launches durable workflow
   const followRes = await api(`/conversations/${convId}/messages`, {
@@ -1492,6 +1509,7 @@ test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notifi
     body: { decision: 'APPROVED', comments: 'Approved A' },
   });
   assert.equal(decA.status, 200);
+  assert.equal(decA.data.approval.dispatchedWorkflow?.workflowStage, 'campaign');
   const meAfterA = await api('/me', { token });
   assert.equal(meAfterA.data.counts.pendingApprovalsByBrand[brandAId] ?? 0, 0);
   assert.equal(meAfterA.data.counts.pendingApprovalsByBrand[brandBId], 2);
@@ -2298,6 +2316,19 @@ test('20. Run 8 QA regressions: Y1 strategy TEST9 preservation, V2 non-duplicati
   const token = reg.data.token;
   createdTenantIds.push(tenantId);
 
+  const run8Onboard = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'TEST9 refillable insulated stainless steel bottles for workplace teams',
+      targetAudience: ['Distributed workplace teams'],
+      marketingGoal: 'Grow B2B custom refillable bottle orders',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(run8Onboard.status, 200);
+
   // S7: Word-boundary SVG text wrapping never splits words mid-word
   const svgAsset = await generateBrandVisualCardAsset({
     tenantId,
@@ -2353,7 +2384,7 @@ test('20. Run 8 QA regressions: Y1 strategy TEST9 preservation, V2 non-duplicati
   for (let i = 0; i < 60; i += 1) {
     await new Promise((r) => setTimeout(r, 350));
     const check = await api(`/activities/${stratWfId}`, { token });
-    if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+    if (['WAITING_FOR_USER', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
       break;
     }
   }
@@ -2461,7 +2492,17 @@ test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live rese
   const token = reg.data.token;
   createdTenantIds.push(tenantId);
 
-  // Add verbatim key message to Brain
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'TEST10 Brand Dec9 refillable home-care bottle line',
+      targetAudience: ['Eco-conscious households'],
+      marketingGoal: 'Grow TEST10 awareness and refill trials',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
   await api('/brain/facts', {
     method: 'POST',
     token,
@@ -2553,7 +2594,7 @@ test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live rese
   for (let i = 0; i < 60; i += 1) {
     await new Promise((r) => setTimeout(r, 350));
     const check = await api(`/activities/${t4WfId}`, { token });
-    if (['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
+    if (['WAITING_FOR_USER', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'BLOCKED', 'CANCELLED'].includes(check.data?.activity?.status)) {
       break;
     }
   }
@@ -2669,6 +2710,18 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
   const brandId = reg.data.defaultBrandId;
   const token = reg.data.token;
   createdTenantIds.push(tenantId);
+
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'TEST11 Brand Dec9 refillable bottle systems',
+      targetAudience: ['Eco-conscious home care buyers'],
+      marketingGoal: 'Drive TEST11 trial adoption',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
 
   // Add confirmed key message to Brand Brain
   await api('/brain/facts', {
@@ -2891,6 +2944,18 @@ test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create 
   const userId = reg.data.user.id;
   const token = reg.data.token;
   createdTenantIds.push(tenantId);
+
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'TEST12 Brand Dec9 circular refillable packaging',
+      targetAudience: ['Urban eco shoppers'],
+      marketingGoal: 'Grow TEST12 refill adoption',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
 
   // V4 setup: confirm Key message FIRST, then add a newer general CLAIM fact afterwards
   const keyMsgFact = await api('/brain/facts', {
@@ -3122,6 +3187,9 @@ test('24. Run 12 regressions: SVG full subtext wrapping & dedup (S7/R10/S1), dis
       description: 'Run 12 regression verification brand',
       toneOfVoice: 'Crisp, sustainability-focused',
       positioning: 'TEST13-only positioning for exhaustive end-to-end testing of SM Management on Dec 10.',
+      targetAudience: ['Eco-conscious retail consumers'],
+      marketingGoal: 'Drive brand awareness and starter refills',
+      goalTimeframe: 'Next 90 days',
       preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
     },
   });
@@ -3317,6 +3385,18 @@ test('26. Run 14 regressions: concurrent notification serialization (S1), ACTIVA
   const token = reg.data.token;
   createdTenantIds.push(tenantId);
 
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'TEST15 Brand Dec10 sustainable refill bottles',
+      targetAudience: ['Social media sustainability leads'],
+      marketingGoal: 'Drive TEST15 trial adoption',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+
   // S1: Concurrent createNotification calls for same workflow produce a single notification
   const wfUuid = '00000000-0000-4000-8000-000000001401';
   await Promise.all([
@@ -3462,6 +3542,18 @@ test('27. Code-analysis P0-P2 regressions (security env, health commit, PLATFORM
   createdTenantIds.push(reg.data.tenant.id);
   const ownerToken = reg.data.token;
   const brandId = reg.data.defaultBrandId;
+
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token: ownerToken,
+    body: {
+      description: 'P0P2 Brand B2B workflow automation suite',
+      targetAudience: ['B2B operations teams'],
+      marketingGoal: 'Grow organic B2B demos',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN'],
+    },
+  });
 
   const opInvite = await api('/team/members', {
     method: 'POST',
@@ -3839,10 +3931,22 @@ test('29. Agency Manager first-screen briefing API, relationship memory, convers
   assert.equal(shareFactsMsg.data.assistantMessage.intent, 'PROFILE_UPDATE');
   assert.ok((shareFactsMsg.data.assistantMessage.structuredPayload?.savedFacts || []).length >= 2);
 
+  // FR-ON-3: Chat-extracted facts remain PENDING_CONFIRMATION until explicitly confirmed
   const brainAfterShare = await api(`/brands/${brandAId}/brain`, { token });
   assert.equal(brainAfterShare.status, 200);
-  assert.ok(brainAfterShare.data.confirmedFacts.length >= 2);
-  assert.ok(brainAfterShare.data.confirmedFacts.some((f) => /Canada|families/i.test(f.value)));
+  assert.ok(brainAfterShare.data.pendingFacts.length >= 2);
+  assert.ok(brainAfterShare.data.pendingFacts.some((f) => /Canada|families/i.test(f.value)));
+  assert.equal(brainAfterShare.data.confirmedFacts.some((f) => /Canada|families/i.test(f.value)), false);
+
+  const confirmFactsRes = await api('/brain/confirm-pending', {
+    method: 'POST',
+    token,
+    body: { brandId: brandAId },
+  });
+  assert.equal(confirmFactsRes.status, 200);
+  const brainAfterConfirm = await api(`/brands/${brandAId}/brain`, { token });
+  assert.ok(brainAfterConfirm.data.confirmedFacts.length >= 2);
+  assert.ok(brainAfterConfirm.data.confirmedFacts.some((f) => /Canada|families/i.test(f.value)));
 
   // Vague 3-word "Plan a campaign" asks a focused consultative question instead of blindly spawning
   const vagueCampMsg = await api(`/conversations/${convId}/messages`, {
@@ -3930,11 +4034,11 @@ test('29. Agency Manager first-screen briefing API, relationship memory, convers
   assert.equal(updatedBriefRes.status, 200);
   const b2 = updatedBriefRes.data.briefing;
   assert.equal(b2.needsOnboarding, false);
-  assert.equal(b2.cards[0].title, 'Content ready for review');
+  assert.equal(b2.cards[0].title, 'Needs your decision');
   assert.match(b2.cards[0].description, /1 post is awaiting your feedback/i);
-  assert.equal(b2.cards[1].title, 'A campaign opportunity');
+  assert.equal(b2.cards[1].title, 'We recommend');
   assert.match(b2.cards[1].description, /Spring Refill Launch/);
-  assert.equal(b2.cards[2].title, "Let's review performance");
+  assert.equal(b2.cards[2].title, 'Results');
   assert.match(b2.cards[2].description, /up by 28%/i);
 
   // Verify strict Brand B isolation and restricted member RBAC enforcement
@@ -3993,6 +4097,19 @@ test('30. Approved strategy advances smoothly to campaign & content plan instead
   const token = reg.data.token;
   const brandId = reg.data.defaultBrandId;
 
+  const patchAdvanceBrand = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'Subscription refillable home care products for eco-conscious homeowners',
+      targetAudience: ['Eco-conscious homeowners'],
+      marketingGoal: 'Grow recurring home-care subscriptions',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(patchAdvanceBrand.status, 200);
+
   const convRes = await api('/conversations', {
     method: 'POST',
     token,
@@ -4027,6 +4144,17 @@ test('30. Approved strategy advances smoothly to campaign & content plan instead
     body: { decision: 'APPROVED', comments: 'Looks great', activateStrategy: true },
   });
   assert.equal(decRes.status, 200);
+  const autoCampWfId = decRes.data.approval?.dispatchedWorkflow?.id;
+  assert.ok(autoCampWfId, 'Approving Strategy must automatically dispatch Campaign workflow');
+
+  for (let i = 0; i < 40; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
+    const act = await api(`/activities/${autoCampWfId}`, { token });
+    if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
+  }
+
+  const campsAuto = await api(`/brands/${brandId}/campaigns`, { token });
+  assert.equal(campsAuto.data.campaigns.length, 1);
 
   // Verify proactive Agency Manager handoff was posted into originating conversation with next-step actions
   const convAfterApprove = await api(`/conversations/${convId}/messages`, { token });
@@ -4070,20 +4198,20 @@ test('30. Approved strategy advances smoothly to campaign & content plan instead
   const stratsMid = await api(`/brands/${brandId}/strategies`, { token });
   assert.equal(stratsMid.data.strategies.length, 1);
 
-  // 4. Direct instruction: "we have the marketing strategy generated and approved. Now it should move to next steps." -> Advances to CAMPAIGN!
-  const advanceToCamp = await api(`/conversations/${convId}/messages`, {
+  // 4. Direct instruction: "we have the marketing strategy generated and approved. Now it should move to next steps." -> Advances downstream (never regenerates STRATEGY!)
+  const advanceToPlan = await api(`/conversations/${convId}/messages`, {
     method: 'POST',
     token,
     body: { message: 'So we have the marketing strategy generated and approved. Now it should move to next steps.' },
   });
-  assert.equal(advanceToCamp.status, 201);
-  assert.equal(advanceToCamp.data.assistantMessage.intent, 'CAMPAIGN');
-  assert.ok(advanceToCamp.data.workflow?.id);
-  const campWfId = advanceToCamp.data.workflow.id;
+  assert.equal(advanceToPlan.status, 201);
+  assert.equal(advanceToPlan.data.assistantMessage.intent, 'CONTENT_PLAN');
+  assert.ok(advanceToPlan.data.workflow?.id);
+  const planWfId = advanceToPlan.data.workflow.id;
 
   for (let i = 0; i < 40; i += 1) {
     await new Promise((r) => setTimeout(r, 250));
-    const act = await api(`/activities/${campWfId}`, { token });
+    const act = await api(`/activities/${planWfId}`, { token });
     if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
   }
 
@@ -4091,22 +4219,701 @@ test('30. Approved strategy advances smoothly to campaign & content plan instead
   assert.equal(campsAfter.data.campaigns.length, 1);
   const stratsAfter = await api(`/brands/${brandId}/strategies`, { token });
   assert.equal(stratsAfter.data.strategies.length, 1, 'Strategy count must stay 1 — no infinite Strategy loop');
-
-  // 5. Direct instruction again after Campaign exists -> Advances to CONTENT_PLAN!
-  const advanceToPlan = await api(`/conversations/${convId}/messages`, {
-    method: 'POST',
-    token,
-    body: { message: 'Please move forward to the next steps.' },
-  });
-  assert.equal(advanceToPlan.status, 201);
-  assert.equal(advanceToPlan.data.assistantMessage.intent, 'CONTENT_PLAN');
-  const planWfId = advanceToPlan.data.workflow?.id;
-  assert.ok(planWfId);
-  for (let i = 0; i < 40; i += 1) {
-    await new Promise((r) => setTimeout(r, 250));
-    const act = await api(`/activities/${planWfId}`, { token });
-    if (['WAITING_FOR_USER', 'COMPLETED', 'FAILED'].includes(act.data?.activity?.status)) break;
-  }
   const plansAfter = await api(`/brands/${brandId}/content-plans`, { token });
   assert.equal(plansAfter.data.contentPlans.length, 1);
+});
+
+async function pollWorkflowUntil(token, workflowId, stopStatuses = ['WAITING_FOR_USER', 'COMPLETED', 'FAILED', 'CANCELLED'], maxTries = 120) {
+  let last = null;
+  for (let i = 0; i < maxTries; i += 1) {
+    await new Promise((r) => setTimeout(r, 300));
+    const res = await api(`/activities/${workflowId}`, { token });
+    last = res.data?.activity || null;
+    if (last && stopStatuses.includes(last.status)) {
+      return last;
+    }
+  }
+  return last;
+}
+
+test('31. Addendum A1: Full marketing_delivery chain (Strategy->Campaign->Plan->Content->Export), duplicate 409, reject gate, NEEDS_REVIEW propagation, pause/resume/cancel, missing channel pause, and reconciliation', async () => {
+  const uniq = Date.now() + 3100;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Delivery Chain Owner',
+      email: `a1_chain_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `A1 Delivery Co ${uniq}`,
+      businessName: 'A1 Delivery Biz',
+      brandName: 'A1 Hydro Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  const patchBrand = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'Reusable filtered hydration bottles for modern offices',
+      targetAudience: ['Office sustainability buyers'],
+      marketingGoal: 'Generate qualified B2B office hydration trials',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(patchBrand.status, 200);
+
+  // 1. Create Strategy v1 & verify standalone STRATEGY_CREATED ActivityEvent (A1.4)
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'A1 Office Hydration Strategy',
+    userId,
+    versionPayload: {
+      executiveSummary: 'Drive B2B trial kits across LinkedIn and Instagram.',
+      positioning: 'Sustainable filtered office hydration without plastic waste.',
+      valueProposition: 'Zero single-use plastic for hybrid workplaces.',
+      objectives: ['Generate qualified B2B office hydration trials'],
+      channels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+    submitForApproval: true,
+  });
+  const stratCreatedEvent = await prisma.activityEvent.findFirst({
+    where: { tenantId, brandId, eventType: 'STRATEGY_CREATED' },
+  });
+  assert.ok(stratCreatedEvent, 'Standalone STRATEGY_CREATED activity event must exist');
+
+  // 2. Approve Strategy with activateStrategy: false -> must STILL advance to campaign stage
+  const stratApp = await prisma.approval.findFirst({
+    where: { tenantId, brandId, objectType: 'STRATEGY', objectId: strat.id, status: 'PENDING' },
+  });
+  assert.ok(stratApp);
+  const decStrat = await api(`/approvals/${stratApp.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approve without activating', activateStrategy: false },
+  });
+  assert.equal(decStrat.status, 200);
+  assert.equal(decStrat.data.approval.dispatchedWorkflow?.workflowStage, 'campaign');
+
+  const stratAfter = await prisma.marketingStrategy.findUnique({ where: { id: strat.id } });
+  assert.equal(stratAfter.status, 'APPROVED');
+
+  const campWf = await pollWorkflowUntil(token, decStrat.data.approval.dispatchedWorkflow.id);
+  assert.equal(campWf.workflowDefinitionCode, 'marketing_delivery');
+  assert.equal(campWf.workflowDefinitionVersion, '1.0.0');
+
+  const campRes = await api(`/brands/${brandId}/campaigns`, { token });
+  assert.equal(campRes.data.campaigns.length, 1);
+  const campaign = campRes.data.campaigns[0];
+  assert.equal(campaign.status, 'IN_REVIEW');
+  assert.equal(campaign.strategyId, strat.id);
+
+  // 3. Duplicate/concurrent Campaign approval -> 1 wins (200), 1 returns 409 Conflict, only 1 content_calendar workflow
+  const campApp = await prisma.approval.findFirst({
+    where: { tenantId, brandId, objectType: 'CAMPAIGN', objectId: campaign.id, status: 'PENDING' },
+  });
+  assert.ok(campApp);
+  const [dupA, dupB] = await Promise.all([
+    api(`/approvals/${campApp.id}/decision`, { method: 'POST', token, body: { decision: 'APPROVED', comments: 'First click' } }),
+    api(`/approvals/${campApp.id}/decision`, { method: 'POST', token, body: { decision: 'APPROVED', comments: 'Second click' } }),
+  ]);
+  const statuses = [dupA.status, dupB.status].sort();
+  assert.deepEqual(statuses, [200, 409]);
+  const winner = dupA.status === 200 ? dupA : dupB;
+  assert.equal(winner.data.approval.dispatchedWorkflow?.workflowStage, 'content_calendar');
+
+  const calWorkflows = await prisma.workflow.findMany({
+    where: { tenantId, brandId, workflowStage: 'content_calendar' },
+  });
+  assert.equal(calWorkflows.length, 1, 'Concurrent approvals must enqueue at most 1 successor workflow');
+
+  const calWf = await pollWorkflowUntil(token, winner.data.approval.dispatchedWorkflow.id);
+  assert.ok(['WAITING_FOR_USER', 'COMPLETED'].includes(calWf.status));
+
+  // 4. Verify structured ContentPlan + ContentPlanSlot rows created in IN_REVIEW & approve it -> content stage
+  const plansRes = await api(`/brands/${brandId}/content-plans`, { token });
+  assert.equal(plansRes.data.contentPlans.length, 1);
+  const plan = plansRes.data.contentPlans[0];
+  assert.equal(plan.campaignId, campaign.id);
+  assert.equal(plan.status, 'IN_REVIEW');
+  assert.ok((plan.slots || []).length >= 4, 'Content plan must include structured ContentPlanSlot rows');
+
+  const planApp = await prisma.approval.findFirst({
+    where: { tenantId, brandId, objectType: 'CONTENT_PLAN', objectId: plan.id, status: 'PENDING' },
+  });
+  assert.ok(planApp, 'Pending CONTENT_PLAN approval must exist');
+
+  const decPlan = await api(`/approvals/${planApp.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Calendar looks solid' },
+  });
+  assert.equal(decPlan.status, 200);
+  assert.equal(decPlan.data.approval.dispatchedWorkflow?.workflowStage, 'content');
+
+  const contentWf = await pollWorkflowUntil(token, decPlan.data.approval.dispatchedWorkflow.id, ['WAITING_FOR_USER', 'COMPLETED', 'FAILED'], 150);
+  assert.ok(['WAITING_FOR_USER', 'COMPLETED'].includes(contentWf.status));
+
+  const contentItems = await prisma.contentItem.findMany({
+    where: { tenantId, brandId, contentPlanId: plan.id },
+  });
+  assert.ok(contentItems.length >= 4, 'Content creator must generate scheduled posts for approved calendar slots');
+  assert.ok(contentItems.every((c) => Boolean(c.slotId)), 'Every generated post must link to its ContentPlanSlot');
+
+  // 5. Batch-approve generated posts -> verify export-ready package
+  const batchRes = await api(`/brands/${brandId}/content/approve-batch`, {
+    method: 'POST',
+    token,
+    body: { contentPlanId: plan.id },
+  });
+  assert.equal(batchRes.status, 200);
+  assert.ok(batchRes.data.decidedCount >= 4);
+
+  const exportRes = await api(`/content/${contentItems[0].id}/export`, { token });
+  assert.equal(exportRes.status, 200);
+  assert.equal(exportRes.data.exportPackage.publishingStatus, 'READY_FOR_MANUAL_PUBLISHING_NOT_PUBLISHED');
+
+  // 6. Upstream edit marks dependent downstream records NEEDS_REVIEW (without deleting them!)
+  const patchStratRes = await api(`/strategies/${strat.id}`, {
+    method: 'PATCH',
+    token,
+    body: { positioning: 'Updated v2 eco-premium positioning for office sustainability buyers' },
+  });
+  assert.equal(patchStratRes.status, 200);
+
+  const [campAfterEdit, planAfterEdit, contentAfterEdit] = await Promise.all([
+    prisma.campaign.findUnique({ where: { id: campaign.id } }),
+    prisma.contentPlan.findUnique({ where: { id: plan.id } }),
+    prisma.contentItem.findUnique({ where: { id: contentItems[0].id } }),
+  ]);
+  assert.equal(campAfterEdit.status, 'NEEDS_REVIEW');
+  assert.equal(planAfterEdit.status, 'NEEDS_REVIEW');
+  assert.equal(contentAfterEdit.status, 'NEEDS_REVIEW');
+
+  // 7. Rejection and CHANGES_REQUESTED never advance downstream
+  const brandRejectRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'A1 Reject Test Brand', preferredChannels: ['LINKEDIN'] },
+  });
+  const brandRejectId = brandRejectRes.data.brand.id;
+  const sRej = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandRejectId,
+    title: 'Reject Strat',
+    userId,
+    versionPayload: { positioning: 'Rej pos', objectives: ['Rej obj'], channels: ['LINKEDIN'] },
+    submitForApproval: true,
+  });
+  const sChg = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandRejectId,
+    title: 'Changes Strat',
+    userId,
+    versionPayload: { positioning: 'Chg pos', objectives: ['Chg obj'], channels: ['LINKEDIN'] },
+    submitForApproval: true,
+  });
+  const rejApp = await prisma.approval.findFirst({ where: { tenantId, objectId: sRej.id, status: 'PENDING' } });
+  const chgApp = await prisma.approval.findFirst({ where: { tenantId, objectId: sChg.id, status: 'PENDING' } });
+
+  const decRej = await api(`/approvals/${rejApp.id}/decision`, { method: 'POST', token, body: { decision: 'REJECTED', comments: 'No' } });
+  const decChg = await api(`/approvals/${chgApp.id}/decision`, { method: 'POST', token, body: { decision: 'CHANGES_REQUESTED', comments: 'Revise' } });
+  assert.equal(decRej.status, 200);
+  assert.equal(decChg.status, 200);
+  assert.equal(decRej.data.approval.dispatchedWorkflow, undefined);
+  assert.equal(decChg.data.approval.dispatchedWorkflow, undefined);
+  const campsRejBrand = await prisma.campaign.count({ where: { tenantId, brandId: brandRejectId } });
+  assert.equal(campsRejBrand, 0);
+
+  // 8. Missing channels pauses WAITING_FOR_USER (never invents defaults), plus Pause -> Resume -> Cancel chain
+  const brandNoChRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'No Channel Brand',
+      description: 'Organic tea producer',
+      targetAudience: ['Wellness shoppers'],
+      marketingGoal: 'Build DTC trials',
+      preferredChannels: [],
+    },
+  });
+  const brandNoChId = brandNoChRes.data.brand.id;
+  const sNoCh = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandNoChId,
+    title: 'No Channel Strategy',
+    userId,
+    versionPayload: { positioning: 'Organic loose leaf teas', objectives: ['DTC trial growth'] },
+    submitForApproval: true,
+  });
+  const noChApp = await prisma.approval.findFirst({ where: { tenantId, objectId: sNoCh.id, status: 'PENDING' } });
+  const decNoCh = await api(`/approvals/${noChApp.id}/decision`, { method: 'POST', token, body: { decision: 'APPROVED', comments: 'Go' } });
+  assert.equal(decNoCh.status, 200);
+  const noChWfId = decNoCh.data.approval.dispatchedWorkflow.id;
+  const noChWf = await api(`/activities/${noChWfId}`, { token });
+  assert.equal(noChWf.data.activity.status, 'WAITING_FOR_USER');
+  assert.equal(noChWf.data.activity.waitingDecision?.reason, 'MISSING_CHANNELS');
+  assert.equal(await prisma.campaign.count({ where: { tenantId, brandId: brandNoChId } }), 0);
+
+  const pauseRes = await api(`/activities/${noChWfId}/pause`, { method: 'POST', token, body: { reason: 'Client hold' } });
+  assert.equal(pauseRes.status, 200);
+  assert.equal(pauseRes.data.activity.isPaused, true);
+
+  const cancelRes = await api(`/activities/${noChWfId}/cancel`, { method: 'POST', token, body: { reason: 'Stop chain' } });
+  assert.equal(cancelRes.status, 200);
+  assert.equal(cancelRes.data.activity.status, 'CANCELLED');
+  assert.ok(cancelRes.data.activity.chainCancelledAt);
+
+  // 9. Reconciliation recovers missed downstream workflow for an approved strategy cleanly once
+  const brandRecRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Reconcile Brand', preferredChannels: ['LINKEDIN'] },
+  });
+  const brandRecId = brandRecRes.data.brand.id;
+  const sRec = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandRecId,
+    title: 'Recovery Strategy',
+    userId,
+    versionPayload: { positioning: 'Reliable cloud backup', objectives: ['Enterprise demos'], channels: ['LINKEDIN'] },
+    submitForApproval: true,
+  });
+  const recApp = await prisma.approval.findFirst({ where: { tenantId, objectId: sRec.id, status: 'PENDING' } });
+  await prisma.marketingStrategy.update({ where: { id: sRec.id }, data: { status: 'APPROVED' } });
+  await prisma.approval.update({ where: { id: recApp.id }, data: { status: 'APPROVED' } });
+
+  const recRun1 = await reconcileApprovedObjectSuccessors({ tenantId });
+  assert.equal(recRun1.recoveredCount, 1);
+  const recWf = await prisma.workflow.findUnique({ where: { id: recRun1.recoveredWorkflowIds[0] } });
+  assert.equal(recWf.workflowStage, 'campaign');
+  const recRun2 = await reconcileApprovedObjectSuccessors({ tenantId });
+  assert.equal(recRun2.recoveredCount, 0);
+});
+
+test('32. Addendum A2: Onboarding gate pauses STRATEGY until all 3 minimum inputs exist, unlocks on resume, and keeps chat/doc facts PENDING_CONFIRMATION', async () => {
+  const uniq = Date.now() + 3200;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Gate Tester',
+      email: `a2_gate_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `A2 Gate Co ${uniq}`,
+      businessName: 'A2 Bare Biz',
+      brandName: 'A2 Bare Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  createdTenantIds.push(reg.data.tenant.id);
+
+  // Create a truly blank business & brand (no default industry) -> all 3 Strategy gates must be missing
+  const bareBizRes = await api('/businesses', { method: 'POST', token, body: { name: 'A2 Truly Bare Biz' } });
+  assert.equal(bareBizRes.status, 201);
+  const bareBrandRes = await api(`/businesses/${bareBizRes.data.business.id}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'A2 Bare Brand', shareBusinessFacts: false },
+  });
+  assert.equal(bareBrandRes.status, 201);
+  const brandId = bareBrandRes.data.brand.id;
+
+  // Bare brand -> strategy readiness is false with all 3 missing gates
+  const read1 = await api(`/brands/${brandId}/readiness`, { token });
+  assert.equal(read1.status, 200);
+  assert.equal(read1.data.readiness.gates.strategy.ready, false);
+  assert.equal(read1.data.readiness.gates.strategy.missing.length, 3);
+
+  const convCreate = await api('/conversations', { method: 'POST', token, body: { brandId, title: 'Gate Session' } });
+  assert.equal(convCreate.status, 201);
+  const convId = convCreate.data.conversation.id;
+  const msgRes = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Create a detailed marketing strategy to grow recurring B2B orders this quarter' },
+  });
+  assert.equal(msgRes.status, 201);
+  const wfId = msgRes.data.workflow?.id;
+  assert.ok(wfId);
+
+  const blockedWf = await pollWorkflowUntil(token, wfId);
+  assert.equal(blockedWf.status, 'WAITING_FOR_USER');
+  assert.equal(blockedWf.waitingDecision?.gateKey, 'strategy');
+  assert.equal((await api(`/brands/${brandId}/strategies`, { token })).data.strategies.length, 0);
+
+  // Sharing profile details in chat extracts PENDING_CONFIRMATION facts without auto-unlocking Strategy gate
+  const shareRes = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message:
+        'We sell reusable industrial crates, our target audience is supply chain managers, and our goal is 40 demos this quarter.',
+    },
+  });
+  assert.equal(shareRes.status, 201);
+  const brainPending = await api(`/brands/${brandId}/brain`, { token });
+  assert.ok(brainPending.data.pendingFacts.length >= 2);
+  const readStillLocked = await api(`/brands/${brandId}/readiness`, { token });
+  assert.equal(readStillLocked.data.readiness.gates.strategy.ready, false);
+
+  // Populate the 3 minimum onboarding gates -> readiness true -> resume succeeds
+  const patchOk = await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      description: 'Reusable industrial packaging crates',
+      targetAudience: ['Supply chain managers'],
+      marketingGoal: 'Generate 40 enterprise demo requests',
+      goalTimeframe: 'Next 90 days',
+      preferredChannels: ['LINKEDIN'],
+    },
+  });
+  assert.equal(patchOk.status, 200);
+  const read2 = await api(`/brands/${brandId}/readiness`, { token });
+  assert.equal(read2.data.readiness.gates.strategy.ready, true);
+
+  const resWf = await api(`/activities/${wfId}/resume`, { method: 'POST', token, body: { resolutionNote: 'Onboarding completed' } });
+  assert.equal(resWf.status, 200);
+  const doneWf = await pollWorkflowUntil(token, wfId);
+  assert.ok(['WAITING_FOR_USER', 'COMPLETED'].includes(doneWf.status));
+  assert.equal((await api(`/brands/${brandId}/strategies`, { token })).data.strategies.length, 1);
+});
+
+test('33. Addendum A3: 3-layer origin quarantine, no self-citation, adopt artifact, confirm assumption, doc replacement, and physical erasure', async () => {
+  const uniq = Date.now() + 3300;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Origin Tester',
+      email: `a3_origin_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `A3 Origin Co ${uniq}`,
+      businessName: 'A3 Origin Biz',
+      brandName: 'A3 Origin Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // 1. Third-party upload quarantined -> rejected by confirm-extraction -> never in Brand Brain
+  const thirdPartyForm = new FormData();
+  thirdPartyForm.append('businessId', businessId);
+  thirdPartyForm.append('brandId', brandId);
+  thirdPartyForm.append('origin', 'THIRD_PARTY_REFERENCE');
+  thirdPartyForm.append('title', 'Competitor XYZ Deck');
+  thirdPartyForm.append('file', new Blob(['Competitor XYZ guarantees 99% uptime for all logistics fleets.'], { type: 'text/plain' }), 'competitor.txt');
+  const tpUpload = await api('/knowledge/documents', { method: 'POST', token, body: thirdPartyForm });
+  assert.equal(tpUpload.status, 201);
+  assert.equal(tpUpload.data.document.origin, 'THIRD_PARTY_REFERENCE');
+
+  const tpConfirm = await api(`/knowledge/documents/${tpUpload.data.document.id}/confirm-extraction`, {
+    method: 'POST',
+    token,
+    body: { approvedFacts: [{ key: 'comp_claim', title: 'Comp Claim', value: 'Competitor XYZ guarantees 99% uptime' }] },
+  });
+  assert.equal(tpConfirm.status, 400);
+  const ctx1 = await getBrandContextPackage({ tenantId, businessId, brandId });
+  assert.equal(ctx1.allFacts.length, 0);
+
+  // 2. Agency-generated fact not cited until adopt-artifact
+  const agencyFact = await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'draft_slogan',
+      title: 'Draft Slogan',
+      value: 'Deliver faster without single-use wrap.',
+      origin: 'AGENCY_GENERATED',
+      provenance: 'AI_GENERATED',
+    },
+  });
+  const ctxBeforeAdopt = await getBrandContextPackage({ tenantId, businessId, brandId });
+  assert.equal(ctxBeforeAdopt.allFacts.some((f) => f.id === agencyFact.id), false);
+
+  const stratForAdopt = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Origin Strat',
+    userId,
+    versionPayload: {
+      positioning: 'Circular crate logistics for supermarkets',
+      objectives: ['Win regional supermarket pilots'],
+      assumptions: ['Assumed $29 entry pallet trial fee'],
+      channels: ['LINKEDIN'],
+    },
+    submitForApproval: true,
+  });
+
+  const adoptRes = await api('/brain/adopt-artifact', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      objectType: 'BRAND_SLOGAN',
+      objectId: stratForAdopt.id,
+      phrase: 'Deliver faster without single-use wrap.',
+      title: 'Adopted Slogan',
+      category: 'CLAIM',
+    },
+  });
+  assert.equal(adoptRes.status, 201);
+  assert.equal(adoptRes.data.fact.origin, 'AGENCY_GENERATED');
+  assert.equal(adoptRes.data.fact.provenance, 'USER_CONFIRMED');
+
+  // 3. Approving strategy does NOT auto-confirm assumptions; explicit confirm-assumption promotes it
+  const sApp = await prisma.approval.findFirst({ where: { tenantId, objectId: stratForAdopt.id, status: 'PENDING' } });
+  await api(`/approvals/${sApp.id}/decision`, { method: 'POST', token, body: { decision: 'APPROVED', comments: 'OK' } });
+  const ctxAfterStrat = await getBrandContextPackage({ tenantId, businessId, brandId });
+  assert.equal(ctxAfterStrat.confirmedFacts.some((f) => /\$29 entry pallet/.test(f.value)), false);
+
+  const confirmAssump = await api(`/strategies/${stratForAdopt.id}/confirm-assumption`, {
+    method: 'POST',
+    token,
+    body: { assumptionIndex: 0, title: 'Confirmed Entry Price', category: 'OFFER' },
+  });
+  assert.equal(confirmAssump.status, 201);
+  assert.equal(confirmAssump.data.fact.provenance, 'USER_CONFIRMED');
+
+  // 4. Document replacement supersedes v1 and flags downstream NEEDS_REVIEW
+  const docForm1 = new FormData();
+  docForm1.append('businessId', businessId);
+  docForm1.append('brandId', brandId);
+  docForm1.append('origin', 'CLIENT_SUPPLIED');
+  docForm1.append('title', 'Client Brand Brief v1');
+  docForm1.append('file', new Blob(['Initial brief v1 for A3 Origin Brand.'], { type: 'text/plain' }), 'brief-v1.txt');
+  const up1 = await api('/knowledge/documents', { method: 'POST', token, body: docForm1 });
+  assert.equal(up1.status, 201);
+
+  const contentRec = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Origin Brief Post',
+    objective: 'Publish brand brief update for supermarket buyers',
+    platforms: ['LINKEDIN'],
+    sourceLinks: [{ type: 'DOCUMENT', id: up1.data.document.id }],
+    versionPayload: {
+      coreCopy: 'Reusable crates built from recycled HDPE.',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Reusable crates built from recycled HDPE.' }],
+    },
+    userId,
+  });
+
+  const docForm2 = new FormData();
+  docForm2.append('title', 'Client Brand Brief v2');
+  docForm2.append('file', new Blob(['Updated brief v2 for A3 Origin Brand.'], { type: 'text/plain' }), 'brief-v2.txt');
+  const repRes = await api(`/knowledge/documents/${up1.data.document.id}/replace`, {
+    method: 'POST',
+    token,
+    body: docForm2,
+  });
+  assert.equal(repRes.status, 201);
+  assert.equal(repRes.data.replacedDocumentId, up1.data.document.id);
+  assert.equal(repRes.data.document.version, 2);
+  const oldDoc = await prisma.knowledgeDocument.findUnique({ where: { id: up1.data.document.id } });
+  assert.equal(oldDoc.isReplaced, true);
+  assert.equal(oldDoc.replacedById, repRes.data.document.id);
+  const ciCheck = await prisma.contentItem.findUnique({ where: { id: contentRec.id } });
+  assert.equal(ciCheck.status, 'NEEDS_REVIEW');
+
+  // 5. Retention erasure deletes physical uploaded asset files from disk
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52]);
+  const asset = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    file: { buffer: pngBytes, mimetype: 'image/png', originalname: 'erase-me.png', size: pngBytes.length },
+    rightsNotes: 'Erase test',
+    runAiAnalysis: false,
+    userId,
+  });
+  const assetPath = path.join(env.storageDir, asset.storageKey);
+  await fs.stat(assetPath);
+
+  const eraseRes = await api(`/tenant/retention/erase-brand/${brandId}`, { method: 'DELETE', token });
+  assert.equal(eraseRes.status, 200);
+  assert.equal(eraseRes.data.erased, true);
+  assert.ok(eraseRes.data.deletedAssets >= 1);
+  await assert.rejects(() => fs.stat(assetPath));
+});
+
+test('34. Addendum A4: Proactive scheduler checks, ScheduledJobRun + reasonWhySent, manual record-posted loop, and quiet-hours suppression via cron tick', async () => {
+  const uniq = Date.now() + 3400;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Scheduler Tester',
+      email: `a4_sched_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `A4 Sched Co ${uniq}`,
+      businessName: 'A4 Sched Biz',
+      brandName: 'A4 Sched Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Create & submit strategy, then backdate PENDING approval > 80h for overdue reminder check
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Stale Sched Strat',
+    userId,
+    versionPayload: { positioning: 'Clean solar battery kits', objectives: ['Expand dealer network'] },
+    submitForApproval: true,
+  });
+  const staleApp = await prisma.approval.findFirst({ where: { tenantId, objectId: strat.id, status: 'PENDING' } });
+  await prisma.approval.update({
+    where: { id: staleApp.id },
+    data: { createdAt: new Date(Date.now() - 80 * 3600 * 1000) },
+  });
+
+  // Create APPROVED content item and record manual posting (FR-SC-10)
+  const item = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Manual Post Tracking',
+    objective: 'Share clinic solar storage uptime case post',
+    platforms: ['LINKEDIN'],
+    versionPayload: {
+      coreCopy: 'Solar storage keeps clinics running cleanly.',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Solar storage keeps clinics running cleanly.' }],
+    },
+    userId,
+    submitForApproval: true,
+  });
+  const ciApp = await prisma.approval.findFirst({ where: { tenantId, objectType: 'CONTENT', objectId: item.id, status: 'PENDING' } });
+  await api(`/approvals/${ciApp.id}/decision`, { method: 'POST', token, body: { decision: 'APPROVED', comments: 'Approved post' } });
+
+  const postedRes = await api(`/content/${item.id}/record-posted`, {
+    method: 'POST',
+    token,
+    body: { platform: 'LINKEDIN', postUrl: 'https://linkedin.com/posts/solar-clinic', notes: 'Posted manually by client' },
+  });
+  assert.equal(postedRes.status, 201);
+  assert.ok(postedRes.data.postRecord.id);
+
+  // Run tenant scheduler manually -> creates ScheduledJobRun records and notifications with reasonWhySent
+  const schedRun = await api('/tenant/scheduler/run', { method: 'POST', token, body: { respectQuietHours: false } });
+  assert.equal(schedRun.status, 200);
+  const runsRes = await api('/tenant/scheduler/runs', { token });
+  assert.equal(runsRes.status, 200);
+  assert.ok(runsRes.data.runs.length >= 4);
+
+  const notifsRes = await api('/notifications', { token });
+  assert.equal(notifsRes.status, 200);
+  const types = new Set(notifsRes.data.notifications.map((n) => n.type));
+  assert.ok(types.has('PROACTIVE_REMINDER'), 'Stale approval reminder must be emitted');
+  assert.ok(types.has('METRICS_REMINDER'), 'Unimported metrics reminder after record-posted must be emitted');
+  const reminderNotif = notifsRes.data.notifications.find((n) => n.type === 'PROACTIVE_REMINDER');
+  assert.ok(reminderNotif.reasonWhySent && reminderNotif.reasonWhySent.length > 10);
+
+  // Quiet hours suppression on cron tick endpoint (and 401 on wrong secret)
+  const unauthTick = await api('/internal/scheduler/tick', {
+    method: 'POST',
+    body: { tenantId },
+    headers: { 'x-scheduler-secret': 'wrong-secret' },
+  });
+  assert.equal(unauthTick.status, 401);
+
+  const nowHour = new Date().getUTCHours();
+  const quietPref = await api('/tenant/preferences', {
+    method: 'PATCH',
+    token,
+    body: {
+      quietHoursStart: nowHour,
+      quietHoursEnd: (nowHour + 2) % 24,
+      schedulerTimezone: 'UTC',
+    },
+  });
+  assert.equal(quietPref.status, 200);
+
+  const countBeforeQuiet = (await api('/notifications', { token })).data.notifications.length;
+  const cronSecret = process.env.SCHEDULER_SECRET || process.env.JWT_SECRET || env.jwtSecret;
+  const tickRes = await api('/internal/scheduler/tick', {
+    method: 'POST',
+    body: { tenantId, respectQuietHours: true },
+    headers: { 'x-scheduler-secret': cronSecret },
+  });
+  assert.equal(tickRes.status, 200);
+  assert.ok(tickRes.data.perTenantRuns[0].runs.every((r) => r.status === 'SKIPPED_QUIET_HOURS'));
+  const countAfterQuiet = (await api('/notifications', { token })).data.notifications.length;
+  assert.equal(countAfterQuiet, countBeforeQuiet, 'Quiet hours must suppress all proactive notifications');
+});
+
+test('35. Addendum A6: Home briefing card titles, truthful zero-activity greeting, workingOnAndNext, and conversation auto-titling', async () => {
+  const uniq = Date.now() + 3500;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Briefing Tester',
+      email: `a6_brief_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `A6 Brief Co ${uniq}`,
+      businessName: 'A6 Brief Biz',
+      brandName: 'A6 Bamboo Care',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const brandId = reg.data.defaultBrandId;
+  const token = reg.data.token;
+  createdTenantIds.push(reg.data.tenant.id);
+
+  // Zero-activity briefing check
+  const briefRes = await api(`/brands/${brandId}/agency-briefing`, { token });
+  assert.equal(briefRes.status, 200);
+  const b = briefRes.data.briefing;
+  assert.deepEqual(
+    b.cards.map((c) => c.title),
+    ['Needs your decision', 'We recommend', 'Results']
+  );
+  assert.ok(Object.prototype.hasOwnProperty.call(b, 'workingOnAndNext'));
+  assert.equal(/3\s+posts|up\s+by\s+28%/i.test(b.greetingSubtitle || ''), false, 'Must never show hardcoded placeholder claims');
+
+  // Auto-title generic thread on first user message
+  const convCreate = await api('/conversations', { method: 'POST', token, body: { brandId } });
+  assert.equal(convCreate.status, 201);
+  const convId = convCreate.data.conversation.id;
+  const firstPrompt = 'Launch organic bamboo toothbrush kits on Instagram';
+  const sendFirst = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: firstPrompt },
+  });
+  assert.equal(sendFirst.status, 201);
+
+  const convList = await api(`/conversations?brandId=${brandId}`, { token });
+  const updatedConv = convList.data.conversations.find((c) => c.id === convId);
+  assert.ok(updatedConv);
+  assert.ok(updatedConv.title.includes('bamboo toothbrush'), `Expected auto-title from first message, got: ${updatedConv.title}`);
 });

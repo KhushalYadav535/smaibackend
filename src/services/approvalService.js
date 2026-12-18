@@ -1,5 +1,6 @@
 import { prisma } from '../config/db.js';
 import { createNotification, recordAudit } from './auditService.js';
+import { enqueueNextStageInTransaction, kickDispatchedWorkflow } from './marketingDeliveryService.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export async function resolveApprovalNotifications({ tenantId, brandId = null, approvalIds = [], title = null }) {
@@ -152,7 +153,15 @@ export async function decideApproval({
     throw new ValidationError('Comments are required when rejecting or requesting changes.');
   }
 
-  const updatedApproval = await prisma.$transaction(async (tx) => {
+  const { nextApproval, dispatched } = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.approval.updateMany({
+      where: { id: approval.id, tenantId, status: 'PENDING' },
+      data: { status: decision },
+    });
+    if (claimed.count === 0) {
+      throw new ConflictError('Approval was already decided concurrently.');
+    }
+
     await tx.approvalDecision.create({
       data: {
         tenantId,
@@ -163,16 +172,18 @@ export async function decideApproval({
       },
     });
 
-    const nextApproval = await tx.approval.update({
+    const nextApproval = await tx.approval.findUnique({
       where: { id: approval.id },
-      data: { status: decision },
       include: { decisions: true },
     });
+
+    let sourceObjectForNextStage = null;
 
     // Bind decision strictly to exact objectType and objectVersion
     if (approval.objectType === 'STRATEGY') {
       const strategy = await tx.marketingStrategy.findFirst({
         where: { id: approval.objectId, tenantId },
+        include: { versions: { orderBy: { version: 'desc' } } },
       });
       if (!strategy || strategy.currentVersion !== approval.objectVersion) {
         throw new ConflictError('Strategy version changed before approval could complete.');
@@ -188,7 +199,6 @@ export async function decideApproval({
           : 'DRAFT';
 
       if (decision === 'APPROVED' && activateStrategy) {
-        // Supersede any previously active strategy for this brand
         await tx.marketingStrategy.updateMany({
           where: {
             tenantId,
@@ -200,10 +210,7 @@ export async function decideApproval({
         });
       }
 
-      const targetVersion = await tx.strategyVersion.findFirst({
-        where: { strategyId: strategy.id, version: approval.objectVersion },
-      });
-
+      const targetVersion = strategy.versions.find((v) => v.version === approval.objectVersion);
       if (targetVersion) {
         await tx.strategyVersion.update({
           where: { id: targetVersion.id },
@@ -211,16 +218,18 @@ export async function decideApproval({
         });
       }
 
-      await tx.marketingStrategy.update({
+      sourceObjectForNextStage = await tx.marketingStrategy.update({
         where: { id: strategy.id },
         data: {
           status: nextStatus,
           activeVersionId: decision === 'APPROVED' && targetVersion ? targetVersion.id : strategy.activeVersionId,
         },
+        include: { versions: { orderBy: { version: 'desc' } } },
       });
     } else if (approval.objectType === 'CAMPAIGN') {
       const campaign = await tx.campaign.findFirst({
         where: { id: approval.objectId, tenantId },
+        include: { versions: { orderBy: { version: 'desc' } } },
       });
       if (!campaign || campaign.currentVersion !== approval.objectVersion) {
         throw new ConflictError('Campaign version changed before approval could complete.');
@@ -236,9 +245,34 @@ export async function decideApproval({
         where: { campaignId: campaign.id, version: approval.objectVersion },
         data: { status: nextStatus },
       });
-      await tx.campaign.update({
+      sourceObjectForNextStage = await tx.campaign.update({
         where: { id: campaign.id },
         data: { status: nextStatus },
+        include: { versions: { orderBy: { version: 'desc' } } },
+      });
+    } else if (approval.objectType === 'CONTENT_PLAN') {
+      const plan = await tx.contentPlan.findFirst({
+        where: { id: approval.objectId, tenantId },
+        include: { slots: { orderBy: { slotIndex: 'asc' } } },
+      });
+      if (!plan || plan.version !== approval.objectVersion) {
+        throw new ConflictError('Content plan version changed before approval could complete.');
+      }
+      const nextStatus =
+        decision === 'APPROVED'
+          ? 'APPROVED'
+          : decision === 'CHANGES_REQUESTED'
+          ? 'CHANGES_REQUESTED'
+          : 'REJECTED';
+
+      sourceObjectForNextStage = await tx.contentPlan.update({
+        where: { id: plan.id },
+        data: { status: nextStatus },
+        include: { slots: { orderBy: { slotIndex: 'asc' } } },
+      });
+      await tx.contentPlanSlot.updateMany({
+        where: { contentPlanId: plan.id, tenantId },
+        data: { status: decision === 'APPROVED' ? 'APPROVED' : 'PLANNED' },
       });
     } else if (approval.objectType === 'CONTENT') {
       const content = await tx.contentItem.findFirst({
@@ -260,7 +294,7 @@ export async function decideApproval({
         where: { contentItemId: content.id, version: approval.objectVersion },
         data: { status: nextStatus },
       });
-      await tx.contentItem.update({
+      sourceObjectForNextStage = await tx.contentItem.update({
         where: { id: content.id },
         data: { status: nextStatus },
       });
@@ -350,8 +384,31 @@ export async function decideApproval({
       }
     }
 
-    return nextApproval;
+    // FR-WF-2/3/4: Dispatch next marketing_delivery stage inside transaction on APPROVED (never on reject/changes requested)
+    let dispatched = null;
+    if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN', 'CONTENT_PLAN', 'CONTENT'].includes(approval.objectType)) {
+      dispatched = await enqueueNextStageInTransaction({
+        tx,
+        approval,
+        sourceObject: sourceObjectForNextStage,
+        actorId: userId,
+        correlationId,
+      });
+    }
+
+    return { nextApproval, dispatched };
   });
+
+  const updatedApproval = nextApproval;
+  if (dispatched?.workflow) {
+    import('./workflowEngine.js')
+      .then((mod) =>
+        kickDispatchedWorkflow(dispatched.workflow, {
+          runWorkflowFn: (wfId) => mod.runWorkflow(wfId, correlationId),
+        })
+      )
+      .catch(() => {});
+  }
 
   await Promise.all([
     resolveApprovalNotifications({
@@ -375,8 +432,8 @@ export async function decideApproval({
     }),
   ]);
 
-  // Proactively guide the client to logical next steps inside the originating conversation when Strategy or Campaign is approved
-  if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN'].includes(approval.objectType) && approval.workflowId) {
+  // Proactively guide the client with exact status of the automatic downstream stage inside the originating conversation
+  if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN', 'CONTENT_PLAN'].includes(approval.objectType) && approval.workflowId) {
     try {
       const [wf, brand] = await Promise.all([
         prisma.workflow.findFirst({
@@ -391,11 +448,18 @@ export async function decideApproval({
       const convId = wf?.conversationId;
       const brandName = brand?.name || 'your brand';
       if (convId) {
-        const cleanTitle = String(approval.title || '').replace(/^(?:Strategy|Campaign):\s*/i, '').trim();
+        const cleanTitle = String(approval.title || '').replace(/^(?:Strategy|Campaign|Content Plan):\s*/i, '').trim();
+        const queuedInfo = dispatched?.workflow
+          ? dispatched.missingChannels
+            ? `\n\nNext stage (**${dispatched.workflow.title}**) is paused waiting for your channel selection before starting.`
+            : `\n\nAutomatic next stage queued: **${dispatched.workflow.title}** (${dispatched.workflow.status}).`
+          : '';
         const handoffContent =
           approval.objectType === 'STRATEGY'
-            ? `Your Marketing Strategy (**${cleanTitle}**) is now **approved and active** for **${brandName}**.\n\nRecommended next steps:\n1. **Launch a Campaign Brief** — turn your strategy pillars into channels, milestones, and launch copy.\n2. **Build a Content Calendar** — map a 2-week multi-platform publishing cadence.\n\nChoose a step below or tell me how you'd like to proceed.`
-            : `Your Campaign (**${cleanTitle}**) is **approved** for **${brandName}**.\n\nRecommended next steps:\n1. **Prepare Launch Posts** — generate and finalize multi-platform post variants in Content Studio.\n2. **Model an Ad Budget** — run an illustrative pre-spend forecast before committing media budget.`;
+            ? `Your Marketing Strategy (**${cleanTitle}**) is now **approved and active** for **${brandName}**.${queuedInfo}\n\nYou can track progress in Agency Activities or refine deliverables anytime.`
+            : approval.objectType === 'CAMPAIGN'
+            ? `Your Campaign (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\nOur Content Strategist is preparing your 2-week Content Calendar for review.`
+            : `Your 2-Week Content Calendar (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\nOur Content Creator is generating scheduled posts matching every approved slot.`;
 
         const existingHandoff = await prisma.conversationMessage.findFirst({
           where: {
@@ -454,5 +518,13 @@ export async function decideApproval({
     }
   }
 
+  if (dispatched?.workflow) {
+    updatedApproval.dispatchedWorkflow = {
+      id: dispatched.workflow.id,
+      title: dispatched.workflow.title,
+      status: dispatched.workflow.status,
+      workflowStage: dispatched.workflow.workflowStage,
+    };
+  }
   return updatedApproval;
 }

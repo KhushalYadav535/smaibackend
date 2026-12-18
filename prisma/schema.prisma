@@ -161,6 +161,7 @@ enum StrategyStatus {
   ACTIVE
   SUPERSEDED
   CHANGES_REQUESTED
+  NEEDS_REVIEW
 }
 
 enum CampaignStatus {
@@ -174,6 +175,7 @@ enum CampaignStatus {
   CHANGES_REQUESTED
   ON_HOLD
   CANCELLED
+  NEEDS_REVIEW
 }
 
 enum ContentType {
@@ -193,6 +195,7 @@ enum ContentStatus {
   CHANGES_REQUESTED
   REJECTED
   ARCHIVED
+  NEEDS_REVIEW
 }
 
 enum SocialPlatform {
@@ -211,9 +214,16 @@ enum AssetSource {
 enum ApprovalObjectType {
   STRATEGY
   CAMPAIGN
+  CONTENT_PLAN
   CONTENT
   BRAND_GUIDELINE_CHANGE
   SKILL_ACTIVATION
+}
+
+enum DataOrigin {
+  CLIENT_SUPPLIED
+  THIRD_PARTY_REFERENCE
+  AGENCY_GENERATED
 }
 
 enum ApprovalStatus {
@@ -288,6 +298,9 @@ enum NotificationType {
   WORKFLOW_COMPLETED
   DELIVERABLE_READY
   FAILURE
+  PROACTIVE_REMINDER
+  SCHEDULED_SUMMARY
+  METRICS_REMINDER
 }
 
 // ============================================================
@@ -295,13 +308,21 @@ enum NotificationType {
 // ============================================================
 
 model Tenant {
-  id                   String               @id @default(uuid())
-  name                 String
-  slug                 String               @unique
-  communicationCadence CommunicationCadence @default(BALANCED)
-  retentionDays        Int                  @default(365)
-  createdAt            DateTime             @default(now())
-  updatedAt            DateTime             @updatedAt
+  id                      String               @id @default(uuid())
+  name                    String
+  slug                    String               @unique
+  communicationCadence    CommunicationCadence @default(BALANCED)
+  retentionDays           Int                  @default(365)
+  clientFileRetentionDays Int                  @default(365)
+  approvalReminderHours   Int                  @default(24)
+  weeklySummaryEnabled    Boolean              @default(true)
+  monthlyPlanEnabled      Boolean              @default(true)
+  metricsReminderDays     Int                  @default(14)
+  quietHoursStart         Int?
+  quietHoursEnd           Int?
+  schedulerTimezone       String               @default("UTC")
+  createdAt               DateTime             @default(now())
+  updatedAt               DateTime             @updatedAt
 
   memberships             TenantMembership[]
   roles                   Role[]
@@ -333,7 +354,9 @@ model Tenant {
   campaigns               Campaign[]
   campaignVersions        CampaignVersion[]
   contentPlans            ContentPlan[]
+  contentPlanSlots        ContentPlanSlot[]
   contentItems            ContentItem[]
+  contentPostRecords      ContentPostRecord[]
   contentVersions         ContentVersion[]
   creativeAssets          CreativeAsset[]
   assetVariants           AssetVariant[]
@@ -354,6 +377,8 @@ model Tenant {
   integrationConnections  IntegrationConnection[]
   notifications           Notification[]
   auditLogs               AuditLog[]
+  scheduledJobRuns        ScheduledJobRun[]
+  qualityGateChecks       QualityGateCheck[]
 }
 
 model User {
@@ -371,11 +396,15 @@ model User {
 }
 
 model TenantMembership {
-  id        String     @id @default(uuid())
-  tenantId  String
-  userId    String
-  role      TenantRole @default(OWNER)
-  createdAt DateTime   @default(now())
+  id              String                @id @default(uuid())
+  tenantId        String
+  userId          String
+  role            TenantRole            @default(OWNER)
+  quietHoursStart Int?
+  quietHoursEnd   Int?
+  timezone        String?
+  cadenceOverride CommunicationCadence?
+  createdAt       DateTime              @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -413,6 +442,7 @@ model Business {
   strategies          MarketingStrategy[]
   campaigns           Campaign[]
   contentPlans        ContentPlan[]
+  contentPlanSlots    ContentPlanSlot[]
   contentItems        ContentItem[]
   creativeAssets      CreativeAsset[]
   approvals           Approval[]
@@ -436,6 +466,8 @@ model Brand {
   logoUrl            String?
   toneOfVoice        String?  @db.Text
   positioning        String?  @db.Text
+  marketingGoal      String?  @db.Text
+  goalTimeframe      String?
   visualGuidelines   Json     @default("{}")
   targetAudience     Json     @default("[]")
   keyMessages        Json     @default("[]")
@@ -460,7 +492,9 @@ model Brand {
   strategies          MarketingStrategy[]
   campaigns           Campaign[]
   contentPlans        ContentPlan[]
+  contentPlanSlots    ContentPlanSlot[]
   contentItems        ContentItem[]
+  contentPostRecords  ContentPostRecord[]
   creativeAssets      CreativeAsset[]
   approvals           Approval[]
   socialAccounts      SocialAccount[]
@@ -470,6 +504,8 @@ model Brand {
   performanceInsights PerformanceInsight[]
   adSimulations       AdSimulation[]
   feedbacks           Feedback[]
+  scheduledJobRuns    ScheduledJobRun[]
+  qualityGateChecks   QualityGateCheck[]
 
   @@index([tenantId])
   @@index([tenantId, businessId])
@@ -496,29 +532,38 @@ model BrandMembership {
 // ============================================================
 
 model BrainFact {
-  id             String         @id @default(uuid())
-  tenantId       String
-  businessId     String
-  brandId        String?
-  scopeType      FactScopeType  @default(BRAND)
-  category       FactCategory   @default(PROFILE)
-  key            String
-  title          String
-  value          String         @db.Text
-  provenance     FactProvenance @default(PENDING_CONFIRMATION)
-  confidence     Float?
-  sourceType     FactSourceType @default(MANUAL)
-  sourceRef      String?
-  sourceUrl      String?
-  observedAt     DateTime       @default(now())
-  version        Int            @default(1)
-  hasConflict    Boolean        @default(false)
-  conflictDetail Json?
-  createdById    String?
-  confirmedById  String?
-  confirmedAt    DateTime?
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
+  id                 String         @id @default(uuid())
+  tenantId           String
+  businessId         String
+  brandId            String?
+  scopeType          FactScopeType  @default(BRAND)
+  category           FactCategory   @default(PROFILE)
+  key                String
+  title              String
+  value              String         @db.Text
+  origin             DataOrigin     @default(CLIENT_SUPPLIED)
+  provenance         FactProvenance @default(PENDING_CONFIRMATION)
+  confidence         Float?
+  sourceType         FactSourceType @default(MANUAL)
+  sourceRef          String?
+  sourceUrl          String?
+  sourceDocumentId   String?
+  adoptedFromType    String?
+  adoptedFromId      String?
+  adoptedFromVersion Int?
+  sourceLinks        Json           @default("[]")
+  needsReview        Boolean        @default(false)
+  needsReviewReason  String?
+  isArchived         Boolean        @default(false)
+  observedAt         DateTime       @default(now())
+  version            Int            @default(1)
+  hasConflict        Boolean        @default(false)
+  conflictDetail     Json?
+  createdById        String?
+  confirmedById      String?
+  confirmedAt        DateTime?
+  createdAt          DateTime       @default(now())
+  updatedAt          DateTime       @updatedAt
 
   tenant   Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -549,24 +594,32 @@ model BrainFactVersion {
 }
 
 model KnowledgeDocument {
-  id               String              @id @default(uuid())
-  tenantId         String
-  businessId       String
-  brandId          String?
-  title            String
-  sourceType       KnowledgeSourceType
-  originalFilename String?
-  mimeType         String?
-  fileSize         Int?
-  storageKey       String?
-  sourceUrl        String?
-  extractedText    String?             @db.Text
-  extractionStatus ExtractionStatus    @default(PENDING)
-  proposedFacts    Json                @default("[]")
-  errorMessage     String?
-  uploadedById     String?
-  createdAt        DateTime            @default(now())
-  updatedAt        DateTime            @updatedAt
+  id                 String              @id @default(uuid())
+  tenantId           String
+  businessId         String
+  brandId            String?
+  title              String
+  sourceType         KnowledgeSourceType
+  origin             DataOrigin          @default(CLIENT_SUPPLIED)
+  version            Int                 @default(1)
+  isReplaced         Boolean             @default(false)
+  replacedById       String?
+  replacedAt         DateTime?
+  retentionExpiresAt DateTime?
+  erasedAt           DateTime?
+  sourceLinks        Json                @default("[]")
+  originalFilename   String?
+  mimeType           String?
+  fileSize           Int?
+  storageKey         String?
+  sourceUrl          String?
+  extractedText      String?             @db.Text
+  extractionStatus   ExtractionStatus    @default(PENDING)
+  proposedFacts      Json                @default("[]")
+  errorMessage       String?
+  uploadedById       String?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
 
   tenant      Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business    Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -606,6 +659,7 @@ model ResearchJob {
   brandId           String
   workflowId        String?
   taskId            String?
+  origin            DataOrigin        @default(THIRD_PARTY_REFERENCE)
   category          ResearchCategory
   question          String            @db.Text
   status            ResearchJobStatus @default(QUEUED)
@@ -770,24 +824,35 @@ model SkillVersion {
 }
 
 model Workflow {
-  id             String         @id @default(uuid())
-  tenantId       String
-  businessId     String
-  brandId        String
-  conversationId String?
-  title          String
-  objective      String         @db.Text
-  intent         String
-  status         WorkflowStatus @default(CREATED)
-  progressPct    Int            @default(0)
-  currentStep    String?
-  nextAction     String?
-  correlationId  String?
-  idempotencyKey String?        @unique
-  createdById    String?
-  createdAt      DateTime       @default(now())
-  updatedAt      DateTime       @updatedAt
-  completedAt    DateTime?
+  id                        String         @id @default(uuid())
+  tenantId                  String
+  businessId                String
+  brandId                   String
+  conversationId            String?
+  title                     String
+  objective                 String         @db.Text
+  intent                    String
+  status                    WorkflowStatus @default(CREATED)
+  progressPct               Int            @default(0)
+  currentStep               String?
+  nextAction                String?
+  workflowDefinitionCode    String?
+  workflowDefinitionVersion String?
+  workflowStage             String?
+  parentWorkflowId          String?
+  rootObjectType            String?
+  rootObjectId              String?
+  isPaused                  Boolean        @default(false)
+  pausedAt                  DateTime?
+  pauseReason               String?
+  waitingDecision           Json?
+  chainCancelledAt          DateTime?
+  correlationId             String?
+  idempotencyKey            String?        @unique
+  createdById               String?
+  createdAt                 DateTime       @default(now())
+  updatedAt                 DateTime       @updatedAt
+  completedAt               DateTime?
 
   tenant       Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business     Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -799,6 +864,8 @@ model Workflow {
 
   @@index([tenantId, businessId, brandId])
   @@index([tenantId, status])
+  @@index([tenantId, rootObjectType, rootObjectId])
+  @@index([parentWorkflowId])
 }
 
 model WorkflowTask {
@@ -874,6 +941,8 @@ model MarketingStrategy {
   businessId       String
   brandId          String
   title            String
+  origin           DataOrigin     @default(AGENCY_GENERATED)
+  sourceLinks      Json           @default("[]")
   status           StrategyStatus @default(DRAFT)
   currentVersion   Int            @default(1)
   activeVersionId  String?
@@ -913,6 +982,8 @@ model StrategyVersion {
   risks                  Json           @default("[]")
   priorities             Json           @default("[]")
   qualityChecks          Json           @default("[]")
+  needsReviewReason      String?
+  qualityGateStatus      String?
   status                 StrategyStatus @default(DRAFT)
   createdById            String?
   createdAt              DateTime       @default(now())
@@ -925,24 +996,28 @@ model StrategyVersion {
 }
 
 model Campaign {
-  id               String         @id @default(uuid())
-  tenantId         String
-  businessId       String
-  brandId          String
-  strategyId       String?
-  name             String
-  status           CampaignStatus @default(BRIEF_DRAFT)
-  currentVersion   Int            @default(1)
-  sourceWorkflowId String?
-  createdById      String?
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  id                    String         @id @default(uuid())
+  tenantId              String
+  businessId            String
+  brandId               String
+  strategyId            String?
+  sourceStrategyVersion Int?
+  origin                DataOrigin     @default(AGENCY_GENERATED)
+  sourceLinks           Json           @default("[]")
+  name                  String
+  status                CampaignStatus @default(BRIEF_DRAFT)
+  currentVersion        Int            @default(1)
+  sourceWorkflowId      String?
+  createdById           String?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
 
   tenant       Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business     Business           @relation(fields: [businessId], references: [id], onDelete: Cascade)
   brand        Brand              @relation(fields: [brandId], references: [id], onDelete: Cascade)
   strategy     MarketingStrategy? @relation(fields: [strategyId], references: [id], onDelete: SetNull)
   versions     CampaignVersion[]
+  contentPlans ContentPlan[]
   contentItems ContentItem[]
   assets       CreativeAsset[]
 
@@ -972,6 +1047,8 @@ model CampaignVersion {
   rationale           String         @db.Text
   evidenceRefs        Json           @default("[]")
   qualityChecks       Json           @default("[]")
+  needsReviewReason   String?
+  qualityGateStatus   String?
   status              CampaignStatus @default(BRIEF_DRAFT)
   createdById         String?
   createdAt           DateTime       @default(now())
@@ -984,49 +1061,62 @@ model CampaignVersion {
 }
 
 model ContentItem {
-  id                   String        @id @default(uuid())
-  tenantId             String
-  businessId           String
-  brandId              String
-  campaignId           String?
-  contentType          ContentType   @default(SINGLE_IMAGE)
-  topic                String
-  objective            String
-  targetAudience       String?
-  platforms            Json          @default("[]")
-  status               ContentStatus @default(DRAFT)
-  currentVersion       Int           @default(1)
-  scheduledFor         DateTime?
-  sourceWorkflowId     String?
-  sourceConversationId String?
-  createdById          String?
-  createdAt            DateTime      @default(now())
-  updatedAt            DateTime      @updatedAt
+  id                       String        @id @default(uuid())
+  tenantId                 String
+  businessId               String
+  brandId                  String
+  campaignId               String?
+  contentPlanId            String?
+  slotId                   String?
+  origin                   DataOrigin    @default(AGENCY_GENERATED)
+  sourceCampaignVersion    Int?
+  sourceContentPlanVersion Int?
+  sourceLinks              Json          @default("[]")
+  needsReviewReason        String?
+  contentType              ContentType   @default(SINGLE_IMAGE)
+  topic                    String
+  objective                String
+  targetAudience           String?
+  platforms                Json          @default("[]")
+  status                   ContentStatus @default(DRAFT)
+  currentVersion           Int           @default(1)
+  scheduledFor             DateTime?
+  sourceWorkflowId         String?
+  sourceConversationId     String?
+  createdById              String?
+  createdAt                DateTime      @default(now())
+  updatedAt                DateTime      @updatedAt
 
-  tenant   Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  business Business         @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  brand    Brand            @relation(fields: [brandId], references: [id], onDelete: Cascade)
-  campaign Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
-  versions ContentVersion[]
-  assets   CreativeAsset[]
+  tenant      Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business    Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand       Brand               @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  campaign    Campaign?           @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  contentPlan ContentPlan?        @relation(fields: [contentPlanId], references: [id], onDelete: SetNull)
+  slot        ContentPlanSlot?    @relation(fields: [slotId], references: [id], onDelete: SetNull)
+  versions    ContentVersion[]
+  assets      CreativeAsset[]
+  postRecords ContentPostRecord[]
 
   @@index([tenantId, businessId, brandId])
   @@index([campaignId])
+  @@index([contentPlanId])
+  @@index([slotId])
 }
 
 model ContentVersion {
-  id               String        @id @default(uuid())
-  tenantId         String
-  contentItemId    String
-  version          Int
-  coreCopy         String        @db.Text
-  platformVariants Json          @default("[]")
-  cta              String?
-  hashtags         Json          @default("[]")
-  creativeBrief    String?       @db.Text
-  rationale        String?       @db.Text
-  qualityChecks    Json          @default("[]")
-  status           ContentStatus @default(DRAFT)
+  id                String        @id @default(uuid())
+  tenantId          String
+  contentItemId     String
+  version           Int
+  coreCopy          String        @db.Text
+  platformVariants  Json          @default("[]")
+  cta               String?
+  hashtags          Json          @default("[]")
+  creativeBrief     String?       @db.Text
+  rationale         String?       @db.Text
+  qualityChecks     Json          @default("[]")
+  qualityGateStatus String?
+  status            ContentStatus @default(DRAFT)
   createdById      String?
   createdAt        DateTime      @default(now())
 
@@ -1045,6 +1135,9 @@ model CreativeAsset {
   contentItemId    String?
   campaignId       String?
   conversationId   String?
+  origin           DataOrigin  @default(CLIENT_SUPPLIED)
+  sourceLinks      Json        @default("[]")
+  erasedAt         DateTime?
   storageKey       String
   originalFilename String
   mimeType         String
@@ -1228,11 +1321,13 @@ model PerformanceMetric {
 }
 
 model PerformanceInsight {
-  id              String   @id @default(uuid())
+  id              String     @id @default(uuid())
   tenantId        String
   businessId      String
   brandId         String
-  summary         String   @db.Text
+  origin          DataOrigin @default(AGENCY_GENERATED)
+  sourceLinks     Json       @default("[]")
+  summary         String     @db.Text
   observedFacts   Json     @default("[]")
   trends          Json     @default("[]")
   hypotheses      Json     @default("[]")
@@ -1356,18 +1451,19 @@ model ImprovementProposal {
 }
 
 model Notification {
-  id         String           @id @default(uuid())
-  tenantId   String
-  userId     String?
-  businessId String?
-  brandId    String?
-  type       NotificationType
-  title      String
-  message    String           @db.Text
-  linkPath   String?
-  isRead     Boolean          @default(false)
-  metadata   Json             @default("{}")
-  createdAt  DateTime         @default(now())
+  id            String           @id @default(uuid())
+  tenantId      String
+  userId        String?
+  businessId    String?
+  brandId       String?
+  type          NotificationType
+  title         String
+  message       String           @db.Text
+  reasonWhySent String?          @db.Text
+  linkPath      String?
+  isRead        Boolean          @default(false)
+  metadata      Json             @default("{}")
+  createdAt     DateTime         @default(now())
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   user   User?  @relation(fields: [userId], references: [id], onDelete: SetNull)
@@ -1564,28 +1660,129 @@ model SkillEvaluation {
 }
 
 model ContentPlan {
-  id               String   @id @default(uuid())
-  tenantId         String
-  businessId       String
-  brandId          String
-  strategyId       String?
-  title            String
-  cadencePerWeek   Int      @default(3)
-  pillars          Json     @default("[]")
-  calendarItems    Json     @default("[]")
-  rationale        String?  @db.Text
-  status           String   @default("DRAFT")
-  version          Int      @default(1)
-  sourceWorkflowId String?
-  createdById      String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
+  id                    String     @id @default(uuid())
+  tenantId              String
+  businessId            String
+  brandId               String
+  strategyId            String?
+  campaignId            String?
+  sourceStrategyVersion Int?
+  sourceCampaignVersion Int?
+  origin                DataOrigin @default(AGENCY_GENERATED)
+  sourceLinks           Json       @default("[]")
+  needsReviewReason     String?
+  qualityGateStatus     String?
+  title                 String
+  cadencePerWeek        Int        @default(3)
+  pillars               Json       @default("[]")
+  calendarItems         Json       @default("[]")
+  rationale             String?    @db.Text
+  status                String     @default("DRAFT")
+  version               Int        @default(1)
+  sourceWorkflowId      String?
+  createdById           String?
+  createdAt             DateTime   @default(now())
+  updatedAt             DateTime   @updatedAt
 
-  tenant   Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  brand    Brand    @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  tenant       Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business          @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand             @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  campaign     Campaign?         @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  slots        ContentPlanSlot[]
+  contentItems ContentItem[]
 
   @@index([tenantId, businessId, brandId])
+  @@index([campaignId])
+}
+
+model ContentPlanSlot {
+  id            String      @id @default(uuid())
+  tenantId      String
+  businessId    String
+  brandId       String
+  contentPlanId String
+  slotIndex     Int
+  dayLabel      String
+  scheduledDate DateTime?
+  platform      String
+  contentType   ContentType @default(TEXT_POST)
+  pillar        String?
+  topic         String
+  angle         String?     @db.Text
+  status        String      @default("PLANNED")
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  business     Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  brand        Brand         @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  contentPlan  ContentPlan   @relation(fields: [contentPlanId], references: [id], onDelete: Cascade)
+  contentItems ContentItem[]
+
+  @@unique([contentPlanId, slotIndex])
+  @@index([tenantId, brandId])
+  @@index([contentPlanId])
+}
+
+model ContentPostRecord {
+  id            String         @id @default(uuid())
+  tenantId      String
+  businessId    String
+  brandId       String
+  contentItemId String
+  platform      SocialPlatform
+  postedAt      DateTime       @default(now())
+  postUrl       String?
+  externalRef   String?
+  notes         String?        @db.Text
+  recordedById  String?
+  createdAt     DateTime       @default(now())
+
+  tenant      Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand       Brand       @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  contentItem ContentItem @relation(fields: [contentItemId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, brandId])
+  @@index([contentItemId])
+}
+
+model ScheduledJobRun {
+  id            String    @id @default(uuid())
+  tenantId      String?
+  brandId       String?
+  jobCode       String
+  status        String    @default("COMPLETED")
+  triggerSource String    @default("TIMER")
+  checkedCount  Int       @default(0)
+  actionedCount Int       @default(0)
+  whyRan        String    @db.Text
+  detail        Json      @default("{}")
+  startedAt     DateTime  @default(now())
+  completedAt   DateTime?
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand?  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, jobCode, startedAt])
+}
+
+model QualityGateCheck {
+  id              String   @id @default(uuid())
+  tenantId        String
+  brandId         String
+  objectType      String
+  objectId        String
+  objectVersion   Int      @default(1)
+  passed          Boolean
+  criticalIssues  Json     @default("[]")
+  warnings        Json     @default("[]")
+  verifierVersion String   @default("qa_gate_v1")
+  createdAt       DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, objectType, objectId])
 }
 
 model AssetVariant {

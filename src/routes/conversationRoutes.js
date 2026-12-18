@@ -132,6 +132,7 @@ router.delete('/conversations/:conversationId', requireRole('OWNER', 'ADMIN', 'O
 router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
   const existingConv = await prisma.conversation.findFirst({
     where: { id: req.params.conversationId, tenantId: req.auth.tenantId },
+    include: { brand: { select: { name: true } } },
   });
   if (!existingConv) throw new NotFoundError('Conversation not found.');
   await assertBrandScope(req.auth.tenantId, existingConv.brandId, req.auth.userId);
@@ -146,11 +147,33 @@ router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADM
     })
     .parse(req.body);
 
+  // A6: Automatically name generic threads cleanly from the first user prompt
+  const defaultGenericTitle =
+    /^(?:new\s+conversation|agent\s+thread|.+?\s+agency\s+thread)$/i.test(String(existingConv.title || '').trim());
+  if (defaultGenericTitle) {
+    const userMsgCount = await prisma.conversationMessage.count({
+      where: { tenantId: req.auth.tenantId, conversationId: existingConv.id, role: 'USER' },
+    });
+    if (userMsgCount === 0) {
+      const cleanWords = input.message.replace(/\s+/g, ' ').trim();
+      const autoTitle =
+        cleanWords.length <= 54
+          ? cleanWords
+          : `${cleanWords.slice(0, 52).replace(/\s+\S*$/, '').trim()}`;
+      if (autoTitle.length >= 4) {
+        await prisma.conversation
+          .update({ where: { id: existingConv.id }, data: { title: autoTitle } })
+          .catch(() => {});
+      }
+    }
+  }
+
   const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : null;
   const result = await handleAgencyConversationMessage({
     tenantId: req.auth.tenantId,
     conversationId: req.params.conversationId,
     userId: req.auth.userId,
+    userRole: req.auth.role,
     messageText: input.message,
     attachmentIds: input.attachment_ids || [],
     skipClarification: Boolean(input.skip_clarification),

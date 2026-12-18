@@ -212,6 +212,7 @@ export async function completeStagedUpload({
   uploadToken,
   contentItemId = null,
   campaignId = null,
+  origin = 'CLIENT_SUPPLIED',
   rightsNotes = '',
   runAiAnalysis = true,
   userId,
@@ -236,6 +237,7 @@ export async function completeStagedUpload({
     brandId,
     contentItemId,
     campaignId,
+    origin,
     file: {
       buffer,
       mimetype: mimeType,
@@ -256,12 +258,15 @@ export async function saveUploadedCreativeAsset({
   contentItemId = null,
   campaignId = null,
   conversationId = null,
+  origin = 'CLIENT_SUPPLIED',
   file,
   rightsNotes = '',
   runAiAnalysis = false,
   userId,
   correlationId = null,
 }) {
+  const resolvedOrigin =
+    origin === 'THIRD_PARTY_REFERENCE' || origin === 'AGENCY_GENERATED' ? origin : 'CLIENT_SUPPLIED';
   if (!file) throw new ValidationError('An image file is required.');
   const sig = validateFileSignature(file.buffer, file.mimetype, file.originalname);
   if (!sig.valid || !sig.detectedType.startsWith('image/')) {
@@ -400,6 +405,7 @@ Inspect the actual image pixels carefully and return concrete JSON with:
       checksum,
       source: 'USER_UPLOAD',
       rightsNotes: rightsNotes || 'Uploaded by workspace user',
+      origin: resolvedOrigin,
       aiMetadata,
       uploadedById: userId,
     },
@@ -734,6 +740,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
       height: 675,
       checksum,
       source: 'AI_GENERATED',
+      origin: 'AGENCY_GENERATED',
       rightsNotes: 'Generated internally as brand concept graphic; confirm before external use.',
       aiMetadata: metadataPayload,
       uploadedById: userId,

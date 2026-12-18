@@ -6,6 +6,7 @@ import { env } from '../config/env.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope, assertBusinessScope } from '../middleware/scope.js';
 import { recordAudit } from '../services/auditService.js';
+import { computeBrandReadiness } from '../services/onboardingGateService.js';
 import { encryptSecret } from '../utils/crypto.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -49,6 +50,8 @@ const BrandSchema = z.object({
   logoUrl: z.string().optional(),
   toneOfVoice: z.string().optional(),
   positioning: z.string().optional(),
+  marketingGoal: z.string().optional(),
+  goalTimeframe: z.string().optional(),
   visualGuidelines: z.record(z.any()).optional(),
   targetAudience: z.array(z.string()).optional(),
   keyMessages: z.array(z.string()).optional(),
@@ -282,10 +285,12 @@ router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPE
           logoUrl: input.logoUrl || null,
           toneOfVoice: input.toneOfVoice || null,
           positioning: input.positioning || null,
+          marketingGoal: input.marketingGoal || null,
+          goalTimeframe: input.goalTimeframe || null,
           visualGuidelines: input.visualGuidelines || {},
           targetAudience: input.targetAudience || [],
           keyMessages: input.keyMessages || [],
-          preferredChannels: input.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+          preferredChannels: input.preferredChannels ?? ['LINKEDIN', 'INSTAGRAM'],
           approvedClaims: input.approvedClaims || [],
           offersPricing: input.offersPricing || [],
           shareBusinessFacts: input.shareBusinessFacts ?? true,
@@ -343,6 +348,15 @@ router.get('/brands', async (req, res) => {
 router.get('/brands/:brandId', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   res.json({ brand });
+});
+
+router.get('/brands/:brandId/readiness', async (req, res) => {
+  await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const readiness = await computeBrandReadiness({
+    tenantId: req.auth.tenantId,
+    brandId: req.params.brandId,
+  });
+  res.json({ readiness });
 });
 
 router.patch('/brands/:brandId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {

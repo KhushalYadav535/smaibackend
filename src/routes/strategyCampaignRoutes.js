@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
-import { getBrandContextPackage } from '../services/brainService.js';
+import { confirmStrategyAssumptionAsFact, getBrandContextPackage } from '../services/brainService.js';
 import { createAndStartWorkflow } from '../services/workflowEngine.js';
 import {
   activateApprovedStrategy,
@@ -164,6 +164,32 @@ router.post('/strategies/:strategyId/activate', requireRole('OWNER', 'ADMIN', 'A
   res.json({ strategy });
 });
 
+router.post('/strategies/:strategyId/confirm-assumption', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.marketingStrategy.findFirst({
+    where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Marketing strategy not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  const input = z
+    .object({
+      assumptionIndex: z.number().int().min(0),
+      title: z.string().optional(),
+      category: z.string().optional(),
+    })
+    .parse(req.body);
+
+  const fact = await confirmStrategyAssumptionAsFact({
+    tenantId: req.auth.tenantId,
+    strategyId: existing.id,
+    assumptionIndex: input.assumptionIndex,
+    title: input.title || null,
+    category: input.category || 'OTHER',
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.status(201).json({ fact });
+});
+
 router.delete('/strategies/:strategyId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
   const existing = await prisma.marketingStrategy.findFirst({
     where: { id: req.params.strategyId, tenantId: req.auth.tenantId },
@@ -192,7 +218,7 @@ router.get('/brands/:brandId/campaigns', async (req, res) => {
     include: {
       versions: { orderBy: { version: 'desc' } },
       strategy: { select: { id: true, title: true, status: true } },
-      _count: { select: { contentItems: true } },
+      _count: { select: { contentItems: true, contentPlans: true } },
     },
     orderBy: { updatedAt: 'desc' },
   });
@@ -233,7 +259,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
       intent: 'CAMPAIGN',
       taskDefinitions: [
         {
-          weight: 60,
+          weight: 50,
           assignedCapability: 'campaign_planner',
           skillCode: 'campaign_brief_generation',
           objective: input.objective,
@@ -247,12 +273,26 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
           },
         },
         {
-          weight: 40,
+          weight: 25,
+          assignedCapability: 'content_strategist',
+          skillCode: 'content_plan_creation',
+          objective: `Build initial 2-week content calendar for campaign: ${input.objective}`,
+          contextPackage: {
+            ...ctx,
+            platforms: input.channels || brand.preferredChannels,
+            horizonWeeks: 2,
+            cadencePerWeek: 3,
+            submitForApproval: false,
+          },
+          dependencies: ['campaign_planner'],
+        },
+        {
+          weight: 25,
           assignedCapability: 'content_creator',
           skillCode: 'platform_adaptation',
           objective: `Create launch post batch for campaign: ${input.objective}`,
           contextPackage: { ...ctx, platforms: input.channels || brand.preferredChannels },
-          dependencies: ['campaign_planner'],
+          dependencies: ['content_strategist'],
         },
       ],
       userId: req.auth.userId,

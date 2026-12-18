@@ -46,23 +46,27 @@ export async function getBrandContextPackage({ tenantId, businessId, brandId, pr
     throw new NotFoundError('Brand not found in business and tenant scope.');
   }
 
-  const factFilter = brand.shareBusinessFacts
+  const baseScopeFilter = brand.shareBusinessFacts
     ? {
         tenantId,
         businessId,
+        isArchived: false,
         provenance: { not: 'SUPERSEDED' },
+        origin: { not: 'THIRD_PARTY_REFERENCE' },
         OR: [{ brandId }, { scopeType: 'BUSINESS', brandId: null }],
       }
     : {
         tenantId,
         businessId,
         brandId,
+        isArchived: false,
         provenance: { not: 'SUPERSEDED' },
+        origin: { not: 'THIRD_PARTY_REFERENCE' },
       };
 
-  const [facts, activeStrategy, researchPermissions, recentResearch] = await Promise.all([
+  const [rawFacts, activeStrategy, researchPermissions, recentResearch] = await Promise.all([
     prisma.brainFact.findMany({
-      where: factFilter,
+      where: baseScopeFilter,
       orderBy: [{ provenance: 'asc' }, { updatedAt: 'desc' }],
     }),
     prisma.marketingStrategy.findFirst({
@@ -80,6 +84,10 @@ export async function getBrandContextPackage({ tenantId, businessId, brandId, pr
     }),
   ]);
 
+  // FR-ST-2 & FR-ST-4: Exclude third-party references AND prevent self-citation of un-adopted agency-generated facts
+  const facts = rawFacts.filter(
+    (f) => f.origin !== 'THIRD_PARTY_REFERENCE' && (f.origin !== 'AGENCY_GENERATED' || f.provenance === 'USER_CONFIRMED')
+  );
   const confirmedFacts = facts.filter((f) => ['USER_CONFIRMED', 'SOURCE_VERIFIED'].includes(f.provenance));
   const pendingFacts = facts.filter((f) => ['PENDING_CONFIRMATION', 'AI_INFERRED', 'AI_GENERATED'].includes(f.provenance));
 
@@ -118,15 +126,24 @@ export async function upsertBrainFact({
   key,
   title,
   value,
+  origin = 'CLIENT_SUPPLIED',
   provenance = 'USER_CONFIRMED',
   confidence = 1.0,
   sourceType = 'MANUAL',
   sourceRef = null,
   sourceUrl = null,
+  sourceDocumentId = null,
+  adoptedFromType = null,
+  adoptedFromId = null,
+  adoptedFromVersion = null,
+  sourceLinks = [],
   userId = null,
   forceOverwrite = false,
   correlationId = null,
 }) {
+  if (origin === 'THIRD_PARTY_REFERENCE') {
+    throw new ValidationError('Third-party reference material cannot be stored as Brand Brain truth facts.');
+  }
   const normalizedKey = key.trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_');
 
   const existing = await prisma.brainFact.findFirst({
@@ -180,11 +197,19 @@ export async function upsertBrainFact({
         title,
         value,
         category,
+        origin,
         provenance,
         confidence,
         sourceType,
         sourceRef,
         sourceUrl,
+        sourceDocumentId,
+        adoptedFromType,
+        adoptedFromId,
+        adoptedFromVersion,
+        sourceLinks,
+        needsReview: false,
+        needsReviewReason: null,
         observedAt: new Date(),
         version: nextVersion,
         hasConflict: false,
@@ -219,11 +244,17 @@ export async function upsertBrainFact({
       key: normalizedKey,
       title,
       value,
+      origin,
       provenance,
       confidence,
       sourceType,
       sourceRef,
       sourceUrl,
+      sourceDocumentId,
+      adoptedFromType,
+      adoptedFromId,
+      adoptedFromVersion,
+      sourceLinks,
       observedAt: new Date(),
       version: 1,
       createdById: userId,
@@ -543,9 +574,11 @@ export async function ingestKnowledgeFile({
   brandId = null,
   file,
   title,
+  origin = 'CLIENT_SUPPLIED',
   userId,
   correlationId,
 }) {
+  const resolvedOrigin = origin === 'THIRD_PARTY_REFERENCE' ? 'THIRD_PARTY_REFERENCE' : 'CLIENT_SUPPLIED';
   if (!file) throw new ValidationError('A file upload is required.');
   const sigCheck = validateFileSignature(file.buffer, file.mimetype, file.originalname);
   if (!sigCheck.valid) {
@@ -566,12 +599,15 @@ export async function ingestKnowledgeFile({
   }
   const truncatedText = extractedText.slice(0, 50000);
 
-  // Deduplicate identical file uploads within the same scope so repeated uploads/attachments never pile up duplicates
+  // Deduplicate identical file uploads within the same scope & origin so repeated uploads/attachments never pile up duplicates
   const existingDoc = await prisma.knowledgeDocument.findFirst({
     where: {
       tenantId,
       businessId,
       brandId,
+      origin: resolvedOrigin,
+      isReplaced: false,
+      erasedAt: null,
       originalFilename: file.originalname,
       fileSize: file.size,
       extractedText: truncatedText,
@@ -589,14 +625,17 @@ export async function ingestKnowledgeFile({
   await fs.writeFile(fullPath, file.buffer);
 
   const brand = brandId ? await prisma.brand.findFirst({ where: { id: brandId, tenantId } }) : null;
-  const extraction = await extractProposedFactsFromText({
-    text: extractedText,
-    brandName: brand?.name || 'Business',
-    defaultScope: brandId ? 'BRAND' : 'BUSINESS',
-    tenantId,
-    businessId,
-    brandId,
-  });
+  const extraction =
+    resolvedOrigin === 'THIRD_PARTY_REFERENCE'
+      ? { facts: [] } // FR-ST-2: Competitor / third-party material NEVER enters Brand Brain extracted facts
+      : await extractProposedFactsFromText({
+          text: extractedText,
+          brandName: brand?.name || 'Business',
+          defaultScope: brandId ? 'BRAND' : 'BUSINESS',
+          tenantId,
+          businessId,
+          brandId,
+        });
 
   await prisma.knowledgeSource.create({
     data: {
@@ -614,6 +653,7 @@ export async function ingestKnowledgeFile({
       tenantId,
       businessId,
       brandId,
+      origin: resolvedOrigin,
       title: title || file.originalname,
       sourceType: 'FILE_UPLOAD',
       originalFilename: file.originalname,
@@ -656,9 +696,11 @@ export async function ingestKnowledgeUrl({
   brandId = null,
   url,
   title,
+  origin = 'CLIENT_SUPPLIED',
   userId,
   correlationId,
 }) {
+  const resolvedOrigin = origin === 'THIRD_PARTY_REFERENCE' ? 'THIRD_PARTY_REFERENCE' : 'CLIENT_SUPPLIED';
   const urlCheck = validateSafePublicUrl(url);
   if (!urlCheck.valid) {
     throw new ValidationError(urlCheck.reason);
@@ -689,7 +731,7 @@ export async function ingestKnowledgeUrl({
 
   const brand = brandId ? await prisma.brand.findFirst({ where: { id: brandId, tenantId } }) : null;
   const extraction =
-    status === 'EXTRACTED'
+    status === 'EXTRACTED' && resolvedOrigin !== 'THIRD_PARTY_REFERENCE'
       ? await extractProposedFactsFromText({
           text: extractedText,
           brandName: brand?.name || 'Business',
@@ -716,6 +758,7 @@ export async function ingestKnowledgeUrl({
       tenantId,
       businessId,
       brandId,
+      origin: resolvedOrigin,
       title: title || urlCheck.hostname,
       sourceType: 'REFERENCE_URL',
       sourceUrl: urlCheck.url,
@@ -770,6 +813,11 @@ export async function confirmDocumentExtraction({
       where: { id: documentId, tenantId },
     });
     if (!doc) throw new NotFoundError('Knowledge document not found.');
+    if (doc.origin === 'THIRD_PARTY_REFERENCE') {
+      throw new ValidationError(
+        'Third-party or competitor reference documents cannot be promoted into Brand Brain client facts.'
+      );
+    }
 
     const results = [];
     for (const item of approvedFacts) {
@@ -782,11 +830,14 @@ export async function confirmDocumentExtraction({
         key: item.key,
         title: item.title,
         value: item.value,
+        origin: 'CLIENT_SUPPLIED',
         provenance: 'USER_CONFIRMED',
         confidence: item.confidence ?? 0.95,
         sourceType: doc.sourceType === 'REFERENCE_URL' ? 'URL' : 'DOCUMENT',
         sourceRef: doc.title,
         sourceUrl: doc.sourceUrl,
+        sourceDocumentId: doc.id,
+        sourceLinks: [{ type: 'KNOWLEDGE_DOCUMENT', id: doc.id, version: doc.version, title: doc.title }],
         userId,
         forceOverwrite: Boolean(item.forceOverwrite),
         correlationId,
@@ -819,4 +870,251 @@ export async function confirmDocumentExtraction({
       pendingDocConfirmations.delete(lockKey);
     }
   }
+}
+
+
+/**
+ * Replaces an existing client/reference document with a new version and flags dependent
+ * Brand Brain facts and downstream agency work for review (Addendum A, FR-ST-7).
+ */
+export async function replaceKnowledgeDocument({
+  tenantId,
+  documentId,
+  file = null,
+  url = null,
+  title = null,
+  origin = null,
+  userId,
+  correlationId = null,
+}) {
+  const oldDoc = await prisma.knowledgeDocument.findFirst({
+    where: { id: documentId, tenantId, erasedAt: null },
+  });
+  if (!oldDoc) throw new NotFoundError('Original knowledge document not found.');
+
+  const effectiveOrigin = origin || oldDoc.origin || 'CLIENT_SUPPLIED';
+  let newDoc;
+  if (file) {
+    newDoc = await ingestKnowledgeFile({
+      tenantId,
+      businessId: oldDoc.businessId,
+      brandId: oldDoc.brandId,
+      file,
+      title: title || `${oldDoc.title} (v${oldDoc.version + 1})`,
+      origin: effectiveOrigin,
+      userId,
+      correlationId,
+    });
+  } else if (url) {
+    newDoc = await ingestKnowledgeUrl({
+      tenantId,
+      businessId: oldDoc.businessId,
+      brandId: oldDoc.brandId,
+      url,
+      title: title || `${oldDoc.title} (v${oldDoc.version + 1})`,
+      origin: effectiveOrigin,
+      userId,
+      correlationId,
+    });
+  } else {
+    throw new ValidationError('Provide either a replacement file or URL.');
+  }
+
+  const now = new Date();
+  await prisma.$transaction(async (tx) => {
+    await tx.knowledgeDocument.update({
+      where: { id: oldDoc.id },
+      data: {
+        isReplaced: true,
+        replacedById: newDoc.id,
+        replacedAt: now,
+      },
+    });
+    await tx.knowledgeDocument.update({
+      where: { id: newDoc.id },
+      data: {
+        version: oldDoc.version + 1,
+        sourceLinks: [
+          { type: 'REPLACES_DOCUMENT', id: oldDoc.id, version: oldDoc.version, title: oldDoc.title },
+        ],
+      },
+    });
+
+    const reasonNote = `Source document "${oldDoc.title}" was replaced by v${oldDoc.version + 1}. Verify claims remain accurate.`;
+
+    // Flag dependent BrainFacts needing review
+    await tx.brainFact.updateMany({
+      where: {
+        tenantId,
+        businessId: oldDoc.businessId,
+        isArchived: false,
+        OR: [{ sourceDocumentId: oldDoc.id }, { sourceRef: oldDoc.title }],
+      },
+      data: { needsReview: true, needsReviewReason: reasonNote },
+    });
+
+    // Flag downstream active/approved agency artifacts when a client document is replaced
+    if (oldDoc.brandId) {
+      await tx.marketingStrategy.updateMany({
+        where: { tenantId, brandId: oldDoc.brandId, status: { in: ['APPROVED', 'ACTIVE', 'DRAFT', 'IN_REVIEW'] } },
+        data: { status: 'NEEDS_REVIEW' },
+      });
+      await tx.campaign.updateMany({
+        where: { tenantId, brandId: oldDoc.brandId, status: { notIn: ['CANCELLED', 'COMPLETED'] } },
+        data: { status: 'NEEDS_REVIEW' },
+      });
+      await tx.contentPlan.updateMany({
+        where: { tenantId, brandId: oldDoc.brandId, status: { notIn: ['REJECTED'] } },
+        data: { status: 'NEEDS_REVIEW', needsReviewReason: reasonNote },
+      });
+      await tx.contentItem.updateMany({
+        where: { tenantId, brandId: oldDoc.brandId, status: { notIn: ['ARCHIVED', 'REJECTED'] } },
+        data: { status: 'NEEDS_REVIEW', needsReviewReason: reasonNote },
+      });
+    }
+  });
+
+  if (oldDoc.brandId) {
+    await prisma.notification
+      .create({
+        data: {
+          tenantId,
+          businessId: oldDoc.businessId,
+          brandId: oldDoc.brandId,
+          type: 'WORKFLOW_BLOCKED',
+          title: `Document replaced: ${oldDoc.title}`,
+          message: `"${oldDoc.title}" was replaced by v${oldDoc.version + 1}. Dependent facts and deliverables have been flagged for review.`,
+          reasonWhySent: 'Triggered automatically on knowledge document replacement so derived claims and deliverables can be re-verified.',
+          linkPath: '/brands',
+          metadata: { oldDocumentId: oldDoc.id, newDocumentId: newDoc.id },
+        },
+      })
+      .catch(() => {});
+  }
+
+  await recordAudit({
+    tenantId,
+    businessId: oldDoc.businessId,
+    brandId: oldDoc.brandId,
+    actorId: userId,
+    action: 'KNOWLEDGE_DOCUMENT_REPLACED',
+    objectType: 'KNOWLEDGE_DOCUMENT',
+    objectId: newDoc.id,
+    objectVersion: oldDoc.version + 1,
+    details: { replacedDocumentId: oldDoc.id },
+    correlationId,
+  });
+
+  return prisma.knowledgeDocument.findUnique({ where: { id: newDoc.id } });
+}
+
+/**
+ * Explicitly adopts an agency-generated slogan, tagline, positioning line, or copy phrase
+ * into Brand Brain truth with origin AGENCY_GENERATED and full source attribution (FR-ST-4).
+ */
+export async function adoptAgencyArtifactAsFact({
+  tenantId,
+  brandId,
+  objectType,
+  objectId,
+  objectVersion = 1,
+  phrase,
+  category = 'MESSAGING',
+  key = null,
+  title = null,
+  userId,
+  correlationId = null,
+}) {
+  const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
+  if (!brand) throw new NotFoundError('Brand not found.');
+
+  const cleanPhrase = String(phrase || '').trim();
+  if (cleanPhrase.length < 3) {
+    throw new ValidationError('Phrase to adopt must be at least 3 characters.');
+  }
+
+  const factKey = key || `adopted_${String(objectType).toLowerCase()}_${Date.now()}`;
+  const factTitle = title || `Adopted ${objectType.replace(/_/g, ' ').toLowerCase()} message`;
+
+  const res = await upsertBrainFact({
+    tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    scopeType: 'BRAND',
+    category: ['PROFILE', 'PRODUCT', 'AUDIENCE', 'TONE', 'GUIDELINES', 'CLAIM', 'OFFER', 'COMPETITOR', 'OBJECTIVE', 'OTHER'].includes(category)
+      ? category
+      : 'CLAIM',
+    key: factKey,
+    title: factTitle,
+    value: cleanPhrase,
+    origin: 'AGENCY_GENERATED',
+    provenance: 'USER_CONFIRMED',
+    confidence: 1.0,
+    sourceType: 'MANUAL',
+    sourceRef: `Adopted from ${objectType} v${objectVersion}`,
+    adoptedFromType: objectType,
+    adoptedFromId: objectId,
+    adoptedFromVersion: Number(objectVersion) || 1,
+    sourceLinks: [{ type: objectType, id: objectId, version: Number(objectVersion) || 1 }],
+    userId,
+    forceOverwrite: true,
+    correlationId,
+  });
+
+  await recordAudit({
+    tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    actorId: userId,
+    action: 'AGENCY_ARTIFACT_ADOPTED_TO_BRAIN',
+    objectType,
+    objectId,
+    objectVersion,
+    details: { factId: res.fact.id, phrase: cleanPhrase },
+    correlationId,
+  });
+
+  return res.fact;
+}
+
+/**
+ * Individually confirms ONE assumption from a StrategyVersion as a confirmed Brand Brain fact
+ * (approving the strategy alone never promotes assumptions automatically — FR-ST-5).
+ */
+export async function confirmStrategyAssumptionAsFact({
+  tenantId,
+  strategyId,
+  assumptionIndex,
+  title = null,
+  category = 'OTHER',
+  userId,
+  correlationId = null,
+}) {
+  const strategy = await prisma.marketingStrategy.findFirst({
+    where: { id: strategyId, tenantId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  if (!strategy) throw new NotFoundError('Marketing strategy not found.');
+  const latest = strategy.versions[0];
+  const assumptions = Array.isArray(latest?.assumptions) ? latest.assumptions : [];
+  const chosen = assumptions[Number(assumptionIndex)];
+  if (!chosen || typeof chosen !== 'string' || !chosen.trim()) {
+    throw new ValidationError('Specified strategy assumption index was not found.');
+  }
+
+  const fact = await adoptAgencyArtifactAsFact({
+    tenantId,
+    brandId: strategy.brandId,
+    objectType: 'STRATEGY_ASSUMPTION',
+    objectId: strategy.id,
+    objectVersion: strategy.currentVersion,
+    phrase: chosen.trim(),
+    category,
+    key: `strategy_assumption_${strategy.id.slice(0, 8)}_${assumptionIndex}`,
+    title: title || `Confirmed assumption (Strategy v${strategy.currentVersion})`,
+    userId,
+    correlationId,
+  });
+
+  return fact;
 }

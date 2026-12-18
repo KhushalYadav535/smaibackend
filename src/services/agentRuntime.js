@@ -16,6 +16,7 @@ import { runAdSimulation } from './adSimulationService.js';
 import { generatePerformanceInsights } from './performanceService.js';
 import { generateDraftForInteraction } from './responseService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
+import { resolveDeliveryChannels } from './marketingDeliveryService.js';
 
 const StrategyOutputSchema = z.object({
   title: z.string(),
@@ -587,6 +588,11 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       return out;
     };
 
+    const explicitChannels = Array.isArray(ctx.channels) && ctx.channels.length > 0
+      ? ctx.channels
+      : Array.isArray(ctx.platforms) && ctx.platforms.length > 0
+        ? ctx.platforms
+        : brand.preferredChannels || [];
     const userPrompt = JSON.stringify({
       requestedCampaignName: ctx.requestedName || '',
       campaignGoal: polishedCampaignObjective,
@@ -600,7 +606,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       verbatimKeyMessages,
       confirmedFacts: confirmedFacts.map((f) => `${f.title}: ${f.value}`),
       offersPricing: brand.offersPricing,
-      preferredChannels: ctx.platforms?.length ? ctx.platforms : brand.preferredChannels,
+      preferredChannels: explicitChannels,
       attachedDocuments: (ctx.attachedDocuments || []).slice(0, 3),
       attachedAssets: (ctx.attachedAssets || []).slice(0, 3),
       activeStrategy: activeStrat?.version?.executiveSummary || 'No active strategy yet — align with confirmed brand positioning.',
@@ -621,7 +627,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           brand.positioning ||
           `Discover how ${brand.name} solves key customer challenges.`,
         offerCta: ctx.offerCta || defaultOffer,
-        channels: (ctx.platforms?.length ? ctx.platforms : brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
+        channels: (explicitChannels.length ? explicitChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
           ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
         ),
         contentRequirements: ['2 Hero launch posts', '1 Carousel / visual explainer', '1 Short-form teaser script'],
@@ -685,15 +691,27 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       { check: 'approval_gate', status: 'PASS', detail: 'Campaign submitted IN_REVIEW; READY does not trigger auto-publishing.' },
     ];
 
+    const linkedStratId = ctx.strategyId || activeStrat?.id || null;
+    const linkedStratVer = ctx.sourceStrategyVersion ?? activeStrat?.currentVersion ?? null;
+    const sourceLinks = linkedStratId
+      ? [{ type: 'STRATEGY', id: linkedStratId, version: linkedStratVer || 1 }]
+      : [];
+
     const campaign = await createCampaignRecord({
       tenantId: workflow.tenantId,
       businessId: workflow.businessId,
       brandId: workflow.brandId,
-      strategyId: activeStrat?.id || null,
+      strategyId: linkedStratId,
+      sourceStrategyVersion: linkedStratVer,
+      sourceLinks,
       name: finalCampaignData.name,
       sourceWorkflowId: workflow.id,
       userId: workflow.createdById,
-      versionPayload: { ...finalCampaignData, qualityChecks },
+      versionPayload: {
+        ...finalCampaignData,
+        ...(ctx.channels?.length ? { channels: ctx.channels } : {}),
+        qualityChecks,
+      },
       submitForApproval: true,
       correlationId,
     });
@@ -706,19 +724,122 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       deliverable: { campaignId: campaign.id, name: campaign.name, version: campaign.currentVersion, status: campaign.status },
       rationale: finalCampaignData.rationale,
       assumptions: finalCampaignData.assumptions,
-      limitations: ['Requires human approval before moving to IN_PREPARATION / READY.'],
+      limitations: ['Requires human approval before moving to Content Calendar / Content creation.'],
       qualityChecks,
-      downstreamHandoff: ['content_creator', 'creative_agent'],
+      downstreamHandoff: ['content_strategist', 'content_creator'],
     });
   }
 
   if (task.assignedCapability === 'content_creator') {
     const campaignOut = upstreamOutputs.find((o) => o.deliverable_type === 'CAMPAIGN_BRIEF');
-    const platforms = ctx.platforms?.length
-      ? ctx.platforms
-      : brand.preferredChannels?.length
-      ? brand.preferredChannels
-      : ['LINKEDIN', 'INSTAGRAM'];
+    const resolvedChannelInfo = await resolveDeliveryChannels({
+      tenantId: workflow.tenantId,
+      brandId: workflow.brandId,
+      objectType: 'CONTENT',
+      sourceObject: { platforms: ctx.channels?.length ? ctx.channels : ctx.platforms },
+    });
+    const platforms = ctx.channels?.length
+      ? ctx.channels
+      : ctx.platforms?.length
+        ? ctx.platforms
+        : resolvedChannelInfo.channels.length
+          ? resolvedChannelInfo.channels
+          : ['LINKEDIN'];
+
+    // A1: When executing after an approved Content Plan (2-week calendar), draft every planned slot
+    if (ctx.contentPlanId) {
+      const plan = await prisma.contentPlan.findFirst({
+        where: { id: ctx.contentPlanId, tenantId: workflow.tenantId },
+        include: { slots: { orderBy: { slotIndex: 'asc' } } },
+      });
+      const planSlots = plan?.slots?.length
+        ? plan.slots
+        : Array.isArray(plan?.calendarItems)
+          ? plan.calendarItems.map((c, idx) => ({
+              id: null,
+              slotIndex: idx + 1,
+              dayLabel: c.dayLabel,
+              scheduledDate: null,
+              platform: c.platform || platforms[0],
+              contentType: c.contentType || 'SINGLE_IMAGE',
+              pillar: c.pillar || null,
+              topic: c.topic,
+            }))
+          : [];
+
+      const createdItems = [];
+      for (const slot of planSlots) {
+        const slotPlatforms = Array.from(
+          new Set([slot.platform, ...platforms].filter((p) => ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(String(p).toUpperCase())))
+        );
+        const generated = await generatePlatformVariantsWithAI({
+          tenantId: workflow.tenantId,
+          businessId: workflow.businessId,
+          brandId: workflow.brandId,
+          topic: slot.topic,
+          objective: `${plan?.title || task.objective} — ${slot.dayLabel} (${slot.pillar || 'Editorial'})`,
+          contentType: slot.contentType || 'SINGLE_IMAGE',
+          platforms: slotPlatforms.length ? slotPlatforms : platforms,
+          attachedDocuments: ctx.attachedDocuments || [],
+          attachedAssets: ctx.attachedAssets || [],
+        });
+
+        const item = await createContentRecord({
+          tenantId: workflow.tenantId,
+          businessId: workflow.businessId,
+          brandId: workflow.brandId,
+          campaignId: plan?.campaignId || ctx.campaignId || null,
+          contentPlanId: plan?.id || ctx.contentPlanId,
+          slotId: slot.id || null,
+          sourceCampaignVersion: plan?.sourceCampaignVersion ?? ctx.sourceCampaignVersion ?? null,
+          sourceContentPlanVersion: plan?.version ?? ctx.sourceContentPlanVersion ?? null,
+          sourceLinks: plan ? [{ type: 'CONTENT_PLAN', id: plan.id, version: plan.version }] : [],
+          contentType: slot.contentType || 'SINGLE_IMAGE',
+          topic: slot.topic || generated.topicTitle || `${brand.name} Post`,
+          objective: task.objective,
+          targetAudience: (brand.targetAudience || [])[0] || null,
+          platforms: slotPlatforms.length ? slotPlatforms : platforms,
+          scheduledFor: slot.scheduledDate || null,
+          sourceWorkflowId: workflow.id,
+          sourceConversationId: workflow.conversationId,
+          userId: workflow.createdById,
+          versionPayload: generated,
+          submitForApproval: true,
+          correlationId,
+        });
+        createdItems.push(item);
+
+        if (slot.id) {
+          await prisma.contentPlanSlot.update({
+            where: { id: slot.id },
+            data: { status: 'DRAFTED' },
+          });
+        }
+      }
+
+      if (createdItems.length > 0) {
+        return buildOutputEnvelope({
+          task,
+          agentVersion,
+          status: 'SUCCEEDED',
+          deliverableType: 'CONTENT_ITEM',
+          deliverable: {
+            contentItemId: createdItems[0].id,
+            contentItemIds: createdItems.map((i) => i.id),
+            contentPlanId: plan?.id || ctx.contentPlanId,
+            slotsGenerated: createdItems.length,
+            topic: createdItems[0].topic,
+            platforms,
+            version: createdItems[0].currentVersion,
+            status: 'IN_REVIEW',
+          },
+          rationale: `Generated ${createdItems.length} scheduled post draft(s) matching the approved 2-week Content Plan "${plan?.title || ''}".`,
+          assumptions: ['All generated drafts require human review/approval before manual export.'],
+          qualityChecks: [{ check: 'calendar_slot_coverage', status: 'PASS', detail: `Covered ${createdItems.length} approved calendar slot(s).` }],
+          downstreamHandoff: ['publishing_assistant'],
+        });
+      }
+    }
 
     const generated = await generatePlatformVariantsWithAI({
       tenantId: workflow.tenantId,
@@ -839,22 +960,36 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   if (task.assignedCapability === 'content_strategist') {
     const campaignOut = upstreamOutputs.find((o) => o.deliverable_type === 'CAMPAIGN_BRIEF');
     const strategyOut = upstreamOutputs.find((o) => o.deliverable_type === 'MARKETING_STRATEGY');
-    const platforms = ctx.platforms?.length
-      ? ctx.platforms
-      : brand.preferredChannels?.length
-      ? brand.preferredChannels
-      : ['LINKEDIN', 'INSTAGRAM'];
+    const platforms = ctx.channels?.length
+      ? ctx.channels
+      : ctx.platforms?.length
+        ? ctx.platforms
+        : brand.preferredChannels?.length
+          ? brand.preferredChannels
+          : ['LINKEDIN', 'INSTAGRAM'];
+
+    const linkedCampaignId = campaignOut?.deliverable?.campaignId || ctx.campaignId || null;
+    const linkedStrategyId = strategyOut?.deliverable?.strategyId || ctx.strategyId || null;
+    const submitPlan = Boolean(ctx.submitForApproval || ctx.workflowStage === 'content_calendar');
 
     const plan = await createContentPlanWithAI({
       tenantId: workflow.tenantId,
       businessId: workflow.businessId,
       brandId: workflow.brandId,
+      campaignId: linkedCampaignId,
+      sourceStrategyVersion: ctx.sourceStrategyVersion ?? strategyOut?.deliverable?.version ?? null,
+      sourceCampaignVersion: ctx.sourceCampaignVersion ?? campaignOut?.deliverable?.version ?? null,
+      sourceLinks: [
+        ...(linkedStrategyId ? [{ type: 'STRATEGY', id: linkedStrategyId, version: ctx.sourceStrategyVersion || 1 }] : []),
+        ...(linkedCampaignId ? [{ type: 'CAMPAIGN', id: linkedCampaignId, version: ctx.sourceCampaignVersion || 1 }] : []),
+      ],
       objective: task.objective,
       cadencePerWeek: Number(ctx.cadencePerWeek || 3),
       horizonWeeks: Number(ctx.horizonWeeks || 2),
       platforms,
       attachedDocuments: ctx.attachedDocuments || [],
       sourceWorkflowId: workflow.id,
+      submitForApproval: submitPlan,
       userId: workflow.createdById,
       correlationId,
     });
@@ -867,13 +1002,15 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       deliverableType: 'CONTENT_PLAN',
       deliverable: {
         contentPlanId: plan.id,
+        campaignId: plan.campaignId,
         title: plan.title,
+        status: plan.status,
         pillars: plan.pillars,
         itemsCount: calendarItems.length,
         items: calendarItems,
       },
       rationale: `Built a structured multi-platform content calendar with ${calendarItems.length} planned slots.`,
-      assumptions: ['Planned slots are ready for batch post generation in Content Studio.'],
+      assumptions: ['Content calendar requires human approval before generating 2 weeks of scheduled post items.'],
       qualityChecks: [
         { check: 'pillar_alignment', status: 'PASS', detail: 'Mapped content slots to confirmed brand pillars and cadence.' },
       ],

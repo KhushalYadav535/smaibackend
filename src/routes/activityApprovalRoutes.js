@@ -5,6 +5,8 @@ import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
 import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
 import { syncAndCleanupNotifications } from '../services/auditService.js';
+import { cancelWorkflowChain, pauseWorkflowChain, resumeWorkflowChain } from '../services/marketingDeliveryService.js';
+import { runAllScheduledChecks } from '../services/schedulerService.js';
 import { emitActivityEvent, runWorkflow } from '../services/workflowEngine.js';
 import { NotFoundError, ValidationError, ForbiddenError } from '../utils/errors.js';
 
@@ -17,21 +19,31 @@ router.get('/activities', async (req, res) => {
     await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
   }
 
-  const workflows = await prisma.workflow.findMany({
-    where: {
-      tenantId: req.auth.tenantId,
-      ...(brandId ? { brandId: String(brandId) } : {}),
-      ...(status ? { status: String(status) } : {}),
-    },
-    include: {
-      brand: { select: { id: true, name: true } },
-      tasks: { orderBy: { stepOrder: 'asc' } },
-      events: { orderBy: { createdAt: 'desc' }, take: 5 },
-    },
-    orderBy: { updatedAt: 'desc' },
-  });
+  const [workflows, standaloneEvents] = await Promise.all([
+    prisma.workflow.findMany({
+      where: {
+        tenantId: req.auth.tenantId,
+        ...(brandId ? { brandId: String(brandId) } : {}),
+        ...(status ? { status: String(status) } : {}),
+      },
+      include: {
+        brand: { select: { id: true, name: true } },
+        tasks: { orderBy: { stepOrder: 'asc' } },
+        events: { orderBy: { createdAt: 'desc' }, take: 5 },
+      },
+      orderBy: { updatedAt: 'desc' },
+    }),
+    prisma.activityEvent.findMany({
+      where: {
+        tenantId: req.auth.tenantId,
+        ...(brandId ? { brandId: String(brandId) } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+    }),
+  ]);
 
-  res.json({ activities: workflows });
+  res.json({ activities: workflows, activityEvents: standaloneEvents });
 });
 
 router.get('/activities/:activityId', async (req, res) => {
@@ -59,30 +71,55 @@ router.post('/activities/:activityId/cancel', requireRole('OWNER', 'ADMIN', 'OPE
     throw new ValidationError(`Workflow is already ${workflow.status}.`);
   }
 
-  const updated = await prisma.workflow.update({
-    where: { id: workflow.id },
-    data: { status: 'CANCELLED', nextAction: 'Cancelled by user' },
-    include: { tasks: { orderBy: { stepOrder: 'asc' } } },
-  });
-
-  await prisma.workflowTask.updateMany({
-    where: { workflowId: workflow.id, status: { in: ['PENDING', 'QUEUED', 'RUNNING', 'RETRYING'] } },
-    data: { status: 'CANCELLED' },
-  });
-
-  await emitActivityEvent({
+  const updated = await cancelWorkflowChain({
     tenantId: req.auth.tenantId,
-    businessId: workflow.businessId,
-    brandId: workflow.brandId,
     workflowId: workflow.id,
-    eventType: 'WORKFLOW_CANCELLED',
-    title: `Cancelled: ${workflow.title}`,
-    actorType: 'USER',
-    actorId: req.auth.userId,
+    reason: req.body?.reason || 'Cancelled by user.',
+    userId: req.auth.userId,
     correlationId: req.correlationId,
   });
 
   res.json({ activity: updated });
+});
+
+router.post('/activities/:activityId/pause', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const workflow = await prisma.workflow.findFirst({
+    where: { id: req.params.activityId, tenantId: req.auth.tenantId },
+  });
+  if (!workflow) throw new NotFoundError('Activity workflow not found.');
+  await assertBrandScope(req.auth.tenantId, workflow.brandId, req.auth.userId);
+  const activity = await pauseWorkflowChain({
+    tenantId: req.auth.tenantId,
+    workflowId: workflow.id,
+    reason: req.body?.reason || 'Paused by client.',
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ activity });
+});
+
+router.post('/activities/:activityId/resume', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const workflow = await prisma.workflow.findFirst({
+    where: { id: req.params.activityId, tenantId: req.auth.tenantId },
+  });
+  if (!workflow) throw new NotFoundError('Activity workflow not found.');
+  await assertBrandScope(req.auth.tenantId, workflow.brandId, req.auth.userId);
+  const input = z
+    .object({
+      channels: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).optional(),
+      resolutionNote: z.string().optional(),
+    })
+    .parse(req.body || {});
+  const activity = await resumeWorkflowChain({
+    tenantId: req.auth.tenantId,
+    workflowId: workflow.id,
+    channels: input.channels || null,
+    resolutionNote: input.resolutionNote || null,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+    runWorkflowFn: (wfId) => runWorkflow(wfId, req.correlationId),
+  });
+  res.json({ activity });
 });
 
 router.post('/activities/:activityId/retry', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -257,6 +294,36 @@ router.get('/audit-logs', async (req, res) => {
     take: scope === 'tenant' || !brandId ? 200 : 100,
   });
   res.json({ auditLogs: logs });
+});
+
+router.get('/tenant/scheduler/runs', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER', 'VIEWER'), async (req, res) => {
+  const runs = await prisma.scheduledJobRun.findMany({
+    where: {
+      OR: [{ tenantId: req.auth.tenantId }, { tenantId: null }],
+    },
+    orderBy: { startedAt: 'desc' },
+    take: 40,
+  });
+  res.json({ runs });
+});
+
+router.post('/tenant/scheduler/run', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const input = z
+    .object({
+      respectQuietHours: z.boolean().optional(),
+      overrideApprovalHours: z.number().int().min(0).max(720).nullable().optional(),
+      overrideMetricsDays: z.number().int().min(0).max(365).nullable().optional(),
+    })
+    .parse(req.body || {});
+  const result = await runAllScheduledChecks({
+    tenantId: req.auth.tenantId,
+    triggerSource: 'MANUAL_ADMIN',
+    respectQuietHours: input.respectQuietHours ?? true,
+    overrideApprovalHours: input.overrideApprovalHours ?? null,
+    overrideMetricsDays: input.overrideMetricsDays ?? null,
+    runWorkflowFn: (wfId) => runWorkflow(wfId, req.correlationId),
+  });
+  res.json(result);
 });
 
 export default router;

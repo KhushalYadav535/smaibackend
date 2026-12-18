@@ -367,6 +367,14 @@ router.patch('/tenant/preferences', authenticate, requireRole('OWNER', 'ADMIN'),
     .object({
       communicationCadence: z.enum(['CONSERVATIVE', 'BALANCED', 'PROACTIVE']).optional(),
       retentionDays: z.number().int().min(30).max(3650).optional(),
+      clientFileRetentionDays: z.number().int().min(7).max(3650).optional(),
+      approvalReminderHours: z.number().int().min(1).max(168).optional(),
+      weeklySummaryEnabled: z.boolean().optional(),
+      monthlyPlanEnabled: z.boolean().optional(),
+      metricsReminderDays: z.number().int().min(1).max(90).optional(),
+      quietHoursStart: z.number().int().min(0).max(23).nullable().optional(),
+      quietHoursEnd: z.number().int().min(0).max(23).nullable().optional(),
+      schedulerTimezone: z.string().min(1).max(80).optional(),
     })
     .parse(req.body);
 
@@ -375,6 +383,14 @@ router.patch('/tenant/preferences', authenticate, requireRole('OWNER', 'ADMIN'),
     data: {
       ...(body.communicationCadence ? { communicationCadence: body.communicationCadence } : {}),
       ...(body.retentionDays !== undefined ? { retentionDays: body.retentionDays } : {}),
+      ...(body.clientFileRetentionDays !== undefined ? { clientFileRetentionDays: body.clientFileRetentionDays } : {}),
+      ...(body.approvalReminderHours !== undefined ? { approvalReminderHours: body.approvalReminderHours } : {}),
+      ...(body.weeklySummaryEnabled !== undefined ? { weeklySummaryEnabled: body.weeklySummaryEnabled } : {}),
+      ...(body.monthlyPlanEnabled !== undefined ? { monthlyPlanEnabled: body.monthlyPlanEnabled } : {}),
+      ...(body.metricsReminderDays !== undefined ? { metricsReminderDays: body.metricsReminderDays } : {}),
+      ...(body.quietHoursStart !== undefined ? { quietHoursStart: body.quietHoursStart } : {}),
+      ...(body.quietHoursEnd !== undefined ? { quietHoursEnd: body.quietHoursEnd } : {}),
+      ...(body.schedulerTimezone !== undefined ? { schedulerTimezone: body.schedulerTimezone } : {}),
     },
   });
 
@@ -393,33 +409,158 @@ router.patch('/tenant/preferences', authenticate, requireRole('OWNER', 'ADMIN'),
 
 router.get('/tenant/retention', authenticate, async (req, res) => {
   const tenant = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId } });
-  const cutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
-  const expiredArchivedCount = await prisma.conversation.count({
-    where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: cutoff } },
-  });
+  const convCutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
+  const fileCutoff = new Date(Date.now() - (tenant?.clientFileRetentionDays || 365) * 86400000);
+  const [expiredArchivedCount, expiredDocCount, expiredAssetCount] = await Promise.all([
+    prisma.conversation.count({
+      where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: convCutoff } },
+    }),
+    prisma.knowledgeDocument.count({
+      where: { tenantId: req.auth.tenantId, erasedAt: null, updatedAt: { lt: fileCutoff } },
+    }),
+    prisma.creativeAsset.count({
+      where: { tenantId: req.auth.tenantId, erasedAt: null, source: 'USER_UPLOAD', createdAt: { lt: fileCutoff } },
+    }),
+  ]);
   res.json({
     communicationCadence: tenant?.communicationCadence || 'BALANCED',
     retentionDays: tenant?.retentionDays || 365,
+    clientFileRetentionDays: tenant?.clientFileRetentionDays || 365,
+    approvalReminderHours: tenant?.approvalReminderHours ?? 24,
+    weeklySummaryEnabled: tenant?.weeklySummaryEnabled ?? true,
+    monthlyPlanEnabled: tenant?.monthlyPlanEnabled ?? true,
+    metricsReminderDays: tenant?.metricsReminderDays ?? 14,
+    quietHoursStart: tenant?.quietHoursStart ?? null,
+    quietHoursEnd: tenant?.quietHoursEnd ?? null,
+    schedulerTimezone: tenant?.schedulerTimezone || 'UTC',
     expiredArchivedConversations: expiredArchivedCount,
+    expiredClientDocuments: expiredDocCount,
+    expiredClientAssets: expiredAssetCount,
   });
 });
 
 router.post('/tenant/retention/purge', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const fsMod = await import('fs/promises');
+  const pathMod = await import('path');
+  const { env } = await import('../config/env.js');
+
   const tenant = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId } });
-  const cutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
+  const convCutoff = new Date(Date.now() - (tenant?.retentionDays || 365) * 86400000);
+  const fileCutoff = new Date(Date.now() - (tenant?.clientFileRetentionDays || 365) * 86400000);
+
   const deleted = await prisma.conversation.deleteMany({
-    where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: cutoff } },
+    where: { tenantId: req.auth.tenantId, status: 'ARCHIVED', updatedAt: { lt: convCutoff } },
   });
+
+  // FR-ST-10: True physical erasure of expired client files + uploaded docs beyond soft archive
+  const expiredDocs = await prisma.knowledgeDocument.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      erasedAt: null,
+      OR: [{ retentionExpiresAt: { lt: new Date() } }, { updatedAt: { lt: fileCutoff } }],
+    },
+    select: { id: true, storageKey: true },
+  });
+  for (const doc of expiredDocs) {
+    if (doc.storageKey) {
+      await fsMod.unlink(pathMod.join(env.storageDir, doc.storageKey)).catch(() => {});
+    }
+  }
+  if (expiredDocs.length > 0) {
+    await prisma.knowledgeDocument.updateMany({
+      where: { id: { in: expiredDocs.map((d) => d.id) }, tenantId: req.auth.tenantId },
+      data: { erasedAt: new Date(), extractedText: null, proposedFacts: [], storageKey: null },
+    });
+  }
+
+  const expiredAssets = await prisma.creativeAsset.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      erasedAt: null,
+      source: 'USER_UPLOAD',
+      createdAt: { lt: fileCutoff },
+    },
+    select: { id: true, storageKey: true },
+  });
+  for (const asset of expiredAssets) {
+    if (asset.storageKey) {
+      await fsMod.unlink(pathMod.join(env.storageDir, asset.storageKey)).catch(() => {});
+    }
+  }
+  if (expiredAssets.length > 0) {
+    await prisma.creativeAsset.updateMany({
+      where: { id: { in: expiredAssets.map((a) => a.id) }, tenantId: req.auth.tenantId },
+      data: { erasedAt: new Date() },
+    });
+  }
+
   await recordAudit({
     tenantId: req.auth.tenantId,
     actorId: req.auth.userId,
     action: 'RETENTION_PURGE_EXECUTED',
     objectType: 'TENANT',
     objectId: req.auth.tenantId,
-    details: { purgedArchivedConversations: deleted.count, retentionDays: tenant?.retentionDays || 365 },
+    details: {
+      purgedArchivedConversations: deleted.count,
+      erasedDocuments: expiredDocs.length,
+      erasedAssets: expiredAssets.length,
+      retentionDays: tenant?.retentionDays || 365,
+      clientFileRetentionDays: tenant?.clientFileRetentionDays || 365,
+    },
     correlationId: req.correlationId,
   });
-  res.json({ purgedArchivedConversations: deleted.count });
+  res.json({
+    purgedArchivedConversations: deleted.count,
+    erasedDocuments: expiredDocs.length,
+    erasedAssets: expiredAssets.length,
+  });
+});
+
+// Explicit permanent client-file & brand-data erasure endpoint (FR-ST-10)
+router.delete('/tenant/retention/erase-brand/:brandId', authenticate, requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const fsMod = await import('fs/promises');
+  const pathMod = await import('path');
+  const { env } = await import('../config/env.js');
+
+  const brand = await prisma.brand.findFirst({
+    where: { id: req.params.brandId, tenantId: req.auth.tenantId },
+  });
+  if (!brand) throw new NotFoundError('Brand not found.');
+
+  const [docs, assets] = await Promise.all([
+    prisma.knowledgeDocument.findMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id }, select: { id: true, storageKey: true } }),
+    prisma.creativeAsset.findMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id }, include: { variants: true } }),
+  ]);
+
+  for (const d of docs) {
+    if (d.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, d.storageKey)).catch(() => {});
+  }
+  for (const a of assets) {
+    if (a.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, a.storageKey)).catch(() => {});
+    for (const v of a.variants || []) {
+      if (v.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, v.storageKey)).catch(() => {});
+    }
+  }
+
+  await prisma.$transaction([
+    prisma.knowledgeDocument.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
+    prisma.creativeAsset.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
+    prisma.brainFact.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
+  ]);
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    actorId: req.auth.userId,
+    action: 'CLIENT_DATA_ERASED',
+    objectType: 'BRAND',
+    objectId: brand.id,
+    details: { deletedDocuments: docs.length, deletedAssets: assets.length },
+    correlationId: req.correlationId,
+  });
+
+  res.json({ erased: true, deletedDocuments: docs.length, deletedAssets: assets.length });
 });
 
 router.get('/team/roles', authenticate, async (req, res) => {

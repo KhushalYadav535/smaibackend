@@ -1,6 +1,7 @@
 import { prisma } from '../config/db.js';
 import { executeSpecialistTask } from './agentRuntime.js';
 import { createNotification, recordAudit } from './auditService.js';
+import { checkStageOnboardingGate } from './onboardingGateService.js';
 
 const activeWorkflowIds = new Set();
 let workerTimer = null;
@@ -53,7 +54,7 @@ export async function processReadyWorkflows() {
     await recoverStalledWorkflows({ minStaleMs: 180_000 }).catch(() => {});
   }
   const readyList = await prisma.workflow.findMany({
-    where: { status: 'READY' },
+    where: { status: 'READY', isPaused: false },
     orderBy: { createdAt: 'asc' },
     take: 5,
     select: { id: true, correlationId: true },
@@ -284,11 +285,11 @@ export async function runWorkflow(workflowId, correlationId = null) {
       where: { id: workflowId },
       include: { tasks: { orderBy: { stepOrder: 'asc' } }, brand: true },
     });
-    if (!wf || ['CANCELLED', 'COMPLETED'].includes(wf.status)) return wf;
+    if (!wf || ['CANCELLED', 'COMPLETED'].includes(wf.status) || wf.isPaused) return wf;
 
-    // Atomically claim ONLY READY workflows so concurrent pollers/containers never duplicate a RUNNING workflow
+    // Atomically claim ONLY READY non-paused workflows so concurrent pollers never duplicate a RUNNING workflow
     const claimed = await prisma.workflow.updateMany({
-      where: { id: wf.id, status: 'READY' },
+      where: { id: wf.id, status: 'READY', isPaused: false },
       data: { status: 'RUNNING' },
     });
     if (claimed.count === 0) return wf;
@@ -304,13 +305,103 @@ export async function runWorkflow(workflowId, correlationId = null) {
     let blockedReason = null;
 
     for (const task of wf.tasks) {
-      // Re-check workflow cancellation before each step
+      // Re-check workflow cancellation / pause before each step
       const freshWf = await prisma.workflow.findUnique({ where: { id: wf.id } });
-      if (!freshWf || freshWf.status === 'CANCELLED') return freshWf;
+      if (!freshWf || freshWf.status === 'CANCELLED' || freshWf.isPaused) return freshWf;
 
       if (task.status === 'SUCCEEDED') {
         if (task.outputEnvelope) completedOutputs.push(task.outputEnvelope);
         continue;
+      }
+
+      // A2 Onboarding gate enforcement (FR-ON-1 / FR-ON-2): pause WAITING_FOR_USER instead of failing or guessing
+      const gateStage =
+        task.assignedCapability === 'marketing_strategist'
+          ? 'STRATEGY'
+          : task.assignedCapability === 'creative_agent' && task.contextPackage?.enforceCreativeGate
+            ? 'CREATIVE'
+            : null;
+      if (gateStage) {
+        const gate = await checkStageOnboardingGate({
+          tenantId: wf.tenantId,
+          brandId: wf.brandId,
+          stage: gateStage,
+        });
+        if (!gate.allowed) {
+          await prisma.workflowTask.update({
+            where: { id: task.id },
+            data: { status: 'NEEDS_INPUT', errorMessage: gate.reason },
+          });
+          await prisma.workflowStep.updateMany({
+            where: { workflowId: wf.id, stepNumber: task.stepOrder },
+            data: { status: 'NEEDS_INPUT' },
+          });
+          const waitingWf = await prisma.workflow.update({
+            where: { id: wf.id },
+            data: {
+              status: 'WAITING_FOR_USER',
+              progressPct: 10,
+              currentStep: `Waiting for required onboarding information (${gate.gateKey})`,
+              nextAction: gate.missing.map((m) => m.label).join(', '),
+              waitingDecision: {
+                reason: gate.reason,
+                gateKey: gate.gateKey,
+                missing: gate.missing,
+                prompt: gate.prompt,
+              },
+            },
+            include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+          });
+          await emitActivityEvent({
+            tenantId: wf.tenantId,
+            businessId: wf.businessId,
+            brandId: wf.brandId,
+            workflowId: wf.id,
+            taskId: task.id,
+            conversationId: wf.conversationId,
+            eventType: 'WORKFLOW_WAITING_INPUT',
+            title: `Paused before ${task.assignedCapability.replace('_', ' ')}: info needed`,
+            detail: gate.prompt,
+            actorType: 'AGENCY_MANAGER',
+            correlationId,
+          });
+          await createNotification({
+            tenantId: wf.tenantId,
+            businessId: wf.businessId,
+            brandId: wf.brandId,
+            type: 'CLARIFICATION_REQUIRED',
+            title: `Quick info needed for ${wf.brand?.name || 'your brand'}`,
+            message: gate.prompt,
+            linkPath: '/brands',
+            metadata: { workflowId: wf.id, gateKey: gate.gateKey, missing: gate.missing },
+          });
+          if (wf.conversationId) {
+            await prisma.conversationMessage
+              .create({
+                data: {
+                  tenantId: wf.tenantId,
+                  conversationId: wf.conversationId,
+                  role: 'AGENCY_MANAGER',
+                  content: gate.prompt,
+                  intent: wf.intent,
+                  riskClass: 'INFORMATIONAL',
+                  structuredPayload: {
+                    type: 'CLARIFICATION_CARD',
+                    workflowId: wf.id,
+                    clarification: {
+                      question: gate.prompt,
+                      missingFields: gate.missing.map((m) => m.label),
+                      originalIntent: wf.intent,
+                    },
+                    links: [{ label: 'Complete Brand Profile', path: '/brands', id: wf.brandId }],
+                  },
+                  correlationId,
+                },
+              })
+              .catch(() => {});
+          }
+          return waitingWf;
+        }
       }
 
       // Check DAG dependencies (via TaskDependency rows and capability array fallback)
@@ -530,12 +621,18 @@ export async function runWorkflow(workflowId, correlationId = null) {
         data: { status: 'SUCCEEDED', finishedAt: new Date() },
       });
 
-      if (['MARKETING_STRATEGY', 'CAMPAIGN_BRIEF', 'CONTENT_ITEM'].includes(envelope.deliverable_type)) {
+      if (
+        ['MARKETING_STRATEGY', 'CAMPAIGN_BRIEF', 'CONTENT_ITEM'].includes(envelope.deliverable_type) ||
+        (envelope.deliverable_type === 'CONTENT_PLAN' && envelope.deliverable?.status === 'IN_REVIEW')
+      ) {
         approvalNeeded = true;
       }
       if (envelope.deliverable_type === 'RESEARCH_BLOCKED') {
         blockedReason = envelope.deliverable?.blockedReason;
       }
+
+      // A1.3: Capture advisory downstream_handoff from specialist output without overriding deterministic marketing_delivery rules
+      const handoffHint = Array.isArray(envelope.downstream_handoff) ? envelope.downstream_handoff : [];
 
       await emitActivityEvent({
         tenantId: wf.tenantId,
@@ -549,7 +646,11 @@ export async function runWorkflow(workflowId, correlationId = null) {
         detail: envelope.rationale,
         actorType: 'AGENT',
         actorId: task.assignedCapability,
-        metadata: { deliverableType: envelope.deliverable_type, deliverable: envelope.deliverable },
+        metadata: {
+          deliverableType: envelope.deliverable_type,
+          deliverable: envelope.deliverable,
+          downstreamHandoffHint: handoffHint,
+        },
         correlationId,
       });
     }

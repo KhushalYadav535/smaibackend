@@ -5,10 +5,14 @@ import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope } from '../middleware/scope.js';
 import {
+  approveContentBatchForPlan,
   createContentPlanWithAI,
   createContentRecord,
   generatePlatformVariantsWithAI,
+  recordPostedContent,
   submitContentForApproval,
+  submitContentPlanForApproval,
+  updateContentPlanRecord,
   updateContentRecord,
 } from '../services/contentService.js';
 import {
@@ -71,6 +75,10 @@ router.get('/brands/:brandId/content-plans', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const contentPlans = await prisma.contentPlan.findMany({
     where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    include: {
+      slots: { orderBy: { slotIndex: 'asc' } },
+      campaign: { select: { id: true, name: true, status: true } },
+    },
     orderBy: { createdAt: 'desc' },
   });
   res.json({ contentPlans });
@@ -81,25 +89,66 @@ router.post('/brands/:brandId/content-plans', requireRole('OWNER', 'ADMIN', 'OPE
   const input = z
     .object({
       objective: z.string().min(3),
+      campaignId: z.string().uuid().nullable().optional(),
       platforms: z.array(z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'])).optional(),
       cadencePerWeek: z.number().int().min(1).max(21).optional(),
       horizonWeeks: z.number().int().min(1).max(8).optional(),
+      submitForApproval: z.boolean().optional(),
     })
     .parse(req.body);
+
+  const resolvedPlatforms = input.platforms?.length
+    ? input.platforms
+    : Array.isArray(brand.preferredChannels) && brand.preferredChannels.length
+      ? brand.preferredChannels
+      : ['LINKEDIN', 'INSTAGRAM'];
 
   const contentPlan = await createContentPlanWithAI({
     tenantId: req.auth.tenantId,
     businessId: brand.businessId,
     brandId: brand.id,
+    campaignId: input.campaignId || null,
     objective: input.objective,
-    platforms: input.platforms?.length ? input.platforms : brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
+    platforms: resolvedPlatforms,
     cadencePerWeek: input.cadencePerWeek || 3,
     horizonWeeks: input.horizonWeeks,
+    submitForApproval: Boolean(input.submitForApproval),
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
 
   res.status(201).json({ contentPlan });
+});
+
+router.patch('/content-plans/:planId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.contentPlan.findFirst({
+    where: { id: req.params.planId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content plan not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  const contentPlan = await updateContentPlanRecord({
+    tenantId: req.auth.tenantId,
+    contentPlanId: existing.id,
+    updates: req.body || {},
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ contentPlan });
+});
+
+router.post('/content-plans/:planId/submit', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.contentPlan.findFirst({
+    where: { id: req.params.planId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content plan not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  const result = await submitContentPlanForApproval({
+    tenantId: req.auth.tenantId,
+    contentPlanId: existing.id,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
 });
 
 router.delete('/content-plans/:planId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -108,6 +157,10 @@ router.delete('/content-plans/:planId', requireRole('OWNER', 'ADMIN', 'OPERATOR'
   });
   if (!existing) throw new NotFoundError('Content plan not found.');
   await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+  await prisma.approval.updateMany({
+    where: { tenantId: req.auth.tenantId, objectType: 'CONTENT_PLAN', objectId: existing.id, status: 'PENDING' },
+    data: { status: 'WITHDRAWN' },
+  });
   await prisma.contentPlan.delete({ where: { id: existing.id } });
   res.json({ deleted: true });
 });
@@ -118,8 +171,11 @@ router.get('/brands/:brandId/content', async (req, res) => {
     where: { tenantId: req.auth.tenantId, brandId: brand.id },
     include: {
       versions: { orderBy: { version: 'desc' } },
-      assets: { include: { variants: true } },
+      assets: { where: { erasedAt: null }, include: { variants: true } },
       campaign: { select: { id: true, name: true } },
+      contentPlan: { select: { id: true, title: true } },
+      slot: true,
+      postRecords: { orderBy: { postedAt: 'desc' } },
     },
     orderBy: { updatedAt: 'desc' },
   });
@@ -130,6 +186,60 @@ router.get('/brands/:brandId/content', async (req, res) => {
   }));
 
   res.json({ contentItems: serialized });
+});
+
+router.post('/brands/:brandId/content/approve-batch', requireRole('OWNER', 'ADMIN', 'APPROVER'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
+  const input = z
+    .object({
+      contentPlanId: z.string().uuid().nullable().optional(),
+      contentIds: z.array(z.string().uuid()).optional(),
+      comments: z.string().optional(),
+    })
+    .parse(req.body || {});
+  const result = await approveContentBatchForPlan({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    contentPlanId: input.contentPlanId || null,
+    contentIds: input.contentIds || [],
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+    comments: input.comments || 'Batch approved for manual export.',
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/content/:contentId/record-posted', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.contentItem.findFirst({
+    where: { id: req.params.contentId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId);
+
+  const input = z
+    .object({
+      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X']).default('LINKEDIN'),
+      postedAt: z.string().nullable().optional(),
+      postUrl: z.string().nullable().optional(),
+      externalRef: z.string().nullable().optional(),
+      notes: z.string().nullable().optional(),
+    })
+    .parse(req.body || {});
+
+  const postRecord = await recordPostedContent({
+    tenantId: req.auth.tenantId,
+    contentId: existing.id,
+    platform: input.platform,
+    postedAt: input.postedAt || null,
+    postUrl: input.postUrl || null,
+    externalRef: input.externalRef || null,
+    notes: input.notes || null,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({ postRecord });
 });
 
 router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -473,7 +583,7 @@ router.get('/content/:contentId/export', async (req, res) => {
 router.get('/brands/:brandId/assets', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const assets = await prisma.creativeAsset.findMany({
-    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    where: { tenantId: req.auth.tenantId, brandId: brand.id, erasedAt: null },
     include: { variants: true },
     orderBy: { createdAt: 'desc' },
   });
@@ -533,6 +643,7 @@ router.post('/assets/complete-upload', requireRole('OWNER', 'ADMIN', 'OPERATOR')
       uploadToken: z.string().min(1),
       contentItemId: z.string().uuid().nullable().optional(),
       campaignId: z.string().uuid().nullable().optional(),
+      origin: z.enum(['CLIENT_SUPPLIED', 'THIRD_PARTY_REFERENCE']).optional(),
       rightsNotes: z.string().optional(),
       runAiAnalysis: z.boolean().optional(),
     })
@@ -549,6 +660,7 @@ router.post('/assets/complete-upload', requireRole('OWNER', 'ADMIN', 'OPERATOR')
     uploadToken: input.uploadToken,
     contentItemId: input.contentItemId || null,
     campaignId: input.campaignId || null,
+    origin: input.origin || 'CLIENT_SUPPLIED',
     rightsNotes: input.rightsNotes || '',
     runAiAnalysis: input.runAiAnalysis ?? true,
     userId: req.auth.userId,
@@ -562,7 +674,7 @@ router.post(
   requireRole('OWNER', 'ADMIN', 'OPERATOR'),
   upload.single('file'),
   async (req, res) => {
-    const { brandId, contentItemId, campaignId, rightsNotes, runAiAnalysis } = req.body;
+    const { brandId, contentItemId, campaignId, origin, rightsNotes, runAiAnalysis } = req.body;
     if (!brandId) throw new ValidationError('brandId is required.');
     const brand = await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId);
 
@@ -572,6 +684,7 @@ router.post(
       brandId: brand.id,
       contentItemId: contentItemId || null,
       campaignId: campaignId || null,
+      origin: origin === 'THIRD_PARTY_REFERENCE' ? 'THIRD_PARTY_REFERENCE' : 'CLIENT_SUPPLIED',
       file: req.file,
       rightsNotes: rightsNotes || '',
       runAiAnalysis: runAiAnalysis !== 'false',
