@@ -240,13 +240,31 @@ router.get('/notifications', async (req, res) => {
   const seenKeys = new Set();
   const notifications = [];
 
+  const sanitizeNotifText = (txt, fallback = '') =>
+    String(txt || '')
+      .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+      .replace(/\bundefined\b/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim() || fallback;
+
   for (const n of rawNotifications) {
     if (n.brandId && !validBrands.has(n.brandId)) continue;
-    const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
-    const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
+    const cleanTitle = sanitizeNotifText(n.title, 'Agency Update');
+    const cleanMessage = sanitizeNotifText(n.message, '');
+    const meta = n.metadata && typeof n.metadata === 'object' ? n.metadata : null;
+    const wfId = meta ? meta.workflowId : null;
+    const appId = meta ? meta.approvalId : null;
+    const isApproval =
+      n.type === 'APPROVAL_REQUIRED' || String(cleanTitle).startsWith('Approval needed:');
+    const dedupeKey =
+      isApproval && appId
+        ? `app::${appId}`
+        : wfId
+        ? `wf::${n.type}::${wfId}`
+        : `${n.type}::${n.brandId || ''}::${cleanTitle.toLowerCase()}`;
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
-    notifications.push(n);
+    notifications.push({ ...n, title: cleanTitle, message: cleanMessage });
   }
 
   res.json({ notifications });

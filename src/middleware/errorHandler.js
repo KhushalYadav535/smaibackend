@@ -5,14 +5,19 @@ export function errorHandler(err, req, res, _next) {
   const correlationId = req.correlationId || 'unknown';
 
   if (err instanceof ZodError) {
+    const details = err.issues.map((issue) => ({
+      path: issue.path.join('.'),
+      message: issue.message,
+    }));
+    const readable = details
+      .slice(0, 3)
+      .map((d) => `${d.path || 'field'}: ${d.message}`)
+      .join('; ');
     return res.status(400).json({
       error: {
         code: 'VALIDATION_ERROR',
-        message: 'The request could not be validated.',
-        details: err.issues.map((issue) => ({
-          path: issue.path.join('.'),
-          message: issue.message,
-        })),
+        message: readable ? `Validation failed: ${readable}` : 'The request could not be validated.',
+        details,
         correlation_id: correlationId,
       },
     });

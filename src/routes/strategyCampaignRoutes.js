@@ -232,7 +232,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
       generateWithAi: z.boolean().optional(),
       strategyId: z.string().uuid().nullable().optional(),
       name: z.string().optional(),
-      objective: z.string().min(2),
+      objective: z.string().min(1),
       audience: z.string().optional(),
       coreMessage: z.string().optional(),
       offerCta: z.string().optional(),

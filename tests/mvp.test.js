@@ -5483,3 +5483,218 @@ test('37. Run 17 QA regressions: Z25 QA gates on all 3 create/submit paths, Z26 
   assert.equal(userCountAfter, userCountBefore, `Retry duplicated USER message (${userCountBefore} -> ${userCountAfter})`);
   assert.equal(wfCountAfter, wfCountBefore, `Retry created duplicate workflow (${wfCountBefore} -> ${wfCountAfter})`);
 });
+
+test('38. Run 18 QA regressions: Z33 briefing & notification undefined sanitization + dedupe, Z36 actionable campaign QA & Zod errors, Z35 content plan slots/calendarItems edit, and Z35/Z37 variant CTA & hashtag sync', async () => {
+  const uniq = Date.now() + 3800;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run18 Tester',
+      email: `run18_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run18 Co ${uniq}`,
+      businessName: 'Run18 Biz',
+      brandName: 'TEST20 Quality Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Reusable steel home care bottles built for daily refills.',
+      targetAudience: ['Zero-waste households'],
+      marketingGoal: 'Grow qualified leads by 25%',
+      goalTimeframe: 'Q2 2027',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+      keyMessages: ['TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles.'],
+    },
+  });
+
+  // Z33: Legacy DB campaign named "undefined - Develop campaign brief" + duplicate legacy notifications
+  const legacyCamp = await prisma.campaign.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      name: 'Campaign: undefined - Develop campaign brief',
+      status: 'IN_REVIEW',
+      currentVersion: 1,
+      createdById: userId,
+    },
+  });
+  const legacyApproval = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CAMPAIGN',
+      objectId: legacyCamp.id,
+      objectVersion: 1,
+      title: 'Campaign: undefined - Develop campaign brief',
+      summary: 'Legacy pending approval',
+      requestedById: userId,
+      status: 'PENDING',
+      policy: 'HUMAN_APPROVAL_REQUIRED',
+    },
+  });
+  await prisma.notification.createMany({
+    data: [
+      {
+        tenantId,
+        businessId,
+        brandId,
+        type: 'APPROVAL_REQUIRED',
+        title: 'Approval needed: Campaign: undefined - Develop campaign brief',
+        message: 'CAMPAIGN v1 is awaiting review.',
+        metadata: { approvalId: legacyApproval.id, objectType: 'CAMPAIGN', objectId: legacyCamp.id },
+      },
+      {
+        tenantId,
+        businessId,
+        brandId,
+        type: 'APPROVAL_REQUIRED',
+        title: 'Approval needed: Campaign: undefined - Develop campaign brief',
+        message: 'CAMPAIGN v1 is awaiting review.',
+        metadata: { approvalId: legacyApproval.id, objectType: 'CAMPAIGN', objectId: legacyCamp.id },
+      },
+    ],
+  });
+
+  const briefRes = await api(`/brands/${brandId}/agency-briefing`, { token });
+  assert.equal(briefRes.status, 200);
+  const briefJson = JSON.stringify(briefRes.data.briefing);
+  assert.equal(/\bundefined\b/i.test(briefJson), false, `Briefing leaked undefined: ${briefJson}`);
+
+  const notifsRes = await api('/notifications', { token });
+  assert.equal(notifsRes.status, 200);
+  const matchingLegacy = (notifsRes.data.notifications || []).filter(
+    (n) => n.metadata?.approvalId === legacyApproval.id
+  );
+  assert.equal(matchingLegacy.length, 1, `Expected duplicate legacy notifications collapsed to 1, got ${matchingLegacy.length}`);
+  assert.equal(/\bundefined\b/i.test(matchingLegacy[0].title), false, `Notification leaked undefined: ${matchingLegacy[0].title}`);
+
+  const meRes = await api('/me', { token });
+  assert.equal(meRes.status, 200);
+  assert.equal(meRes.data.counts.unreadNotifications, 1, `Expected unreadNotifications=1 after dedupe, got ${meRes.data.counts.unreadNotifications}`);
+
+  // Z36: Campaign objective "x" returns exact QA gate message (not vague "The request could not be validated.")
+  const z36Short = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      name: 'Z36 Junk Campaign',
+      objective: 'x',
+      channels: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(z36Short.status, 400);
+  assert.match(
+    String(z36Short.data?.error?.message || ''),
+    /objective is too short|minimum 10/i,
+    `Expected actionable campaign QA message, got: ${z36Short.data?.error?.message}`
+  );
+
+  const z36Zod = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      objective: 'Valid campaign objective for Zod error check',
+      channels: ['INVALID_CHANNEL'],
+    },
+  });
+  assert.equal(z36Zod.status, 400);
+  assert.equal(
+    z36Zod.data?.error?.message === 'The request could not be validated.',
+    false,
+    'Zod errors must surface readable field details instead of vague fallback message'
+  );
+
+  // Z35: Content plan edit via both `slots` and `calendarItems` updates DB & list
+  const plan = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    objective: '2-week launch series for reusable steel bottles',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    cadencePerWeek: 2,
+    horizonWeeks: 2,
+    userId,
+  });
+  const baseSlots = (plan.slots || []).map((s) => ({
+    dayLabel: s.dayLabel,
+    platform: s.platform,
+    pillar: s.pillar,
+    contentType: s.contentType,
+    topic: s.topic,
+  }));
+  baseSlots[0].topic = 'UPDATED Z35 SLOT TOPIC';
+  const patchPlanSlots = await api(`/content-plans/${plan.id}`, {
+    method: 'PATCH',
+    token,
+    body: { slots: baseSlots },
+  });
+  assert.equal(patchPlanSlots.status, 200);
+  assert.equal(patchPlanSlots.data.contentPlan.slots[0].topic, 'UPDATED Z35 SLOT TOPIC');
+  assert.equal(patchPlanSlots.data.contentPlan.calendarItems[0].topic, 'UPDATED Z35 SLOT TOPIC');
+
+  // Z35 / Z37: Variant CTA & hashtag sync stays aligned with canonical core CTA & core hashtags
+  const item = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z37 CTA & Hashtag Alignment',
+    objective: 'Verify variant CTA and hashtag alignment',
+    platforms: ['LINKEDIN', 'INSTAGRAM'],
+    versionPayload: {
+      coreCopy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.',
+      cta: 'Old CTA text',
+      hashtags: ['#Sustainability', '#TEST20', '#RefillReuseRepeat'],
+      platformVariants: [
+        {
+          platform: 'LINKEDIN',
+          copy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
+          cta: 'Sign up for our testing today!',
+          hashtags: ['#EndToEndTesting'],
+        },
+        {
+          platform: 'INSTAGRAM',
+          copy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
+          cta: 'Sign up for our testing today!',
+          hashtags: ['#EndToEndTesting'],
+        },
+      ],
+    },
+    submitForApproval: false,
+    userId,
+  });
+  const edited = await api(`/content/${item.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      cta: 'Join the TEST20 test waitlist',
+      syncVariantsFromCore: true,
+      expectedVersion: item.currentVersion,
+    },
+  });
+  assert.equal(edited.status, 200);
+  const editedVer = edited.data.contentItem.versions[0];
+  assert.equal(editedVer.cta, 'Join the TEST20 test waitlist');
+  for (const v of editedVer.platformVariants) {
+    assert.equal(v.cta, 'Join the TEST20 test waitlist', `Variant ${v.platform} CTA drifted: ${v.cta}`);
+    assert.equal(
+      (v.hashtags || []).includes('#EndToEndTesting'),
+      false,
+      `Variant ${v.platform} kept unentered hashtag: ${JSON.stringify(v.hashtags)}`
+    );
+  }
+});

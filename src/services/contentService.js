@@ -113,6 +113,7 @@ function reconcilePlatformVariants({
   coreCopyDraft = '',
   finalCoreCopy = '',
   keyMessages = [],
+  coreHashtags = [],
   ctaFallback = '',
   ctaOverride = null,
   previousCta = '',
@@ -160,17 +161,26 @@ function reconcilePlatformVariants({
       }
     }
 
-    const activeCta =
+    const canonicalCta =
       ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()
         ? String(ctaOverride).trim()
-        : found?.cta || ctaFallback || '';
-    if (ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()) {
+        : String(ctaFallback || found?.cta || '').trim();
+    const activeCta = canonicalCta;
+    if (activeCta) {
       const prevCtaStr = String(previousCta || '').trim();
-      const targetCtaStr = String(ctaOverride).trim();
-      if (prevCtaStr && prevCtaStr !== targetCtaStr && copy.includes(prevCtaStr)) {
-        copy = copy.split(prevCtaStr).join(targetCtaStr);
-      } else if (!copy.includes(targetCtaStr) && copy.length + targetCtaStr.length + 2 <= maxLen) {
-        copy = `${copy.trimEnd()}\n\n${targetCtaStr}`;
+      const variantCtaStr = String(found?.cta || '').trim();
+      if (prevCtaStr && prevCtaStr !== activeCta && copy.includes(prevCtaStr)) {
+        copy = copy.split(prevCtaStr).join(activeCta);
+      } else if (variantCtaStr && variantCtaStr !== activeCta && copy.includes(variantCtaStr)) {
+        copy = copy.split(variantCtaStr).join(activeCta);
+      } else if (
+        ctaOverride !== null &&
+        ctaOverride !== undefined &&
+        String(ctaOverride).trim() &&
+        !copy.includes(activeCta) &&
+        copy.length + activeCta.length + 2 <= maxLen
+      ) {
+        copy = `${copy.trimEnd()}\n\n${activeCta}`;
       }
     }
 
@@ -202,11 +212,23 @@ function reconcilePlatformVariants({
       copy = `${copy.slice(0, maxLen - 3)}...`;
     }
 
+    // Z37: Carry approved core hashtags verbatim onto variants without inventing unrelated tags
+    const cleanCoreTags = Array.isArray(coreHashtags)
+      ? Array.from(new Set(coreHashtags.map((h) => String(h || '').trim()).filter(Boolean)))
+      : [];
+    const limitTags = PLATFORM_LIMITS[platform]?.maxHashtags || 5;
+    const syncedHashtags =
+      cleanCoreTags.length > 0
+        ? cleanCoreTags.slice(0, limitTags)
+        : Array.isArray(found?.hashtags)
+        ? found.hashtags.slice(0, limitTags)
+        : [];
+
     return {
       platform,
       copy,
       cta: activeCta,
-      hashtags: Array.isArray(found?.hashtags) ? found.hashtags : [],
+      hashtags: syncedHashtags,
       formatTip: found?.formatTip || '',
     };
   });
@@ -412,6 +434,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     coreCopyDraft,
     finalCoreCopy,
     keyMessages: verbatimKeyMessages,
+    coreHashtags: result.data.hashtags || [],
     ctaFallback: ctaOverride || result.data.cta,
     ctaOverride,
     previousCta,
@@ -1182,7 +1205,12 @@ export async function updateContentPlanRecord({
 
   const needsNewVersion = !['DRAFT', 'CHANGES_REQUESTED'].includes(plan.status);
   const nextVersion = needsNewVersion ? plan.version + 1 : plan.version;
-  const nextItems = Array.isArray(updates.calendarItems) ? updates.calendarItems : plan.calendarItems;
+  const incomingItems = Array.isArray(updates.calendarItems)
+    ? updates.calendarItems
+    : Array.isArray(updates.slots)
+    ? updates.slots
+    : null;
+  const nextItems = incomingItems || plan.calendarItems;
   const now = new Date();
 
   const updated = await prisma.$transaction(async (tx) => {
@@ -1200,11 +1228,11 @@ export async function updateContentPlanRecord({
       },
     });
 
-    if (Array.isArray(updates.calendarItems)) {
+    if (incomingItems) {
       await tx.contentPlanSlot.deleteMany({ where: { contentPlanId: plan.id, tenantId } });
-      if (updates.calendarItems.length > 0) {
+      if (incomingItems.length > 0) {
         await tx.contentPlanSlot.createMany({
-          data: updates.calendarItems.map((slot, idx) => ({
+          data: incomingItems.map((slot, idx) => ({
             tenantId,
             businessId: plan.businessId,
             brandId: plan.brandId,

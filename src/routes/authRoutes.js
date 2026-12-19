@@ -278,7 +278,18 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       continue;
     }
     const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
-    const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
+    const normTitle = String(n.title || '')
+      .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+      .replace(/\bundefined\b/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim()
+      .toLowerCase();
+    const dedupeKey =
+      isApprovalPrompt && approvalId
+        ? `app::${approvalId}`
+        : wfId
+        ? `wf::${n.type}::${wfId}`
+        : `${n.type}::${n.brandId || ''}::${normTitle}`;
     if (seenKeys.has(dedupeKey)) {
       deleteIds.push(n.id);
       continue;

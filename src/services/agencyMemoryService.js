@@ -523,6 +523,16 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
   const draftContent = (memory.contentItems || []).filter((c) => ['DRAFT', 'IN_REVIEW'].includes(c.status));
   const needsOnboarding = confirmedCount < 2 && memory.documents.length === 0 && !brand.description && !brand.positioning;
 
+function sanitizeLegacyUndefined(text, fallback = 'Campaign') {
+  const cleaned = String(text || '')
+    .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+    .replace(/\bundefined\b/gi, '')
+    .replace(/^\s*[-—:]+\s*/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
   // Card 1: "Needs your decision" (A6)
   let reviewCard;
   const decisionTotal = pendingApprovals.length + waitingWorkflows.length;
@@ -542,13 +552,14 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
     };
   } else if (waitingWorkflows.length > 0) {
     const w = waitingWorkflows[0];
+    const safeWfTitle = sanitizeLegacyUndefined(w.title, `${brand.name} workflow`);
     reviewCard = {
       id: 'review',
       accent: 'purple',
       icon: 'check',
       title: 'Needs your decision',
-      description: `${w.title} is paused waiting for your input.`,
-      prompt: `Help me answer the input needed for "${w.title}" on ${brand.name}.`,
+      description: `${safeWfTitle} is paused waiting for your input.`,
+      prompt: `Help me answer the input needed for "${safeWfTitle}" on ${brand.name}.`,
       workspaceHref: '/activities',
       workspaceLabel: 'Open Activities',
     };
@@ -591,7 +602,8 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
   let opportunityCard;
   const activeOrDraftCampaign = (memory.campaigns || []).find((c) => c.status !== 'CANCELLED' && c.status !== 'COMPLETED');
   if (activeOrDraftCampaign) {
-    const cleanName = trimShortText(activeOrDraftCampaign.name, 42);
+    const safeCampName = sanitizeLegacyUndefined(activeOrDraftCampaign.name, `${brand.name} Campaign`);
+    const cleanName = trimShortText(safeCampName, 42);
     const statusLabel = activeOrDraftCampaign.status.replace(/_/g, ' ').toLowerCase();
     opportunityCard = {
       id: 'opportunity',
@@ -599,7 +611,7 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
       icon: 'lightbulb',
       title: 'We recommend',
       description: `"${cleanName}" is ${statusLabel} — review or plan the next stage.`,
-      prompt: `Let's review our campaign "${activeOrDraftCampaign.name}" for ${brand.name} and plan the next creative or channel steps.`,
+      prompt: `Let's review our campaign "${safeCampName}" for ${brand.name} and plan the next creative or channel steps.`,
       workspaceHref: '/campaigns',
       workspaceLabel: 'Open Campaigns',
     };
@@ -682,16 +694,16 @@ export async function getAgencyManagerBriefing({ tenantId, brandId, userId, user
     currentWorking: currentWorkingWf
       ? {
           id: currentWorkingWf.id,
-          title: currentWorkingWf.title,
+          title: sanitizeLegacyUndefined(currentWorkingWf.title, `${brand.name} workflow`),
           status: currentWorkingWf.status,
           isPaused: Boolean(currentWorkingWf.isPaused),
         }
       : null,
     nextStep:
       pendingApprovals.length > 0
-        ? `Approve or request changes on "${pendingApprovals[0].title}"`
+        ? `Approve or request changes on "${sanitizeLegacyUndefined(pendingApprovals[0].title, `${brand.name} deliverable`)}"`
         : waitingWorkflows.length > 0
-          ? waitingWorkflows[0].nextAction || `Resolve input needed for ${waitingWorkflows[0].title}`
+          ? waitingWorkflows[0].nextAction || `Resolve input needed for ${sanitizeLegacyUndefined(waitingWorkflows[0].title, `${brand.name} workflow`)}`
           : activeOrRunningWorkflows.length > 0
             ? activeOrRunningWorkflows[0].nextAction || 'Waiting for active workflow step to finish'
             : !memory.ctx.activeStrategy
