@@ -92,7 +92,7 @@ router.post('/businesses', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req
       where: {
         tenantId: req.auth.tenantId,
         name: { equals: input.name.trim(), mode: 'insensitive' },
-        createdAt: { gte: new Date(Date.now() - 10_000) },
+        createdAt: { gte: new Date(Date.now() - 60_000) },
       },
       include: { brands: true },
       orderBy: { createdAt: 'desc' },
@@ -267,7 +267,7 @@ router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPE
         tenantId: req.auth.tenantId,
         businessId: business.id,
         name: { equals: input.name.trim(), mode: 'insensitive' },
-        createdAt: { gte: new Date(Date.now() - 10_000) },
+        createdAt: { gte: new Date(Date.now() - 60_000) },
       },
       orderBy: { createdAt: 'desc' },
     });

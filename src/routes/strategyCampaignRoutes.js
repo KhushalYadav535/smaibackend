@@ -245,6 +245,12 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
     .parse(req.body);
 
   if (input.generateWithAi) {
+    const channelsExplicitlyEmpty = Array.isArray(input.channels) && input.channels.length === 0;
+    const resolvedInputChannels = channelsExplicitlyEmpty
+      ? []
+      : Array.isArray(input.channels) && input.channels.length > 0
+        ? input.channels
+        : brand.preferredChannels || [];
     const ctx = await getBrandContextPackage({
       tenantId: req.auth.tenantId,
       businessId: brand.businessId,
@@ -269,7 +275,9 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
             audience: input.audience || '',
             offerCta: input.offerCta || '',
             optionalBudget: input.optionalBudget ?? null,
-            platforms: input.channels || brand.preferredChannels,
+            channels: resolvedInputChannels,
+            platforms: resolvedInputChannels,
+            channelsExplicitlyEmpty,
           },
         },
         {
@@ -279,7 +287,8 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
           objective: `Build initial 2-week content calendar for campaign: ${input.objective}`,
           contextPackage: {
             ...ctx,
-            platforms: input.channels || brand.preferredChannels,
+            channels: resolvedInputChannels,
+            platforms: resolvedInputChannels,
             horizonWeeks: 2,
             cadencePerWeek: 3,
             submitForApproval: false,
@@ -291,7 +300,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
           assignedCapability: 'content_creator',
           skillCode: 'platform_adaptation',
           objective: `Create launch post batch for campaign: ${input.objective}`,
-          contextPackage: { ...ctx, platforms: input.channels || brand.preferredChannels },
+          contextPackage: { ...ctx, channels: resolvedInputChannels, platforms: resolvedInputChannels },
           dependencies: ['content_strategist'],
         },
       ],
@@ -299,6 +308,10 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
       correlationId: req.correlationId,
     });
     return res.status(202).json({ workflow, message: 'Campaign planning workflow started.' });
+  }
+
+  if (Array.isArray(input.channels) && input.channels.length === 0) {
+    throw new ValidationError('Select at least one target channel (LINKEDIN, INSTAGRAM, FACEBOOK, or X).');
   }
 
   const campaign = await createCampaignRecord({
@@ -313,7 +326,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
       audience: input.audience || (brand.targetAudience || ['Core audience']).join(', '),
       coreMessage: input.coreMessage || brand.positioning || '',
       offerCta: input.offerCta || 'Learn more',
-      channels: input.channels || ['LINKEDIN', 'INSTAGRAM'],
+      channels: input.channels && input.channels.length > 0 ? input.channels : brand.preferredChannels || [],
       optionalBudget: input.optionalBudget ?? null,
       startDate: input.startDate || null,
       endDate: input.endDate || null,

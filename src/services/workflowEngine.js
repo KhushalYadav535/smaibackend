@@ -404,6 +404,58 @@ export async function runWorkflow(workflowId, correlationId = null) {
         }
       }
 
+      // Z15 / A1: Pause WAITING_FOR_USER with channel picker whenever campaign_planner has no target channels selected
+      if (task.assignedCapability === 'campaign_planner') {
+        const taskCtx = task.contextPackage || {};
+        const explicitEmpty = Boolean(taskCtx.channelsExplicitlyEmpty);
+        const hasCtxChannels =
+          (Array.isArray(taskCtx.channels) && taskCtx.channels.length > 0) ||
+          (Array.isArray(taskCtx.platforms) && taskCtx.platforms.length > 0);
+        const hasBrandChannels =
+          Array.isArray(wf.brand?.preferredChannels) && wf.brand.preferredChannels.length > 0;
+        if (explicitEmpty || (!hasCtxChannels && !hasBrandChannels)) {
+          const prompt = `Which social channels should ${wf.brand?.name || 'your brand'} target for this campaign (e.g., LinkedIn, Instagram, Facebook, X)?`;
+          await prisma.workflowTask.update({
+            where: { id: task.id },
+            data: { status: 'NEEDS_INPUT', errorMessage: 'MISSING_CHANNELS' },
+          });
+          await prisma.workflowStep.updateMany({
+            where: { workflowId: wf.id, stepNumber: task.stepOrder },
+            data: { status: 'NEEDS_INPUT' },
+          });
+          const waitingChWf = await prisma.workflow.update({
+            where: { id: wf.id },
+            data: {
+              status: 'WAITING_FOR_USER',
+              progressPct: 10,
+              currentStep: 'Waiting for client channel selection',
+              nextAction: 'Select target channels and click Confirm Channels & Resume.',
+              waitingDecision: {
+                reason: 'MISSING_CHANNELS',
+                missingFields: ['channels'],
+                nextStage: 'campaign',
+                prompt,
+              },
+            },
+            include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+          });
+          await emitActivityEvent({
+            tenantId: wf.tenantId,
+            businessId: wf.businessId,
+            brandId: wf.brandId,
+            workflowId: wf.id,
+            taskId: task.id,
+            conversationId: wf.conversationId,
+            eventType: 'WORKFLOW_WAITING_INPUT',
+            title: 'Paused before campaign planner: channels needed',
+            detail: prompt,
+            actorType: 'AGENCY_MANAGER',
+            correlationId,
+          });
+          return waitingChWf;
+        }
+      }
+
       // Check DAG dependencies (via TaskDependency rows and capability array fallback)
       const taskDeps = depLinks.filter((d) => d.taskId === task.id);
       const blockedByIdDep = taskDeps.some((d) => ['FAILED', 'CANCELLED', 'SKIPPED'].includes(statusByTaskId.get(d.dependsOnId)));

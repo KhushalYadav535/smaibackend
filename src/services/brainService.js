@@ -615,6 +615,7 @@ export async function ingestKnowledgeFile({
     orderBy: { createdAt: 'desc' },
   });
   if (existingDoc) {
+    Object.defineProperty(existingDoc, '_deduplicated', { value: true, enumerable: false });
     return existingDoc;
   }
 

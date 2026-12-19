@@ -793,7 +793,17 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     correlationId,
   });
 
-  return { contentId: item.id, version: item.currentVersion, approval };
+  return {
+    contentId: item.id,
+    version: item.currentVersion,
+    approval,
+    qualityGate: {
+      passed: qa.passed,
+      status: qa.qualityGateStatus,
+      warnings: qa.warnings || [],
+      checkId: qa.check?.id || null,
+    },
+  };
 }
 
 const normalizePlanPlatform = (val) => {

@@ -243,7 +243,10 @@ router.post(
         userId: req.auth.userId,
         correlationId: req.correlationId,
       });
-      return res.status(201).json({ document: doc });
+      return res.status(doc._deduplicated ? 200 : 201).json({
+        document: doc,
+        ...(doc._deduplicated ? { deduplicated: true } : {}),
+      });
     }
 
     if (req.body.url) {
@@ -257,7 +260,10 @@ router.post(
         userId: req.auth.userId,
         correlationId: req.correlationId,
       });
-      return res.status(201).json({ document: doc });
+      return res.status(doc._deduplicated ? 200 : 201).json({
+        document: doc,
+        ...(doc._deduplicated ? { deduplicated: true } : {}),
+      });
     }
 
     throw new ValidationError('Provide either a file upload or a reference URL.');

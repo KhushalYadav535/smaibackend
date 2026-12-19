@@ -863,7 +863,12 @@ export async function resumeWorkflowChain({
           where: { id: task.id },
           data: {
             status: 'PENDING',
-            contextPackage: { ...ctxPkg, channels: resolvedChannels },
+            contextPackage: {
+              ...ctxPkg,
+              channels: resolvedChannels,
+              platforms: resolvedChannels,
+              channelsExplicitlyEmpty: false,
+            },
           },
         });
       }

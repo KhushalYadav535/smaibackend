@@ -17,6 +17,7 @@ import { generatePerformanceInsights } from './performanceService.js';
 import { generateDraftForInteraction } from './responseService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { resolveDeliveryChannels } from './marketingDeliveryService.js';
+import { getBrandContextPackage } from './brainService.js';
 
 const StrategyOutputSchema = z.object({
   title: z.string(),
@@ -105,14 +106,16 @@ function polishStrategicObjective(rawText, brandName, mode = 'strategy', preferr
     if (/\b(?:grow|build|increase|drive)\s+(?:brand\s+)?awareness\b/i.test(coreClause)) {
       const subject = coreClause
         .replace(/^(?:(?:to\s+)?(?:grow|build|increase|drive)\s+(?:brand\s+)?awareness\s+(?:of|for|about|around)?\s*)/i, '')
+        .replace(/\b[A-Z]+\d*\s+[A-Z][a-z]+\d*\s*:\s*/g, '')
+        .replace(/:\s*(?:grow|build|increase|drive)\b[\s\S]*$/i, '')
         .trim();
       const safeBrandName = String(brandName || '').trim() || 'Brand';
-      const targetSubject =
-        subject && subject.length <= 95
-          ? subject.toLowerCase().includes(safeBrandName.toLowerCase())
-            ? subject
-            : `${safeBrandName} ${subject}`
-          : safeBrandName;
+      const cleanedSubject = subject.length > 0 && subject.length <= 72 ? subject : '';
+      const targetSubject = cleanedSubject
+        ? cleanedSubject.toLowerCase().includes(safeBrandName.toLowerCase())
+          ? cleanedSubject
+          : `${safeBrandName} ${cleanedSubject}`
+        : safeBrandName;
       return `Build sustained brand awareness and product visibility for ${targetSubject} across ${channelList}`;
     }
     if (/\b(?:qualif(?:ied)?\s+leads?|lead\s+gen|signups?|pipeline|conversions?)\b/i.test(coreClause)) {
@@ -178,9 +181,24 @@ function buildOutputEnvelope({
  */
 export async function executeSpecialistTask({ task, workflow, upstreamOutputs = [], correlationId = null }) {
   const ctx = task.contextPackage || {};
-  const brand = ctx.brand || {};
-  const business = ctx.business || {};
-  const confirmedFacts = ctx.confirmedFacts || [];
+  let brand = ctx.brand || {};
+  let business = ctx.business || {};
+  let confirmedFacts = ctx.confirmedFacts || [];
+  let hydratedActiveStrategy = ctx.activeStrategy || null;
+
+  // Z13: Hydrate full brand/business/facts/strategy whenever dispatched downstream workflows omit full contextPackage
+  if ((!brand.id || !brand.name) && workflow.brandId) {
+    const hydrated = await getBrandContextPackage({
+      tenantId: workflow.tenantId,
+      businessId: workflow.businessId,
+      brandId: workflow.brandId,
+    });
+    brand = hydrated.brand || brand;
+    business = hydrated.business || business;
+    confirmedFacts = confirmedFacts.length ? confirmedFacts : hydrated.confirmedFacts || [];
+    hydratedActiveStrategy = hydratedActiveStrategy || hydrated.activeStrategy || null;
+  }
+  const safeBrandName = String(brand.name || '').trim() || 'Brand';
 
   const agentDef = await prisma.agentDefinition.findUnique({ where: { code: task.assignedCapability } });
   const agentVersion = agentDef?.version || '1.0.0';
@@ -299,6 +317,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       .slice(0, 4)
       .map((a) => a.originalFilename || a.conceptTitle || a.visualDescription || a.altText)
       .filter(Boolean);
+    const brandGoalLine = String(brand.marketingGoal || '').trim();
+    const strategyTitleFallback =
+      cleanObjectiveText && cleanObjectiveText.length <= 88
+        ? cleanObjectiveText.toLowerCase().includes(safeBrandName.toLowerCase())
+          ? cleanObjectiveText
+          : `${safeBrandName} — ${cleanObjectiveText}`
+        : `${safeBrandName} Growth & Positioning Strategy${brand.goalTimeframe ? ` (${brand.goalTimeframe})` : ''}`;
+    const fallbackObjectives = [
+      formattedObjective,
+      ...(brandGoalLine && !formattedObjective.toLowerCase().includes(brandGoalLine.toLowerCase())
+        ? [`Achieve target goal: ${brandGoalLine}${brand.goalTimeframe ? ` (${brand.goalTimeframe})` : ''}`]
+        : ['Increase qualified audience engagement and pipeline conversion']),
+    ];
 
     const userPrompt = JSON.stringify({
       strategicGoal: formattedObjective,
@@ -329,13 +360,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       temperature: 0.3,
       maxTokens: 3200,
       offlineFallback: () => ({
-        title: objectiveTitleHint
-          ? objectiveTitleHint.toLowerCase().includes(brand.name.toLowerCase())
-            ? objectiveTitleHint
-            : `${brand.name} — ${objectiveTitleHint}`
-          : `${brand.name} Growth & Positioning Strategy`,
-        executiveSummary: `Focused digital marketing strategy for ${brand.name} to advance "${formattedObjective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
-        objectives: [formattedObjective, 'Increase qualified audience engagement and pipeline conversion'],
+        title: strategyTitleFallback || objectiveTitleHint || `${safeBrandName} Growth & Positioning Strategy`,
+        executiveSummary: `Focused digital marketing strategy for ${safeBrandName} to advance "${formattedObjective}" across ${(brand.preferredChannels || ['LINKEDIN']).join(', ')}${attachedAssetLabels.length ? `, incorporating attached creative (${attachedAssetLabels.join(', ')})` : ''}.`,
+        objectives: fallbackObjectives,
         audienceSegments: [
           {
             segment: (brand.targetAudience || ['Core ICP'])[0] || 'Primary Decision Makers',
@@ -453,7 +480,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
             {
               check: 'generation_mode',
               status: 'WARN',
-              detail: `Drafted with deterministic template fallback (${aiRes.meta?.provider || 'offline-heuristic'}).`,
+              detail: `Drafted with deterministic template fallback (${aiRes.meta?.provider || 'offline-heuristic'}${aiRes.meta?.providerErrorSummary ? `: ${aiRes.meta.providerErrorSummary}` : process.env.LLM_OFFLINE_MODE === 'true' ? ': LLM offline mode enabled' : !process.env.OPENROUTER_API_KEY ? ': OPENROUTER_API_KEY not configured' : ''}).`,
             },
           ]
         : [
@@ -526,7 +553,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   }
 
   if (task.assignedCapability === 'campaign_planner') {
-    const activeStrat = ctx.activeStrategy;
+    const activeStrat = hydratedActiveStrategy || ctx.activeStrategy;
     const activeSkill = await resolveActiveSkillInstructions({
       code: task.skillCode || 'campaign_brief_generation',
       tenantId: workflow.tenantId,
@@ -536,7 +563,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
     const weekMatch = String(task.objective || '').toLowerCase().match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
     const campaignWeeks = Math.max(3, Math.min(8, Number(weekMatch ? weekMatch[1] : 4)));
-    const polishedCampaignObjective = polishStrategicObjective(task.objective, brand.name, 'campaign');
+    const polishedCampaignObjective = polishStrategicObjective(task.objective, safeBrandName, 'campaign');
     const brandDocs = await prisma.knowledgeDocument.findMany({
       where: {
         tenantId: workflow.tenantId,
@@ -554,7 +581,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       brand,
     });
     const campaignNameFallback =
-      ctx.requestedName || trimAtWordBoundary(`${brand.name} — ${polishedCampaignObjective}`, 96);
+      ctx.requestedName || trimAtWordBoundary(`${safeBrandName} — ${polishedCampaignObjective}`, 96);
 
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
@@ -566,8 +593,8 @@ CRITICAL RULES:
 Return JSON matching: { name, objective, audience, coreMessage, offerCta, channels (["LINKEDIN"|"FACEBOOK"|"INSTAGRAM"|"X"]), contentRequirements (string[]), milestones ([{week, milestone}]), successMetrics (string[]), dependencies (string[]), assumptions (string[]), risks (string[]), rationale }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
-    const defaultAudience = (brand.targetAudience || []).join(', ') || `${brand.name} primary target customers`;
-    const defaultOffer = (brand.offersPricing || [])[0] || `Explore ${brand.name} solutions / Book a consultation`;
+    const defaultAudience = (brand.targetAudience || []).join(', ') || `${safeBrandName} primary target customers`;
+    const defaultOffer = (brand.offersPricing || [])[0] || `Explore ${safeBrandName} solutions / Book a consultation`;
 
     const buildDefaultMilestones = (weeksCount) => {
       const base = [
@@ -588,11 +615,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       return out;
     };
 
-    const explicitChannels = Array.isArray(ctx.channels) && ctx.channels.length > 0
-      ? ctx.channels
-      : Array.isArray(ctx.platforms) && ctx.platforms.length > 0
-        ? ctx.platforms
-        : brand.preferredChannels || [];
+    const explicitChannels = ctx.channelsExplicitlyEmpty
+      ? []
+      : Array.isArray(ctx.channels) && ctx.channels.length > 0
+        ? ctx.channels
+        : Array.isArray(ctx.platforms) && ctx.platforms.length > 0
+          ? ctx.platforms
+          : brand.preferredChannels || [];
     const userPrompt = JSON.stringify({
       requestedCampaignName: ctx.requestedName || '',
       campaignGoal: polishedCampaignObjective,
@@ -625,11 +654,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         coreMessage:
           verbatimKeyMessages[0] ||
           brand.positioning ||
-          `Discover how ${brand.name} solves key customer challenges.`,
+          `Discover how ${safeBrandName} solves key customer challenges.`,
         offerCta: ctx.offerCta || defaultOffer,
-        channels: (explicitChannels.length ? explicitChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
-          ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
-        ),
+        channels: ctx.channelsExplicitlyEmpty
+          ? []
+          : (explicitChannels.length ? explicitChannels : ['LINKEDIN', 'INSTAGRAM']).filter((c) =>
+              ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(c)
+            ),
         contentRequirements: ['2 Hero launch posts', '1 Carousel / visual explainer', '1 Short-form teaser script'],
         milestones: buildDefaultMilestones(campaignWeeks),
         successMetrics: ['Engagement rate', 'Qualified click-throughs', 'Lead / demo inquiries'],

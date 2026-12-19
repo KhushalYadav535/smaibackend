@@ -137,15 +137,21 @@ export async function evaluateQualityGate({
 
   // 1. Structural completeness by deliverable type
   if (objectType === 'STRATEGY') {
-    if (!String(payload.positioning || '').trim()) {
+    const pos = String(payload.positioning || '').trim();
+    if (!pos) {
       criticalIssues.push('Strategy version is missing positioning.');
+    } else if (pos.length < 10) {
+      criticalIssues.push(`Strategy positioning is too short (${pos.length} chars; minimum 10 characters).`);
     }
     if (!Array.isArray(payload.objectives) || payload.objectives.length === 0) {
       criticalIssues.push('Strategy version must include at least one marketing objective.');
     }
   } else if (objectType === 'CAMPAIGN') {
-    if (!String(payload.coreMessage || '').trim()) {
+    const msg = String(payload.coreMessage || '').trim();
+    if (!msg) {
       criticalIssues.push('Campaign brief is missing coreMessage.');
+    } else if (msg.length < 10) {
+      criticalIssues.push(`Campaign core message is too short (${msg.length} chars; minimum 10 characters).`);
     }
     if (!Array.isArray(payload.channels) || payload.channels.length === 0) {
       criticalIssues.push('Campaign brief must specify at least one target channel.');
@@ -155,8 +161,13 @@ export async function evaluateQualityGate({
       criticalIssues.push('Content calendar plan must contain scheduled calendar slots.');
     }
   } else if (objectType === 'CONTENT') {
-    if (!String(payload.coreCopy || '').trim()) {
+    const coreCopy = String(payload.coreCopy || '').trim();
+    if (!coreCopy) {
       criticalIssues.push('Content version is missing coreCopy.');
+    } else if (coreCopy.length < 15) {
+      criticalIssues.push(
+        `Content core copy is too short (${coreCopy.length} chars; minimum 15 characters required for review).`
+      );
     }
     const variants = Array.isArray(payload.platformVariants) ? payload.platformVariants : [];
     if (variants.length === 0) {
@@ -164,10 +175,13 @@ export async function evaluateQualityGate({
     }
     for (const v of variants) {
       const copy = String(v?.copy || '').trim();
+      const plat = String(v?.platform || 'UNKNOWN').toUpperCase();
       if (!copy) {
-        criticalIssues.push(`Platform variant ${v?.platform || 'UNKNOWN'} has empty copy.`);
+        criticalIssues.push(`Platform variant ${plat} has empty copy.`);
+      } else if (copy.length < 10) {
+        criticalIssues.push(`Platform variant ${plat} copy is too short (${copy.length} chars; minimum 10 characters).`);
       }
-      if (String(v?.platform || '').toUpperCase() === 'X' && copy.length > 280) {
+      if (plat === 'X' && copy.length > 280) {
         criticalIssues.push(`X platform variant exceeds 280 characters (${copy.length}).`);
       }
     }

@@ -54,7 +54,7 @@ before(async () => {
 
 after(async () => {
   for (const tid of createdTenantIds) {
-    await prisma.tenant.delete({ where: { id: tid } }).catch(() => {});
+    await prisma.tenant.delete({ where: { id: tid } }).catch(() => { });
   }
   await new Promise((resolve) => server.close(resolve));
   await prisma.$disconnect();
@@ -789,7 +789,7 @@ test('8. Workflow durability recovery, DAG dependency gating, ContentPlan & Perf
 });
 
 async function ensureWorkflowFinished(workflowId) {
-  await runWorkflow(workflowId).catch(() => {});
+  await runWorkflow(workflowId).catch(() => { });
   for (let i = 0; i < 40; i++) {
     const wf = await prisma.workflow.findUnique({ where: { id: workflowId }, select: { status: true } });
     if (!wf || ['COMPLETED', 'WAITING_FOR_USER', 'FAILED', 'CANCELLED'].includes(wf.status)) {
@@ -952,7 +952,7 @@ test('13. S1-S9 regressions: concurrent workflow claim idempotency, variant auto
     subtext: 'Reconstructed cleanly if disk resets',
     userId,
   });
-  await fs.unlink(path.join(env.storageDir, svgAsset.storageKey)).catch(() => {});
+  await fs.unlink(path.join(env.storageDir, svgAsset.storageKey)).catch(() => { });
   const recoveredSvg = await readAssetFile({ assetId: svgAsset.id, tenantId });
   assert.ok(recoveredSvg.buffer.toString('utf8').includes('<svg'));
 
@@ -4412,7 +4412,7 @@ test('31. Addendum A1: Full marketing_delivery chain (Strategy->Campaign->Plan->
     brandId: brandRejectId,
     title: 'Reject Strat',
     userId,
-    versionPayload: { positioning: 'Rej pos', objectives: ['Rej obj'], channels: ['LINKEDIN'] },
+    versionPayload: { positioning: 'Reject test positioning statement', objectives: ['Rej obj'], channels: ['LINKEDIN'] },
     submitForApproval: true,
   });
   const sChg = await createStrategyRecord({
@@ -4421,7 +4421,7 @@ test('31. Addendum A1: Full marketing_delivery chain (Strategy->Campaign->Plan->
     brandId: brandRejectId,
     title: 'Changes Strat',
     userId,
-    versionPayload: { positioning: 'Chg pos', objectives: ['Chg obj'], channels: ['LINKEDIN'] },
+    versionPayload: { positioning: 'Changes test positioning statement', objectives: ['Chg obj'], channels: ['LINKEDIN'] },
     submitForApproval: true,
   });
   const rejApp = await prisma.approval.findFirst({ where: { tenantId, objectId: sRej.id, status: 'PENDING' } });
@@ -4916,4 +4916,306 @@ test('35. Addendum A6: Home briefing card titles, truthful zero-activity greetin
   const updatedConv = convList.data.conversations.find((c) => c.id === convId);
   assert.ok(updatedConv);
   assert.ok(updatedConv.title.includes('bamboo toothbrush'), `Expected auto-title from first message, got: ${updatedConv.title}`);
+});
+
+test('36. Run 16 QA regressions: Z13 no-undefined hydration, Z14 QA gate min-length, Z15 explicit empty channels pause/resume, Z16 fallback reason & Z9/T4 strategy goals, Z18 policy persistence, Z20 Retry routing, Z21 brand dedupe, and Z23 doc dedupe', async () => {
+  const uniq = Date.now() + 3600;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run16 Tester',
+      email: `run16_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run16 Co ${uniq}`,
+      businessName: 'Run16 Biz',
+      brandName: 'TEST18 Hydration Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Give brand minimum onboarding context so gates pass
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Reusable home care refill brand focused on zero-waste kitchens.',
+      targetAudience: ['Eco-conscious families'],
+      marketingGoal: 'Generate 50 qualified test leads',
+      goalTimeframe: 'Q1 2027',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+
+  // Z13: Campaign planner with empty contextPackage (like marketingDeliveryService) hydrates brand from DB — never "undefined"
+  const z13Wf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z13 Campaign Hydration',
+      objective: 'Launch reusable refill bottle offer',
+      intent: 'CAMPAIGN',
+      status: 'READY',
+    },
+  });
+  const z13Task = await prisma.workflowTask.create({
+    data: {
+      stepOrder: 1,
+      expectedOutputSchema: 'CAMPAIGN_BRIEF',
+      tenantId,
+      workflowId: z13Wf.id,
+      assignedCapability: 'campaign_planner',
+      skillCode: 'campaign_brief_generation',
+      objective: 'Launch reusable refill bottle offer',
+      status: 'PENDING',
+      contextPackage: { channels: ['LINKEDIN'], platforms: ['LINKEDIN'] }, // intentionally omits brand/business
+    },
+  });
+  const z13Out = await executeSpecialistTask({
+    workflow: z13Wf,
+    task: z13Task,
+    tenantId,
+    businessId,
+    brandId,
+    userId,
+  });
+  const z13CampRow = await prisma.campaign.findUnique({
+    where: { id: z13Out.deliverable.campaignId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  const z13Ver = z13CampRow?.versions?.[0] || {};
+  assert.ok(z13CampRow, 'Z13 campaign must be persisted');
+  assert.equal(/undefined/i.test(String(z13CampRow.name || '')), false, `Campaign name leaked undefined: ${z13CampRow.name}`);
+  assert.equal(/undefined/i.test(String(z13Ver.audience || '')), false, `Campaign audience leaked undefined: ${z13Ver.audience}`);
+  assert.equal(/undefined/i.test(String(z13Ver.offerCta || '')), false, `Campaign offerCta leaked undefined: ${z13Ver.offerCta}`);
+  assert.ok(
+    String(z13CampRow.name || '').includes('TEST18 Hydration Brand') ||
+      String(z13Ver.coreMessage || '').includes('TEST18 Hydration Brand'),
+    `Campaign brief should hydrate real brand context, got name="${z13CampRow.name}" audience="${z13Ver.audience}"`
+  );
+
+  // Z16 / Z9 / T4: Strategy fallback reports explicit reason, clean title (no ": grow"), and includes marketingGoal in objectives
+  const z16Wf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z16 Strategy Check',
+      objective: 'TEST18 Hydration Brand Dec18: grow awareness and drive 50 qualified test leads',
+      intent: 'STRATEGY',
+      status: 'READY',
+    },
+  });
+  const z16Task = await prisma.workflowTask.create({
+    data: {
+      stepOrder: 1,
+      expectedOutputSchema: 'MARKETING_STRATEGY',
+      tenantId,
+      workflowId: z16Wf.id,
+      assignedCapability: 'marketing_strategist',
+      skillCode: 'positioning_and_messaging',
+      objective: 'TEST18 Hydration Brand Dec18: grow awareness and drive 50 qualified test leads',
+      status: 'PENDING',
+      contextPackage: await getBrandContextPackage({ tenantId, businessId, brandId }),
+    },
+  });
+  const z16Out = await executeSpecialistTask({
+    workflow: z16Wf,
+    task: z16Task,
+    tenantId,
+    businessId,
+    brandId,
+    userId,
+  });
+  const z16StratRow = await prisma.marketingStrategy.findUnique({
+    where: { id: z16Out.deliverable.strategyId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  const z16Ver = z16StratRow?.versions?.[0] || {};
+  const genModeCheck = (z16Out.quality_checks || []).find((q) => q.check === 'generation_mode');
+  assert.ok(genModeCheck, 'Strategy quality_checks must include generation_mode');
+  assert.equal(genModeCheck.status, 'WARN');
+  assert.ok(/offline|api[_ ]?key|fallback|provider/i.test(genModeCheck.detail), `Expected explicit fallback reason, got: ${genModeCheck.detail}`);
+  assert.equal(/:\s*grow\s*$/i.test(String(z16StratRow?.title || '')), false, `Strategy title truncated mid-clause: ${z16StratRow?.title}`);
+  assert.ok(
+    (z16Ver.objectives || []).some((o) => /50\s+qualified\s+test\s+leads/i.test(String(o))),
+    `Expected marketingGoal in strategy objectives, got: ${JSON.stringify(z16Ver.objectives)}`
+  );
+
+  // Z14: Short content "x" blocked by QA gate on submit (400); valid content passes and returns qualityGate
+  const shortContent = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z14 QA Gate Post',
+    objective: 'Verify minimum length QA gate',
+    platforms: ['LINKEDIN'],
+    versionPayload: {
+      coreCopy: 'x',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'x', cta: 'Try', hashtags: [] }],
+      cta: 'Try',
+    },
+    submitForApproval: false,
+    userId,
+  });
+  const z14Blocked = await api(`/content/${shortContent.id}/submit`, { method: 'POST', token });
+  assert.equal(z14Blocked.status, 400, `Expected QA gate 400 on 1-char copy, got ${z14Blocked.status}`);
+  assert.match(String(z14Blocked.data?.error?.message || z14Blocked.data?.message || ''), /too short|minimum 15/i);
+
+  const validContent = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z14 Valid QA Post',
+    objective: 'Verify valid content passes QA gate',
+    platforms: ['LINKEDIN'],
+    versionPayload: {
+      coreCopy: 'Switch your home to zero-waste refill bottles built to last five years.',
+      platformVariants: [
+        {
+          platform: 'LINKEDIN',
+          copy: 'Switch your home to zero-waste refill bottles built to last five years.',
+          cta: 'Book a demo',
+          hashtags: ['#refill'],
+        },
+      ],
+      cta: 'Book a demo',
+    },
+    submitForApproval: false,
+    userId,
+  });
+  const z14Pass = await api(`/content/${validContent.id}/submit`, { method: 'POST', token });
+  assert.equal(z14Pass.status, 200);
+  assert.equal(z14Pass.data.qualityGate?.passed, true);
+
+  // Z15: Explicit empty channels [] pauses WAITING_FOR_USER (MISSING_CHANNELS) even when brand has preferredChannels
+  const z15Create = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      objective: 'Run Q1 refill awareness campaign',
+      channels: [],
+    },
+  });
+  assert.equal(z15Create.status, 202);
+  const z15WfId = z15Create.data.workflow.id;
+  let z15Wf = await prisma.workflow.findUnique({ where: { id: z15WfId } });
+  for (let i = 0; i < 12 && z15Wf && z15Wf.status !== 'WAITING_FOR_USER' && z15Wf.status !== 'COMPLETED'; i++) {
+    await new Promise((r) => setTimeout(r, 400));
+    z15Wf = await prisma.workflow.findUnique({ where: { id: z15WfId } });
+  }
+  if (z15Wf?.status === 'READY') {
+    z15Wf = await runWorkflow(z15WfId);
+  }
+  assert.equal(z15Wf.status, 'WAITING_FOR_USER', `Expected WAITING_FOR_USER, got ${z15Wf.status}`);
+  assert.equal(z15Wf.waitingDecision?.reason, 'MISSING_CHANNELS');
+
+  const z15Resume = await api(`/activities/${z15WfId}/resume`, {
+    method: 'POST',
+    token,
+    body: { channels: ['LINKEDIN'] },
+  });
+  assert.equal(z15Resume.status, 200);
+  let z15After = await prisma.workflow.findUnique({ where: { id: z15WfId } });
+  for (let i = 0; i < 20 && z15After && ['READY', 'RUNNING', 'CREATED'].includes(z15After.status); i++) {
+    await new Promise((r) => setTimeout(r, 500));
+    z15After = await prisma.workflow.findUnique({ where: { id: z15WfId } });
+  }
+  assert.notEqual(
+    z15After?.waitingDecision?.reason,
+    'MISSING_CHANNELS',
+    'Resuming with selected channels must clear channelsExplicitlyEmpty and proceed'
+  );
+
+  // Z18: Tenant preferences persist across PATCH /tenant/preferences -> GET /tenant/retention -> GET /me
+  const prefRes = await api('/tenant/preferences', {
+    method: 'PATCH',
+    token,
+    body: { communicationCadence: 'PROACTIVE', retentionDays: 180 },
+  });
+  assert.equal(prefRes.status, 200);
+  assert.equal(prefRes.data.tenant.communicationCadence, 'PROACTIVE');
+  assert.equal(prefRes.data.tenant.retentionDays, 180);
+
+  const retRes = await api('/tenant/retention', { token });
+  assert.equal(retRes.status, 200);
+  assert.equal(retRes.data.communicationCadence, 'PROACTIVE');
+  assert.equal(retRes.data.retentionDays, 180);
+
+  const meRes = await api('/me', { token });
+  assert.equal(meRes.status, 200);
+  assert.equal(meRes.data.tenant.communicationCadence, 'PROACTIVE');
+  assert.equal(meRes.data.tenant.retentionDays, 180);
+
+  // Z20: Retry on a PUBLISH_PREP message inside a conversation that previously ran RESEARCH is NOT hijacked to RESEARCH
+  const convRes = await api('/conversations', { method: 'POST', token, body: { brandId } });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      conversationId: convId,
+      title: 'Earlier Research Job',
+      objective: 'Find packaging trends',
+      intent: 'RESEARCH',
+      status: 'COMPLETED',
+    },
+  });
+  const pubMsg = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Please publish my approved LinkedIn post now' },
+  });
+  assert.equal(pubMsg.status, 201);
+  const retryPub = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: 'Please publish my approved LinkedIn post now', regenerateReply: true },
+  });
+  assert.equal(retryPub.status, 201);
+  assert.notEqual(
+    retryPub.data.assistantMessage?.metadata?.intent,
+    'RESEARCH',
+    'Retrying a publish request must not be hijacked by an older RESEARCH workflow'
+  );
+
+  // Z21: Duplicate brand creation within 60s returns 200 with deduplicated: true
+  const b1 = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Z21 Rapid Brand' },
+  });
+  assert.equal(b1.status, 201);
+  const b2 = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Z21 Rapid Brand' },
+  });
+  assert.equal(b2.status, 200);
+  assert.equal(b2.data.deduplicated, true);
+  assert.equal(b2.data.brand.id, b1.data.brand.id);
+
+  // Z23: Re-uploading identical document returns 200 with deduplicated: true
+  const mkForm = () => {
+    const fd = new FormData();
+    fd.append('businessId', businessId);
+    fd.append('brandId', brandId);
+    fd.append('title', 'Z23 Same Doc');
+    fd.append('file', new Blob(['Exact duplicate document body for Z23 test.'], { type: 'text/plain' }), 'z23-same.txt');
+    return fd;
+  };
+  const d1 = await api('/knowledge/documents', { method: 'POST', token, body: mkForm() });
+  assert.equal(d1.status, 201);
+  const d2 = await api('/knowledge/documents', { method: 'POST', token, body: mkForm() });
+  assert.equal(d2.status, 200);
+  assert.equal(d2.data.deduplicated, true);
+  assert.equal(d2.data.document.id, d1.data.document.id);
 });

@@ -994,12 +994,17 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
   let retryResearchFindings = [];
   let retryLinkedResearchWorkflowId = null;
   if (regenerateReply) {
-    const recentResearchWf = await prisma.workflow.findFirst({
-      where: { tenantId, conversationId: conversation.id, intent: 'RESEARCH' },
-      orderBy: { createdAt: 'desc' },
-      select: { id: true, intent: true },
-    });
-    if (recentResearchWf || asksLiveWebResearch) {
+    const priorAssistantIntent = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER')?.intent || null;
+    const isRetryingResearch =
+      asksLiveWebResearch ||
+      analysis.intent === 'RESEARCH' ||
+      (priorAssistantIntent === 'RESEARCH' && analysis.intent === 'GENERAL_QUESTION');
+    if (isRetryingResearch) {
+      const recentResearchWf = await prisma.workflow.findFirst({
+        where: { tenantId, conversationId: conversation.id, intent: 'RESEARCH' },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, intent: true },
+      });
       retryLinkedResearchWorkflowId = recentResearchWf?.id || null;
       analysis = {
         ...analysis,

@@ -215,15 +215,19 @@ STRICT ANALYTICAL RULES (v2.0 Section 16):
 - Clearly separate observedFacts (strictly grounded in the numbers provided) from hypotheses (possible causes).
 - Do NOT claim causation solely from correlation.
 - Note metric definition/sample size limitations honestly.
+- Always use the explicit currentDate, periodStart, and periodEnd ISO dates when naming months/years; NEVER infer a year like 2018 from short label tokens like "Dec18".
 Return JSON: { summary, observedFacts: string[], trends: string[], hypotheses: string[], experiments: string[], recommendations: string[], limitations: string[] }.`;
 
   const userPrompt = JSON.stringify({
+    currentDate: new Date().toISOString().slice(0, 10),
     brandName: ctx.brand.name,
     totals,
     recordCount: metrics.length,
     sampleRecords: metrics.slice(0, 15).map((m) => ({
       platform: m.platform,
       label: m.label,
+      periodStart: m.periodStart ? new Date(m.periodStart).toISOString().slice(0, 10) : null,
+      periodEnd: m.periodEnd ? new Date(m.periodEnd).toISOString().slice(0, 10) : null,
       impressions: m.impressions,
       engagements: m.engagements,
       clicks: m.clicks,
