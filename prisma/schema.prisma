@@ -946,7 +946,8 @@ model MarketingStrategy {
   status           StrategyStatus @default(DRAFT)
   currentVersion   Int            @default(1)
   activeVersionId  String?
-  sourceWorkflowId String?
+  sourceWorkflowId String?        @unique
+  idempotencyKey   String?        @unique
   createdById      String?
   createdAt        DateTime       @default(now())
   updatedAt        DateTime       @updatedAt
@@ -1007,7 +1008,8 @@ model Campaign {
   name                  String
   status                CampaignStatus @default(BRIEF_DRAFT)
   currentVersion        Int            @default(1)
-  sourceWorkflowId      String?
+  sourceWorkflowId      String?        @unique
+  idempotencyKey        String?        @unique
   createdById           String?
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
@@ -1083,6 +1085,7 @@ model ContentItem {
   scheduledFor             DateTime?
   sourceWorkflowId         String?
   sourceConversationId     String?
+  idempotencyKey           String?       @unique
   createdById              String?
   createdAt                DateTime      @default(now())
   updatedAt                DateTime      @updatedAt
@@ -1097,6 +1100,7 @@ model ContentItem {
   assets      CreativeAsset[]
   postRecords ContentPostRecord[]
 
+  @@unique([contentPlanId, slotId])
   @@index([tenantId, businessId, brandId])
   @@index([campaignId])
   @@index([contentPlanId])
@@ -1680,6 +1684,7 @@ model ContentPlan {
   status                String     @default("DRAFT")
   version               Int        @default(1)
   sourceWorkflowId      String?
+  idempotencyKey        String?    @unique
   createdById           String?
   createdAt             DateTime   @default(now())
   updatedAt             DateTime   @updatedAt

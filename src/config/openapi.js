@@ -156,7 +156,9 @@ export const openApiDocument = {
       get: { summary: 'List social interactions for brand' },
       post: { summary: 'Import social interaction and draft reply' },
     },
-    '/performance/imports': { post: { summary: 'Import manual or CSV performance metrics' } },
+    '/performance/imports': { post: { summary: 'Import manual or CSV performance metrics (CONNECTED_API deferred until OAuth token refresh & connected analytics scopes are approved)' } },
+    '/approvals/batch-decision': { post: { summary: 'Batch approve, reject, request changes, or dismiss (withdraw) pending approvals with per-item results' } },
+    '/internal/scheduler/tick': { post: { summary: 'External cron trigger requiring explicit SCHEDULER_SECRET header (no JWT_SECRET fallback)' } },
     '/brands/{brandId}/performance': { get: { summary: 'List metrics, imports, and analyst insights' } },
     '/brands/{brandId}/performance/insights': { post: { summary: 'Generate Performance Analyst insights' } },
     '/ad-simulations': {

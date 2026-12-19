@@ -11,6 +11,7 @@ export async function createStrategyRecord({
   brandId,
   title,
   sourceWorkflowId = null,
+  idempotencyKey = null,
   sourceLinks = [],
   origin = 'AGENCY_GENERATED',
   userId = null,
@@ -18,8 +19,25 @@ export async function createStrategyRecord({
   submitForApproval = false,
   correlationId = null,
 }) {
+  // Z52: Idempotent guard so re-running/resuming a workflow stage never creates duplicate strategies
+  const resolvedIdemKey = idempotencyKey || (sourceWorkflowId ? `wf_strategy:${sourceWorkflowId}` : null);
+  if (resolvedIdemKey || sourceWorkflowId) {
+    const existing = await prisma.marketingStrategy.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
+          ...(sourceWorkflowId ? [{ sourceWorkflowId }] : []),
+        ],
+      },
+      include: { versions: { orderBy: { version: 'desc' } } },
+    });
+    if (existing) return existing;
+  }
+
+  let qaRes;
   if (submitForApproval) {
-    await enforceQualityGateBeforeApproval({
+    qaRes = await enforceQualityGateBeforeApproval({
       tenantId,
       brandId,
       businessId,
@@ -28,17 +46,21 @@ export async function createStrategyRecord({
       objectVersion: 1,
       payload: { title, ...versionPayload },
     });
+  } else {
+    try {
+      qaRes = await evaluateQualityGate({
+        tenantId,
+        brandId,
+        businessId,
+        objectType: 'STRATEGY',
+        objectId: `draft_${Date.now()}`,
+        objectVersion: 1,
+        payload: { title, ...versionPayload },
+      });
+    } catch {
+      qaRes = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+    }
   }
-
-  const qaRes = await evaluateQualityGate({
-    tenantId,
-    brandId,
-    businessId,
-    objectType: 'STRATEGY',
-    objectId: `draft_${Date.now()}`,
-    objectVersion: 1,
-    payload: { title, ...versionPayload },
-  }).catch(() => ({ passed: true, qualityGateStatus: 'PASSED' }));
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
 
@@ -54,6 +76,7 @@ export async function createStrategyRecord({
         status: initialStatus,
         currentVersion: 1,
         sourceWorkflowId,
+        idempotencyKey: resolvedIdemKey,
         createdById: userId,
       },
     });
@@ -194,6 +217,21 @@ export async function updateStrategyRecord({
     ],
   };
 
+  let editQa;
+  try {
+    editQa = await evaluateQualityGate({
+      tenantId,
+      brandId: strategy.brandId,
+      businessId: strategy.businessId,
+      objectType: 'STRATEGY',
+      objectId: strategy.id,
+      objectVersion: targetVersion,
+      payload: { title: title ?? strategy.title, ...mergedData },
+    });
+  } catch {
+    editQa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+  }
+
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
       await tx.strategyVersion.create({
@@ -202,6 +240,7 @@ export async function updateStrategyRecord({
           strategyId: strategy.id,
           version: targetVersion,
           ...mergedData,
+          qualityGateStatus: editQa.qualityGateStatus,
           status: 'DRAFT',
           createdById: userId,
         },
@@ -209,7 +248,7 @@ export async function updateStrategyRecord({
     } else if (latest) {
       await tx.strategyVersion.update({
         where: { id: latest.id },
-        data: { ...mergedData, status: 'DRAFT' },
+        data: { ...mergedData, qualityGateStatus: editQa.qualityGateStatus, status: 'DRAFT' },
       });
     }
 

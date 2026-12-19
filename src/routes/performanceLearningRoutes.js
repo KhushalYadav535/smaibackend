@@ -121,10 +121,10 @@ router.post('/performance/imports', requireRole('OWNER', 'ADMIN', 'OPERATOR'), a
   const input = z
     .object({
       brandId: z.string().uuid(),
-      sourceType: z.enum(['MANUAL', 'CSV', 'CONNECTED_API']).default('MANUAL'),
+      sourceType: z.enum(['MANUAL', 'CSV']).default('MANUAL'),
       filename: z.string().optional(),
-      periodStart: z.string(),
-      periodEnd: z.string(),
+      periodStart: z.string().nullable().optional(),
+      periodEnd: z.string().nullable().optional(),
       currency: z.string().default('USD'),
       rows: z.array(z.record(z.any())).optional(),
       csvText: z.string().optional(),

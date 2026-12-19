@@ -178,19 +178,29 @@ async function resolveRootWorkflowRef(tx, approval) {
 function buildNextStageTasks({ nextStage, approval, sourceObject, channels, brandName }) {
   if (nextStage === 'campaign') {
     const strategyVersion = approval.objectVersion;
-    const strategyTitle = sourceObject?.title || approval.title || 'Approved Marketing Strategy';
+    const rawStratTitle = String(sourceObject?.title || approval.title || 'Marketing Strategy')
+      .replace(/^Strategy:\s*/i, '')
+      .replace(/\bundefined\b/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    const cleanStratTitle = rawStratTitle || `${brandName} Strategy`;
+    const cutTitle =
+      cleanStratTitle.length <= 64
+        ? cleanStratTitle
+        : cleanStratTitle.slice(0, 64).replace(/\s+\S*$/, '').replace(/[\s—–:,;/-]+$/, '').trim() || cleanStratTitle.slice(0, 64);
     return {
       intent: 'CAMPAIGN_PLAN',
-      title: `Campaign Plan: ${strategyTitle.slice(0, 64)}`,
-      objective: `Create structured Campaign Plan & Brief for ${brandName} based on approved Strategy v${strategyVersion} ("${strategyTitle}") across channels: ${channels.join(', ')}.`,
+      title: `Campaign Plan: ${cutTitle}`,
+      objective: `Create structured Campaign Plan & Brief for ${brandName} based on approved Strategy v${strategyVersion} ("${cleanStratTitle}") across channels: ${channels.join(', ')}.`,
       taskDefinitions: [
         {
           assignedCapability: 'campaign_planner',
           skillCode: 'campaign_planning_brief',
           weight: 100,
-          objective: `Develop campaign brief, milestones, and messaging anchored to approved Strategy v${strategyVersion} (${strategyTitle}) for channels ${channels.join(', ')}.`,
+          objective: `Develop campaign brief, milestones, and messaging anchored to approved Strategy v${strategyVersion} (${cleanStratTitle}) for channels ${channels.join(', ')}.`,
           contextPackage: {
             strategyId: approval.objectId,
+            strategyTitle: cleanStratTitle,
             sourceStrategyVersion: strategyVersion,
             channels,
             workflowStage: 'campaign',
@@ -369,38 +379,50 @@ export async function enqueueNextStageInTransaction({
       ? 'Chain paused — waiting for resume'
       : stageSpec.taskDefinitions[0]?.objective || 'Queued';
 
-  const wf = await tx.workflow.create({
-    data: {
-      tenantId: approval.tenantId,
-      businessId: approval.businessId,
-      brandId: approval.brandId,
-      conversationId: rootRef.conversationId,
-      title: stageSpec.title,
-      objective: stageSpec.objective,
-      intent: stageSpec.intent,
-      status: initialStatus,
-      progressPct: 0,
-      currentStep,
-      nextAction: missingChannels
-        ? 'Select channels to resume workflow'
-        : isPausedChain
-          ? 'Resume chain in Agency Activities'
-          : `Running ${nextStage} step`,
-      workflowDefinitionCode: MARKETING_DELIVERY_WORKFLOW_SPEC.code,
-      workflowDefinitionVersion: MARKETING_DELIVERY_WORKFLOW_SPEC.version,
-      workflowStage: nextStage,
-      parentWorkflowId: rootRef.parentWorkflowId,
-      rootObjectType: rootRef.rootObjectType,
-      rootObjectId: rootRef.rootObjectId,
-      isPaused: isPausedChain,
-      pausedAt: isPausedChain ? new Date() : null,
-      pauseReason: isPausedChain ? pausedRoot?.pauseReason || 'Workflow chain paused by user.' : null,
-      waitingDecision,
-      correlationId,
-      idempotencyKey,
-      createdById: actorId,
-    },
-  });
+  let wf;
+  try {
+    wf = await tx.workflow.create({
+      data: {
+        tenantId: approval.tenantId,
+        businessId: approval.businessId,
+        brandId: approval.brandId,
+        conversationId: rootRef.conversationId,
+        title: stageSpec.title,
+        objective: stageSpec.objective,
+        intent: stageSpec.intent,
+        status: initialStatus,
+        progressPct: 0,
+        currentStep,
+        nextAction: missingChannels
+          ? 'Select channels to resume workflow'
+          : isPausedChain
+            ? 'Resume chain in Agency Activities'
+            : `Running ${nextStage} step`,
+        workflowDefinitionCode: MARKETING_DELIVERY_WORKFLOW_SPEC.code,
+        workflowDefinitionVersion: MARKETING_DELIVERY_WORKFLOW_SPEC.version,
+        workflowStage: nextStage,
+        parentWorkflowId: rootRef.parentWorkflowId,
+        rootObjectType: rootRef.rootObjectType,
+        rootObjectId: rootRef.rootObjectId,
+        isPaused: isPausedChain,
+        pausedAt: isPausedChain ? new Date() : null,
+        pauseReason: isPausedChain ? pausedRoot?.pauseReason || 'Workflow chain paused by user.' : null,
+        waitingDecision,
+        correlationId,
+        idempotencyKey,
+        createdById: actorId,
+      },
+    });
+  } catch (err) {
+    if (err?.code === 'P2002') {
+      const winner = await tx.workflow.findUnique({
+        where: { idempotencyKey },
+        include: { tasks: { orderBy: { stepOrder: 'asc' } } },
+      });
+      if (winner) return { workflow: winner, created: false, idempotentReplay: true };
+    }
+    throw err;
+  }
 
   const taskRecords = [];
   for (let i = 0; i < stageSpec.taskDefinitions.length; i++) {

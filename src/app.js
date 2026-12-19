@@ -79,12 +79,12 @@ export function createApp() {
   app.use('/api/v1/auth', authLimiter);
   app.use('/api/v1', apiLimiter);
 
-  // FR-SC-9: External Cron Scheduler Endpoint protected by shared secret header
+  // FR-SC-9: External Cron Scheduler Endpoint protected strictly by SCHEDULER_SECRET (no JWT_SECRET fallback)
   app.post('/api/v1/internal/scheduler/tick', async (req, res) => {
-    const expected = process.env.SCHEDULER_SECRET || process.env.JWT_SECRET || '';
-    const provided = String(req.headers['x-scheduler-secret'] || '');
+    const expected = String(process.env.SCHEDULER_SECRET || '').trim();
+    const provided = String(req.headers['x-scheduler-secret'] || '').trim();
     if (!expected || provided !== expected) {
-      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid scheduler secret.' } });
+      return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'Invalid or missing scheduler secret.' } });
     }
     const [{ runAllScheduledChecks }, { runWorkflow }] = await Promise.all([
       import('./services/schedulerService.js'),

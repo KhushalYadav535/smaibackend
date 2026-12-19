@@ -1,4 +1,4 @@
-import { env } from './config/env.js';
+import { env, validateProductionSecurityEnv } from './config/env.js';
 import { prisma } from './config/db.js';
 import { createApp } from './app.js';
 import {
@@ -8,6 +8,11 @@ import {
   stopDurableWorkflowWorker,
 } from './services/workflowEngine.js';
 import { startSchedulerWorker, stopSchedulerWorker } from './services/schedulerService.js';
+
+// §2.6: Enforce production security env validation at boot (JWT_SECRET + META_TOKEN_ENCRYPTION_KEY)
+if (env.nodeEnv === 'production') {
+  validateProductionSecurityEnv(env);
+}
 
 const app = createApp();
 

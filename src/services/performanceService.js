@@ -77,10 +77,13 @@ export async function importPerformanceMetrics({
     throw new ValidationError('At least one metric row is required.');
   }
 
-  const start = new Date(periodStart);
-  const end = new Date(periodEnd);
-  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-    throw new ValidationError('Valid periodStart and periodEnd dates are required.');
+  const hasExplicitDates =
+    Boolean(periodStart && periodEnd) &&
+    !(String(periodStart).startsWith('no-date') || String(periodEnd).startsWith('no-date'));
+  const start = hasExplicitDates ? new Date(periodStart) : new Date(0);
+  const end = hasExplicitDates ? new Date(periodEnd) : new Date(0);
+  if (hasExplicitDates && (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()))) {
+    throw new ValidationError('Valid periodStart and periodEnd dates are required when specifying a date range.');
   }
 
   const validPlatforms = ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'];
@@ -132,7 +135,10 @@ export async function importPerformanceMetrics({
           spend: toOptionalFloat(r.spend),
           currency: r.currency || currency,
           ...derived,
-          rawMetrics: r,
+          rawMetrics: {
+            ...r,
+            _hasExplicitDateRange: Boolean((r.periodStart && r.periodEnd) || hasExplicitDates),
+          },
         },
       });
       createdMetrics.push(m);
@@ -208,6 +214,18 @@ export async function generatePerformanceInsights({ tenantId, businessId, brandI
     { impressions: 0, reach: 0, engagements: 0, clicks: 0, leads: 0, spend: 0 }
   );
 
+  const isMetricMissingDates = (m) => {
+    const raw = m?.rawMetrics && typeof m.rawMetrics === 'object' ? m.rawMetrics : {};
+    if (raw._hasExplicitDateRange === false) return true;
+    const ps = m?.periodStart ? new Date(m.periodStart).getTime() : 0;
+    const pe = m?.periodEnd ? new Date(m.periodEnd).getTime() : 0;
+    return !ps || !pe || ps <= 86400000 || pe <= 86400000;
+  };
+  const anyDated = metrics.some((m) => !isMetricMissingDates(m));
+  const dateRangeNote = anyDated
+    ? 'Use ONLY the explicit periodStart and periodEnd dates present on dated rows; mark undated rows as having no date range.'
+    : 'no date range on imported metrics';
+
   const systemPrompt = `You are the Performance Analyst specialist agent.
 ${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
 Analyze the brand's imported marketing metrics.
@@ -215,28 +233,38 @@ STRICT ANALYTICAL RULES (v2.0 Section 16):
 - Clearly separate observedFacts (strictly grounded in the numbers provided) from hypotheses (possible causes).
 - Do NOT claim causation solely from correlation.
 - Note metric definition/sample size limitations honestly.
-- Always use the explicit currentDate, periodStart, and periodEnd ISO dates when naming months/years; NEVER infer a year like 2018 from short label tokens like "Dec18".
+- Always use the EXACT full brandName verbatim — NEVER truncate or shorten it.
+- ${anyDated
+    ? 'Always use the explicit periodStart and periodEnd ISO dates present on rows when naming dates; NEVER infer a year like 2018 from short label tokens like "Dec18".'
+    : 'CRITICAL (Z48): These imported metrics have NO date range. State "no date range on imported metrics" verbatim — NEVER invent or fabricate a 30-day window or reporting dates from currentDate.'}
 Return JSON: { summary, observedFacts: string[], trends: string[], hypotheses: string[], experiments: string[], recommendations: string[], limitations: string[] }.`;
 
   const userPrompt = JSON.stringify({
-    currentDate: new Date().toISOString().slice(0, 10),
     brandName: ctx.brand.name,
+    dateRangeNote,
     totals,
     recordCount: metrics.length,
-    sampleRecords: metrics.slice(0, 15).map((m) => ({
-      platform: m.platform,
-      label: m.label,
-      periodStart: m.periodStart ? new Date(m.periodStart).toISOString().slice(0, 10) : null,
-      periodEnd: m.periodEnd ? new Date(m.periodEnd).toISOString().slice(0, 10) : null,
-      impressions: m.impressions,
-      engagements: m.engagements,
-      clicks: m.clicks,
-      leads: m.leads,
-      spend: m.spend,
-      ctr: m.derivedCtr,
-      cpc: m.derivedCpc,
-      cpl: m.derivedCpl,
-    })),
+    sampleRecords: metrics.slice(0, 15).map((m) => {
+      const undated = isMetricMissingDates(m);
+      return {
+        platform: m.platform,
+        label: m.label,
+        ...(undated
+          ? { periodStart: null, periodEnd: null }
+          : {
+              periodStart: new Date(m.periodStart).toISOString().slice(0, 10),
+              periodEnd: new Date(m.periodEnd).toISOString().slice(0, 10),
+            }),
+        impressions: m.impressions,
+        engagements: m.engagements,
+        clicks: m.clicks,
+        leads: m.leads,
+        spend: m.spend,
+        ctr: m.derivedCtr,
+        cpc: m.derivedCpc,
+        cpl: m.derivedCpl,
+      };
+    }),
   });
 
   const result = await generateStructured({
@@ -248,21 +276,35 @@ Return JSON: { summary, observedFacts: string[], trends: string[], hypotheses: s
     offlineFallback: () => {
       const avgCtr = totals.impressions > 0 ? ((totals.clicks / totals.impressions) * 100).toFixed(2) : 'N/A';
       return {
-        summary: `Analyzed ${metrics.length} imported metric records for ${ctx.brand.name} totaling ${totals.impressions.toLocaleString()} impressions, ${totals.clicks.toLocaleString()} clicks, and ${totals.leads.toLocaleString()} leads.`,
+        summary: `Analyzed ${metrics.length} imported metric records for ${ctx.brand.name} (${anyDated ? 'dated metrics' : 'no date range on imported metrics'}) totaling ${totals.impressions.toLocaleString()} impressions, ${totals.clicks.toLocaleString()} clicks, and ${totals.leads.toLocaleString()} leads.`,
         observedFacts: [
           `Total recorded impressions: ${totals.impressions.toLocaleString()}; total clicks: ${totals.clicks.toLocaleString()} (aggregate CTR: ${avgCtr}%).`,
           `Total recorded engagements: ${totals.engagements.toLocaleString()}; total leads: ${totals.leads.toLocaleString()}.`,
+          ...(anyDated ? [] : ['Date range: no date range on imported metrics.']),
         ],
-        trends: [`${metrics[0].platform} contributed the most recent period activity (${metrics[0].label}).`],
+        trends: [`${metrics[0].platform} contributed the recorded activity (${metrics[0].label}).`],
         hypotheses: ['Higher CTR entries may reflect stronger opening hooks or tighter audience-channel alignment (correlation only; requires A/B validation).'],
         experiments: ['Test two distinct opening hooks on your primary platform while holding creative format constant for 14 days.'],
         recommendations: ['Double down on top-engaging content pillars while refreshing underperforming CTAs.'],
         limitations: [
-          `Analysis covers ${metrics.length} manually imported/connected records; attribution windows and organic vs paid splits may differ across platforms.`,
+          `Analysis covers ${metrics.length} manually imported records${anyDated ? '' : ' (no date range on imported metrics)'}; attribution windows and organic vs paid splits may differ across platforms.`,
         ],
       };
     },
   });
+
+  if (!anyDated) {
+    const joined = JSON.stringify(result.data).toLowerCase();
+    if (!joined.includes('no date range')) {
+      result.data.limitations = [
+        'Date range limitation: no date range on imported metrics.',
+        ...(Array.isArray(result.data.limitations) ? result.data.limitations : []),
+      ];
+      if (!String(result.data.summary || '').toLowerCase().includes('no date range')) {
+        result.data.summary = `${result.data.summary} (no date range on imported metrics).`;
+      }
+    }
+  }
 
   const insight = await prisma.performanceInsight.create({
     data: {

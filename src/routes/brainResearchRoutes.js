@@ -19,6 +19,7 @@ import {
   getOrCreateResearchPermission,
   updateResearchPermission,
 } from '../services/researchService.js';
+import { computeBrandReadiness } from '../services/onboardingGateService.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 
 const router = Router();
@@ -96,7 +97,11 @@ router.post('/brain/facts', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (re
     correlationId: req.correlationId,
   });
 
-  res.status(201).json(result);
+  const readiness = input.brandId
+    ? await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: input.brandId }).catch(() => null)
+    : null;
+
+  res.status(201).json({ ...result, readiness });
 });
 
 router.patch('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -148,7 +153,11 @@ router.patch('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), 
     include: { versions: { orderBy: { version: 'desc' } } },
   });
 
-  res.json({ fact: updated });
+  const readiness = updated.brandId
+    ? await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: updated.brandId }).catch(() => null)
+    : null;
+
+  res.json({ fact: updated, readiness });
 });
 
 router.delete('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -163,7 +172,10 @@ router.delete('/brain/facts/:factId', requireRole('OWNER', 'ADMIN', 'OPERATOR'),
     brandId: fact.brandId,
   });
   await prisma.brainFact.delete({ where: { id: fact.id } });
-  res.json({ deleted: true });
+  const readiness = fact.brandId
+    ? await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: fact.brandId }).catch(() => null)
+    : null;
+  res.json({ deleted: true, readiness });
 });
 
 router.get('/brain/facts/:factId/versions', async (req, res) => {
@@ -336,7 +348,12 @@ router.post('/knowledge/documents/:documentId/confirm-extraction', requireRole('
     correlationId: req.correlationId,
   });
 
-  res.json(result);
+  const targetBrandId = result?.document?.brandId || req.body?.brandId || null;
+  const readiness = targetBrandId
+    ? await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: targetBrandId }).catch(() => null)
+    : null;
+
+  res.json({ ...result, readiness });
 });
 
 router.post(
@@ -395,7 +412,11 @@ router.post('/brain/adopt-artifact', requireRole('OWNER', 'ADMIN', 'OPERATOR', '
     correlationId: req.correlationId,
   });
 
-  res.status(201).json({ fact });
+  const readiness = fact.brandId
+    ? await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: fact.brandId }).catch(() => null)
+    : null;
+
+  res.status(201).json({ fact, readiness });
 });
 
 router.post('/brain/confirm-pending', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
@@ -431,7 +452,8 @@ router.post('/brain/confirm-pending', requireRole('OWNER', 'ADMIN', 'OPERATOR', 
   const confirmed = ids.length
     ? await prisma.brainFact.findMany({ where: { id: { in: ids }, tenantId: req.auth.tenantId } })
     : [];
-  res.json({ confirmedCount: confirmed.length, facts: confirmed });
+  const readiness = await computeBrandReadiness({ tenantId: req.auth.tenantId, brandId: brand.id }).catch(() => null);
+  res.json({ confirmedCount: confirmed.length, facts: confirmed, readiness });
 });
 
 router.get('/brands/:brandId/research-permissions', async (req, res) => {

@@ -30,10 +30,12 @@ router.get('/conversations', async (req, res) => {
   if (brandId) {
     await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
   }
+  const normalizedStatus = status ? String(status).toUpperCase().trim() : 'ACTIVE';
+  const effectiveStatus = ['ACTIVE', 'ARCHIVED'].includes(normalizedStatus) ? normalizedStatus : 'ACTIVE';
   const conversations = await prisma.conversation.findMany({
     where: {
       tenantId: req.auth.tenantId,
-      status: status ? String(status) : 'ACTIVE',
+      status: effectiveStatus,
       ...(brandId ? { brandId: String(brandId) } : {}),
     },
     include: {

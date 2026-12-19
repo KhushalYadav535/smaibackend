@@ -4874,14 +4874,29 @@ test('34. Addendum A4: Proactive scheduler checks, ScheduledJobRun + reasonWhySe
   assert.equal(quietPref.status, 200);
 
   const countBeforeQuiet = (await api('/notifications', { token })).data.notifications.length;
-  const cronSecret = process.env.SCHEDULER_SECRET || process.env.JWT_SECRET || env.jwtSecret;
-  const tickRes = await api('/internal/scheduler/tick', {
-    method: 'POST',
-    body: { tenantId, respectQuietHours: true },
-    headers: { 'x-scheduler-secret': cronSecret },
-  });
-  assert.equal(tickRes.status, 200);
-  assert.ok(tickRes.data.perTenantRuns[0].runs.every((r) => r.status === 'SKIPPED_QUIET_HOURS'));
+  const prevSchedulerSecret = process.env.SCHEDULER_SECRET;
+  const cronSecret = prevSchedulerSecret || 'test-scheduler-secret-34';
+  process.env.SCHEDULER_SECRET = cronSecret;
+  try {
+    // §2.6: JWT_SECRET must NEVER be accepted as scheduler secret
+    const jwtAsCron = await api('/internal/scheduler/tick', {
+      method: 'POST',
+      body: { tenantId, respectQuietHours: true },
+      headers: { 'x-scheduler-secret': env.jwtSecret },
+    });
+    assert.equal(jwtAsCron.status, 401);
+
+    const tickRes = await api('/internal/scheduler/tick', {
+      method: 'POST',
+      body: { tenantId, respectQuietHours: true },
+      headers: { 'x-scheduler-secret': cronSecret },
+    });
+    assert.equal(tickRes.status, 200);
+    assert.ok(tickRes.data.perTenantRuns[0].runs.every((r) => r.status === 'SKIPPED_QUIET_HOURS'));
+  } finally {
+    if (prevSchedulerSecret === undefined) delete process.env.SCHEDULER_SECRET;
+    else process.env.SCHEDULER_SECRET = prevSchedulerSecret;
+  }
   const countAfterQuiet = (await api('/notifications', { token })).data.notifications.length;
   assert.equal(countAfterQuiet, countBeforeQuiet, 'Quiet hours must suppress all proactive notifications');
 });
@@ -5697,4 +5712,464 @@ test('38. Run 18 QA regressions: Z33 briefing & notification undefined sanitizat
       `Variant ${v.platform} kept unentered hashtag: ${JSON.stringify(v.hashtags)}`
     );
   }
+});
+
+test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPARATION, Z42 archive persist, Z43 batch approve, Z45 audit role, Z48 undated analyst, Z50 redraft stability, Z52 idempotency, Z39 readiness, §2.6 security/rubric', async () => {
+  const { enforceQualityGateBeforeApproval } = await import('../src/services/qualityGateService.js');
+  const { validateProductionSecurityEnv } = await import('../src/config/env.js');
+  const { deterministicRubricScore } = await import('../src/services/learningService.js');
+  const { generateDraftForInteraction } = await import('../src/services/responseService.js');
+  const { createStrategyRecord } = await import('../src/services/strategyService.js');
+  const { createCampaignRecord } = await import('../src/services/campaignService.js');
+  const { createContentPlanWithAI, createContentRecord } = await import('../src/services/contentService.js');
+
+  const uniq = Date.now() + 3900;
+  const fullBrandName = `Run19 Full Unabbreviated Refill Brand ${uniq}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run19 QA Owner',
+      email: `run19_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run19 WS ${uniq}`,
+      businessName: `Run19 Biz ${uniq}`,
+      brandName: fullBrandName,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Reusable stainless steel refill bottles for everyday kitchens.',
+      positioning: 'Durable stainless steel refill bottles built to eliminate single-use plastic.',
+      targetAudience: ['Eco-conscious families'],
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+
+  // Z39: Saving an OBJECTIVE fact returns updated readiness with marketingGoalAndTimeframe cleared from nextQuestions
+  const objFact = await api('/brain/facts', {
+    method: 'POST',
+    token,
+    body: {
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'OBJECTIVE',
+      key: 'primary_goal',
+      title: 'Primary Marketing Goal',
+      value: 'Generate 500 qualified leads over the next 90 days.',
+    },
+  });
+  assert.equal(objFact.status, 201);
+  assert.ok(objFact.data.readiness, 'Expected readiness payload from POST /brain/facts');
+  assert.equal(objFact.data.readiness.gates.strategy.missing.some((m) => m.key === 'marketingGoalAndTimeframe'), false);
+  assert.equal(
+    (objFact.data.readiness.nextQuestions || []).some((q) => /primary marketing goal/i.test(q)),
+    false
+  );
+
+  // Z40: Long gibberish + prohibited claims ("guaranteed cure", "100% miracle") blocked on STRATEGY, CAMPAIGN, CONTENT
+  const junkClaim = 'asdf qwer zxcv guaranteed cure 100% miracle';
+  const badStrat = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: {
+      title: 'Junk Strategy',
+      executiveSummary: junkClaim,
+      positioning: junkClaim,
+      objectives: [junkClaim],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(badStrat.status, 400);
+  assert.match(badStrat.data.error.message, /gibberish|keyboard-mash|guaranteed cure|100% miracle/i);
+
+  const badCamp = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Junk Campaign',
+      objective: junkClaim,
+      coreMessage: junkClaim,
+      offerCta: 'Buy now',
+      channels: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(badCamp.status, 400);
+  assert.match(badCamp.data.error.message, /gibberish|keyboard-mash|guaranteed cure|100% miracle/i);
+
+  const badContent = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Junk Post',
+      coreCopy: junkClaim,
+      cta: 'Learn more today',
+      platforms: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(badContent.status, 400);
+  assert.match(badContent.data.error.message, /gibberish|keyboard-mash|guaranteed cure|100% miracle/i);
+
+  // Z40 fail-closed: invalid tenantId/object causing verifier failure must block submission
+  await assert.rejects(
+    () =>
+      enforceQualityGateBeforeApproval({
+        tenantId: 'not-a-valid-uuid',
+        brandId,
+        businessId,
+        objectType: 'CONTENT',
+        objectId: 'fail-closed-test',
+        objectVersion: 1,
+        payload: { coreCopy: 'Valid normal marketing sentence for fail-closed verification.', cta: 'Visit site', platformVariants: [{ platform: 'LINKEDIN', copy: 'Valid normal marketing sentence for fail-closed verification.' }] },
+      }),
+    /fail-closed|Quality verification/i
+  );
+
+  // Z41: Cancel Campaign from IN_PREPARATION transitions cleanly to CANCELLED
+  const goodCamp = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run19 Clean Launch Campaign',
+      objective: 'Drive awareness and qualified waitlist signups for our stainless steel refill starter kit.',
+      coreMessage: 'Reusable stainless steel bottles built for daily kitchen refills and zero waste.',
+      offerCta: 'Join the waitlist today',
+      channels: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(goodCamp.status, 201);
+  const campApps = await api(`/approvals?brandId=${brandId}&status=PENDING`, { token });
+  const campAppId = campApps.data.approvals.find((a) => a.objectId === goodCamp.data.campaign.id)?.id;
+  assert.ok(campAppId);
+  const appCampRes = await api(`/approvals/${campAppId}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approved for Z41 test' },
+  });
+  assert.equal(appCampRes.status, 200);
+  const inPrep = await api(`/campaigns/${goodCamp.data.campaign.id}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'IN_PREPARATION' },
+  });
+  assert.equal(inPrep.status, 200);
+  assert.equal(inPrep.data.campaign.status, 'IN_PREPARATION');
+  const cancelledCamp = await api(`/campaigns/${goodCamp.data.campaign.id}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'CANCELLED' },
+  });
+  assert.equal(cancelledCamp.status, 200);
+  assert.equal(cancelledCamp.data.campaign.status, 'CANCELLED');
+
+  // Z42: Thread Archive persists server-side, Archived tab lists it, Restore returns it to Active
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Z42 Archive Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  const archPatch = await api(`/conversations/${convId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'ARCHIVED' },
+  });
+  assert.equal(archPatch.status, 200);
+  assert.equal(archPatch.data.conversation.status, 'ARCHIVED');
+  const archList = await api(`/conversations?brandId=${brandId}&status=ARCHIVED`, { token });
+  assert.ok(archList.data.conversations.some((c) => c.id === convId), 'Archived thread must appear in ARCHIVED list');
+  const activeList = await api(`/conversations?brandId=${brandId}&status=ACTIVE`, { token });
+  assert.equal(activeList.data.conversations.some((c) => c.id === convId), false);
+  const restorePatch = await api(`/conversations/${convId}`, {
+    method: 'PATCH',
+    token,
+    body: { status: 'ACTIVE' },
+  });
+  assert.equal(restorePatch.status, 200);
+  assert.equal(restorePatch.data.conversation.status, 'ACTIVE');
+
+  // Z43: Batch approve endpoint returns per-item results
+  const c1 = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Batch Post One',
+      coreCopy: 'Reusable stainless steel bottles keep drinks cold and eliminate single-use waste daily.',
+      cta: 'Explore starter kit',
+      platforms: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  const c2 = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Batch Post Two',
+      coreCopy: 'Make switching to refillable steel bottles effortless for your entire household this season.',
+      cta: 'See refill packs',
+      platforms: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(c1.status, 201);
+  assert.equal(c2.status, 201);
+  const pendApps = await api(`/approvals?brandId=${brandId}&status=PENDING`, { token });
+  const batchIds = pendApps.data.approvals
+    .filter((a) => [c1.data.contentItem.id, c2.data.contentItem.id].includes(a.objectId))
+    .map((a) => a.id);
+  assert.equal(batchIds.length, 2);
+  const batchRes = await api('/approvals/batch-decision', {
+    method: 'POST',
+    token,
+    body: {
+      approvalIds: [...batchIds, '00000000-0000-4000-8000-000000000099'],
+      decision: 'APPROVED',
+      comments: 'Batch approved in Run 19 test',
+    },
+  });
+  assert.equal(batchRes.status, 200);
+  assert.equal(batchRes.data.succeededCount, 2);
+  assert.equal(batchRes.data.failedCount, 1);
+
+  // Z45: Brand member assignment records actual role (APPROVER) in audit log
+  const invRes = await api('/team/members', {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run19 Approver',
+      email: `run19_approver_${uniq}@test.local`,
+      password: 'Password123!',
+      role: 'APPROVER',
+    },
+  });
+  assert.equal(invRes.status, 201);
+  const approverUserId = invRes.data.member.userId;
+  const assignRes = await api(`/brands/${brandId}/members`, {
+    method: 'POST',
+    token,
+    body: { userId: approverUserId, role: 'APPROVER' },
+  });
+  assert.equal(assignRes.status, 201);
+  const auditsRes = await api(`/audit-logs?brandId=${brandId}`, { token });
+  const assignAudit = auditsRes.data.auditLogs.find((a) => a.action === 'BRAND_MEMBER_ASSIGNED' && a.details?.assignedUserId === approverUserId);
+  assert.ok(assignAudit, 'Expected BRAND_MEMBER_ASSIGNED audit entry');
+  assert.equal(assignAudit.details.role, 'APPROVER');
+
+  // Z48: Undated metric import -> analyst states "no date range on imported metrics" & preserves full brand name
+  const badConnected = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: { brandId, sourceType: 'CONNECTED_API', rows: [{ platform: 'LINKEDIN', impressions: 100 }] },
+  });
+  assert.equal(badConnected.status, 400, 'CONNECTED_API sourceType must be rejected until live pull is implemented');
+  const impRes = await api('/performance/imports', {
+    method: 'POST',
+    token,
+    body: {
+      brandId,
+      sourceType: 'MANUAL',
+      periodStart: null,
+      periodEnd: null,
+      rows: [{ platform: 'LINKEDIN', label: 'Undated Launch Row', impressions: 5000, clicks: 150, leads: 5, spend: 100 }],
+    },
+  });
+  assert.equal(impRes.status, 201);
+  const insightRes = await api(`/brands/${brandId}/performance/insights`, { method: 'POST', token });
+  assert.equal(insightRes.status, 201);
+  const insightBlob = JSON.stringify(insightRes.data.insight);
+  assert.match(insightBlob, /no date range on imported metrics/i);
+  assert.ok(insightRes.data.insight.summary.includes(fullBrandName) || insightBlob.includes(fullBrandName));
+
+  // Z50: Redraft preserves original intent & sentiment classification
+  const interRes = await api(`/brands/${brandId}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'COMMENT',
+      authorName: 'Jordan',
+      messageText: 'Can you share team order pricing for 25 reusable bottles?',
+    },
+  });
+  assert.equal(interRes.status, 201);
+  const interId = interRes.data.interaction.id;
+  const firstDraft = await generateDraftForInteraction({ tenantId, interactionId: interId, userId });
+  await prisma.socialInteraction.update({
+    where: { id: interId },
+    data: { intent: 'PRODUCT_INQUIRY', sentiment: 'NEUTRAL', topic: 'Bulk team pricing question' },
+  });
+  const secondDraft = await generateDraftForInteraction({ tenantId, interactionId: interId, userId });
+  assert.equal(secondDraft.intent, 'PRODUCT_INQUIRY');
+  assert.equal(secondDraft.sentiment, 'NEUTRAL');
+  assert.equal(secondDraft.topic, 'Bulk team pricing question');
+  assert.ok(secondDraft.draftReply && secondDraft.draftReply.length > 10);
+  assert.notEqual(secondDraft.draftReply, firstDraft.draftReply);
+
+  // Z52: Stage-level idempotency (Strategy, Campaign, ContentPlan, ContentItem) returns same row on replay
+  const wfRow = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z52 Idempotency Workflow',
+      objective: 'Verify idempotent stage deliverables',
+      intent: 'STRATEGY',
+      status: 'RUNNING',
+      createdById: userId,
+    },
+  });
+  const sA = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Z52 Idempotent Strategy',
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      executiveSummary: 'Grounded strategy summary for reusable bottles.',
+      positioning: 'Durable stainless steel refill bottles for daily kitchens.',
+      objectives: ['Increase qualified refill starter kit inquiries across LinkedIn.'],
+    },
+  });
+  const sB = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Z52 Idempotent Strategy Duplicate',
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      executiveSummary: 'Duplicate attempt should return existing strategy.',
+      positioning: 'Duplicate positioning text for testing.',
+      objectives: ['Duplicate objective.'],
+    },
+  });
+  assert.equal(sA.id, sB.id);
+
+  const cA = await createCampaignRecord({
+    tenantId,
+    businessId,
+    brandId,
+    name: 'Z52 Idempotent Campaign',
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      objective: 'Launch reusable refill bottle campaign across LinkedIn and Instagram.',
+      coreMessage: 'Reusable stainless steel bottles built for daily kitchen refills.',
+      offerCta: 'Explore the kit',
+      channels: ['LINKEDIN'],
+    },
+  });
+  const cB = await createCampaignRecord({
+    tenantId,
+    businessId,
+    brandId,
+    name: 'Z52 Idempotent Campaign Dup',
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      objective: 'Duplicate attempt should return existing campaign.',
+      coreMessage: 'Duplicate campaign message for testing.',
+      offerCta: 'Duplicate CTA',
+      channels: ['LINKEDIN'],
+    },
+  });
+  assert.equal(cA.id, cB.id);
+
+  const pA = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    objective: '2-week editorial refill awareness plan',
+    platforms: ['LINKEDIN'],
+    cadencePerWeek: 2,
+    horizonWeeks: 1,
+    sourceWorkflowId: wfRow.id,
+    userId,
+  });
+  const pB = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    objective: 'Duplicate 2-week plan attempt',
+    platforms: ['LINKEDIN'],
+    cadencePerWeek: 2,
+    horizonWeeks: 1,
+    sourceWorkflowId: wfRow.id,
+    userId,
+  });
+  assert.equal(pA.id, pB.id);
+
+  const slot0 = pA.slots[0];
+  const ciA = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    contentPlanId: pA.id,
+    slotId: slot0.id,
+    topic: slot0.topic,
+    objective: 'Slot draft',
+    platforms: ['LINKEDIN'],
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      coreCopy: 'Reusable stainless steel bottles built for daily kitchen refills everywhere.',
+      cta: 'Shop starter kit',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Reusable stainless steel bottles built for daily kitchen refills everywhere.' }],
+    },
+  });
+  const ciB = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    contentPlanId: pA.id,
+    slotId: slot0.id,
+    topic: slot0.topic,
+    objective: 'Slot draft duplicate replay',
+    platforms: ['LINKEDIN'],
+    sourceWorkflowId: wfRow.id,
+    userId,
+    versionPayload: {
+      coreCopy: 'Duplicate slot draft should return existing item without inserting a second row.',
+      cta: 'Shop starter kit',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Duplicate slot draft should return existing item.' }],
+    },
+  });
+  assert.equal(ciA.id, ciB.id);
+
+  // §2.6: validateProductionSecurityEnv rejects missing/zero encryption key & weak JWT_SECRET
+  assert.throws(
+    () => validateProductionSecurityEnv({ nodeEnv: 'production', jwtSecret: 'a'.repeat(32), tokenEncryptionKey: '0'.repeat(64) }),
+    /META_TOKEN_ENCRYPTION_KEY/
+  );
+  // §2.6: deterministicRubricScore no longer depends on skillCode hash
+  const fixtures = [
+    { id: 'f1', name: 'Scope & provenance compliance', expectedChecks: ['brand_isolated'] },
+    { id: 'f2', name: 'No fabricated citations or claims', expectedChecks: ['no_fabricated_citations'] },
+  ];
+  const candInstr = 'Keep brand context isolated, disclose assumptions, cite verified sources only, and require human approval.';
+  const baseInstr = 'Keep brand context isolated and verify sources before writing claims.';
+  const r1 = deterministicRubricScore(candInstr, baseInstr, fixtures, 'alpha_skill');
+  const r2 = deterministicRubricScore(candInstr, baseInstr, fixtures, 'totally_different_code_xyz');
+  assert.deepEqual(
+    r1.fixtureResults.map((f) => ({ id: f.fixtureId, baselineScore: f.baselineScore, score: f.score, passed: f.passed })),
+    r2.fixtureResults.map((f) => ({ id: f.fixtureId, baselineScore: f.baselineScore, score: f.score, passed: f.passed })),
+    'Rubric scores must not depend on skillCode hash'
+  );
 });

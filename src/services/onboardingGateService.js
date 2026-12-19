@@ -73,7 +73,11 @@ export async function computeBrandReadiness({ tenantId, brandId }) {
   const hasMarketingGoalTimeframe =
     hasNonEmptyText(brand.marketingGoal, 4) ||
     hasNonEmptyArray(brand.business?.objectives) ||
-    confirmedFacts.some((f) => /goal|objective|kpi|timeframe|target/i.test(`${f.key} ${f.title}`));
+    confirmedFacts.some(
+      (f) =>
+        f.category === 'OBJECTIVE' ||
+        /goal|objective|kpi|timeframe|target|leads?\b|growth|conversion|revenue|launch/i.test(`${f.key} ${f.title}`)
+    );
 
   const strategyMissing = [];
   if (!hasBusinessProducts) {

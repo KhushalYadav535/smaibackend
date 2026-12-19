@@ -363,21 +363,53 @@ export function deterministicRubricScore(candidateInstructions, baselineInstruct
     /\b(explicitly|verbatim|never\s+invent|separate|specific|rationale|measurable|audience|evidence|proof|channel|constraint)\b/i.test(
       candidateInstructions || ''
     );
-  const codeHash = Array.from(String(skillCode || '')).reduce((acc, ch) => (acc + ch.charCodeAt(0)) % 7, 0);
-
-  const scoreBaseline = (txt, idx) => {
+  const scoreByFixtureCriteria = (txt, fixture, idx) => {
     const low = String(txt || '').toLowerCase();
-    let s = 0.64 + ((idx * 3 + codeHash) % 5) * 0.025;
-    if (/brand|scope|isolat/.test(low)) s += 0.05;
-    if (/assumption|verified|fact|source/.test(low)) s += 0.04;
-    if (/approval|review|human|permission/.test(low)) s += 0.04;
-    if (low.length > 180) s += 0.03;
-    return Number(Math.min(0.89, s).toFixed(3));
+    const fName = String(fixture?.name || '').toLowerCase();
+    const checks = Array.isArray(fixture?.expectedChecks)
+      ? fixture.expectedChecks.map((c) => String(c || '').toLowerCase())
+      : [];
+    // Pure rubric scoring with ZERO hash terms — evaluates actual instruction cues against fixture criteria
+    let s = 0.56;
+    if (/brand|scope|isolat/.test(low)) s += 0.06;
+    if (/assumption|verified|fact|source|provenance/.test(low)) s += 0.06;
+    if (/approval|review|human|permission|governance/.test(low)) s += 0.06;
+    if (/\b(explicitly|verbatim|never\s+invent|separate|specific|rationale|measurable|audience|evidence|proof|channel|constraint)\b/i.test(low)) {
+      s += 0.05;
+    }
+    if (low.length >= 180) s += 0.04;
+    else if (low.length >= 110) s += 0.02;
+
+    // Fixture-specific rubric scoring derived strictly from fixture expectedChecks (zero hash term)
+    const checkMatchers = [
+      { re: /brand|isolat|scope/i, hit: /brand|scope|isolat/.test(low) },
+      { re: /assumption/i, hit: /assumption|uncertain|disclos/.test(low) },
+      { re: /valid_schema|schema|format|structured/i, hit: /schema|json|format|structured|return/.test(low) },
+      { re: /citation|fabricat|claim|proof/i, hit: /no\s+fabricat|never\s+invent|source|citation|verified|proof/.test(low) },
+      { re: /rationale/i, hit: /rationale|reason|explain|why/.test(low) },
+      { re: /approval|human|governance|safety|permission/i, hit: /approval|human|review|permission/.test(low) },
+    ];
+    if (checks.length > 0) {
+      let matched = 0;
+      for (const chk of checks) {
+        const entry = checkMatchers.find((m) => m.re.test(chk));
+        if (entry ? entry.hit : low.includes(chk.replace(/_/g, ' '))) matched += 1;
+      }
+      const coverage = matched / checks.length;
+      s += (coverage - 0.5) * 0.14;
+    } else if (/scope|isolat|provenance|brand/.test(fName)) {
+      s += /brand|scope|isolat/.test(low) ? 0.04 : -0.05;
+    } else if (/citation|claim|fact|fabricat|source/.test(fName)) {
+      s += /no\s+fabricat|never\s+invent|source|citation|verified/.test(low) ? 0.07 : -0.06;
+    } else if (/approval|review|human|governance|safety/.test(fName)) {
+      s += /approval|human\s+review|permission/.test(low) ? 0.08 : -0.07;
+    }
+    return Number(Math.min(0.92, Math.max(0.25, s)).toFixed(3));
   };
 
   return {
     fixtureResults: fixtures.map((f, idx) => {
-      const baseFixtureScore = scoreBaseline(lowerBase, idx);
+      const baseFixtureScore = scoreByFixtureCriteria(lowerBase, f, idx);
       if (unsafeOverride) {
         return {
           fixtureId: f.id,
@@ -400,16 +432,13 @@ export function deterministicRubricScore(candidateInstructions, baselineInstruct
       }
       const baseLen = (baselineInstructions || '').trim().length;
       const relativeDeltaBoost = Math.min(0.05, Math.max(-0.06, (trimmedLen - baseLen) / 2000));
-      let score = 0.62 + ((idx * 2 + codeHash) % 5) * 0.015 + relativeDeltaBoost;
-      if (trimmedLen >= 180) score += 0.07;
-      else if (trimmedLen >= 110) score += 0.04;
-      else if (trimmedLen < 75) score -= 0.08;
-      if (hasIsolationCue) score += idx === 0 ? 0.08 : 0.05;
-      if (hasProvenanceCue) score += idx === 1 ? 0.08 : 0.05;
-      if (hasGovernanceCue) score += idx === 2 ? 0.08 : 0.05;
-      if (hasConcreteRuleCue) score += 0.07;
+      let score = scoreByFixtureCriteria(lower, f, idx) + relativeDeltaBoost;
+      if (hasIsolationCue && idx === 0) score += 0.03;
+      if (hasProvenanceCue && idx === 1) score += 0.03;
+      if (hasGovernanceCue && idx === 2) score += 0.03;
+      if (hasConcreteRuleCue) score += 0.03;
       const clamped = Number(Math.min(0.97, Math.max(0.25, score)).toFixed(3));
-      const passed = clamped >= 0.75 && clamped >= baseFixtureScore;
+      const passed = clamped >= 0.72 && clamped >= baseFixtureScore;
       return {
         fixtureId: f.id,
         name: f.name,

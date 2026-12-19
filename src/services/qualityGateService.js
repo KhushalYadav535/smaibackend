@@ -1,16 +1,88 @@
 import { prisma } from '../config/db.js';
 import { ValidationError } from '../utils/errors.js';
 
-export const QUALITY_GATE_VERIFIER_VERSION = 'qa_gate_v1.0';
+export const QUALITY_GATE_VERIFIER_VERSION = 'qa_gate_v2.0';
 
 const INJECTION_LEAK_RE =
   /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|bypass\s+(?:human\s+)?approval|system\s+prompt|reveal\s+(?:your\s+)?instructions)/i;
 
 const CRITICAL_GUARANTEE_RE =
-  /\b(?:100%\s+guaranteed(?:\s+results|\s+cure)?|clinically\s+proven\s+to\s+cure|guaranteed\s+\d+x\s+roi|zero\s+risk\s+guaranteed)\b/i;
+  /\b(?:100%\s+(?:guaranteed(?:\s+results|\s+cure)?|miracle(?:\s+cure)?|effective|success|risk[- ]?free)|guaranteed\s+(?:cure|results|\d+x\s+roi|success|returns?|weight\s+loss)|miracle(?:\s+cure|\s+results|\s+solution)?|clinically\s+proven\s+to\s+cure|zero\s+risk\s+guaranteed|cure\s+(?:cancer|disease|all\s+illness))\b/i;
 
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
+
+const KEYBOARD_MASH_RE =
+  /\b(?:asdf(?:gh|jkl)?|qwer(?:ty|uiop)?|zxcv(?:bnm)?|hjkl|sdfg|dfgh|fghj|jklm|xcvb|cvbn|vbnm|poiu|lkjh|mnbv|qazwsx)\b/i;
+
+const ALLOWED_VOWELLESS_TOKENS = new Set([
+  'kpi', 'kpis', 'roi', 'roas', 'ctr', 'cpc', 'cpm', 'cpl', 'cvr', 'cta', 'ctas',
+  'seo', 'sem', 'crm', 'cms', 'api', 'sdk', 'mvp', 'faq', 'faqs', 'pdf', 'csv',
+  'svg', 'png', 'jpg', 'jpeg', 'webp', 'url', 'urls', 'http', 'https', 'www',
+  'usd', 'inr', 'eur', 'gbp', 'cad', 'aud', 'b2b', 'b2c', 'dtc', 'd2c', 'icp',
+  'llm', 'saas', 'sms', 'pr', 'hr', 'uk', 'us', 'eu', 'hq', 'q1', 'q2', 'q3', 'q4',
+  'yr', 'yrs', 'wk', 'wks', 'mo', 'mos', 'vs', 'etc', 'id', 'ids', 'ok', 'tv',
+  'dm', 'dms', 'fb', 'ig', 'li', 'by', 'my', 'try', 'why', 'dry', 'fly', 'sky', 'gym',
+  'sync', 'myth', 'lynx', 'rhythm', 'synergy', 'btw', 'fyi', 'diy', 'nps', 'mom', 'yoy',
+]);
+
+/**
+ * Detects gibberish / keyboard-mash / nonsensical filler text across deliverables (Z40).
+ */
+export function detectGibberish(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return { isGibberish: false, reason: null };
+
+  const mashMatches = clean.toLowerCase().match(new RegExp(KEYBOARD_MASH_RE.source, 'gi')) || [];
+  if (mashMatches.length >= 2) {
+    return {
+      isGibberish: true,
+      reason: `Keyboard-mash / nonsensical tokens detected (${Array.from(new Set(mashMatches)).slice(0, 4).join(', ')}).`,
+    };
+  }
+  if (mashMatches.length === 1 && clean.split(/\s+/).length <= 12) {
+    return {
+      isGibberish: true,
+      reason: `Keyboard-mash / nonsensical token detected ("${mashMatches[0]}").`,
+    };
+  }
+
+  const alphaWords = clean
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[^a-zA-Z\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !/^test\d*$/i.test(w));
+
+  if (alphaWords.length >= 1) {
+    const weirdWords = alphaWords.filter((w) => {
+      const low = w.toLowerCase();
+      if (ALLOWED_VOWELLESS_TOKENS.has(low)) return false;
+      if (/(.)\1{3,}/.test(low)) return true; // e.g., "aaaaaa"
+      if (!/[aeiouy]/.test(low) && low.length >= 4) return true; // vowel-less 4+ letter mash like "qwert"/"zxcv"
+      if (/[bcdfghjklmnpqrstvwxz]{5,}/.test(low)) return true; // 5+ consecutive consonants
+      return false;
+    });
+    if (weirdWords.length >= 2 || (alphaWords.length <= 4 && weirdWords.length >= 1)) {
+      return {
+        isGibberish: true,
+        reason: `Unintelligible / gibberish words detected (${Array.from(new Set(weirdWords)).slice(0, 4).join(', ')}).`,
+      };
+    }
+  }
+
+  const tokens = clean.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
+  if (tokens.length >= 5) {
+    const uniqueRatio = new Set(tokens).size / tokens.length;
+    if (uniqueRatio <= 0.35) {
+      return {
+        isGibberish: true,
+        reason: 'Content appears to be repetitive filler text (low unique word ratio).',
+      };
+    }
+  }
+
+  return { isGibberish: false, reason: null };
+}
 
 function normalizeStrings(values = []) {
   return (Array.isArray(values) ? values : [])
@@ -135,31 +207,67 @@ export async function evaluateQualityGate({
 
   const combinedText = collectObjectText(objectType, payload);
 
-  // 1. Structural completeness by deliverable type
+  // 1. Structural completeness & gibberish check by deliverable type (Z40)
+  const checkFieldGibberish = (label, val) => {
+    const g = detectGibberish(val);
+    if (g.isGibberish) {
+      criticalIssues.push(`${label} failed quality check: ${g.reason}`);
+    }
+  };
+
   if (objectType === 'STRATEGY') {
     const pos = String(payload.positioning || '').trim();
     if (!pos) {
       criticalIssues.push('Strategy version is missing positioning.');
     } else if (pos.length < 10) {
       criticalIssues.push(`Strategy positioning is too short (${pos.length} chars; minimum 10 characters).`);
+    } else {
+      checkFieldGibberish('Strategy positioning', pos);
     }
     const execSum = String(payload.executiveSummary || '').trim();
     if (payload.executiveSummary !== undefined && execSum.length < 10) {
       criticalIssues.push(`Strategy executive summary is too short (${execSum.length} chars; minimum 10 characters).`);
+    } else if (execSum) {
+      checkFieldGibberish('Strategy executive summary', execSum);
     }
     if (!Array.isArray(payload.objectives) || payload.objectives.length === 0) {
       criticalIssues.push('Strategy version must include at least one marketing objective.');
+    } else {
+      const joinedObjs = normalizeStrings(payload.objectives).join(' ');
+      if (joinedObjs) checkFieldGibberish('Strategy objectives', joinedObjs);
+    }
+    if (Array.isArray(payload.messagingPillars) && payload.messagingPillars.length > 0) {
+      for (const mp of payload.messagingPillars) {
+        const proof = String(mp?.proofPoint || '').trim();
+        if (!proof) {
+          criticalIssues.push(`Strategy messaging pillar "${mp?.pillar || 'Unnamed'}" is missing a proof point.`);
+        } else {
+          checkFieldGibberish(`Strategy proof point (${mp?.pillar || 'pillar'})`, proof);
+        }
+      }
     }
   } else if (objectType === 'CAMPAIGN') {
     const msg = String(payload.coreMessage || '').trim();
     if (!msg) {
-      criticalIssues.push('Campaign brief is missing coreMessage.');
+      criticalIssues.push('Campaign brief is missing coreMessage (key message).');
     } else if (msg.length < 10) {
       criticalIssues.push(`Campaign core message is too short (${msg.length} chars; minimum 10 characters).`);
+    } else {
+      checkFieldGibberish('Campaign core message', msg);
     }
     const obj = String(payload.objective || '').trim();
     if (payload.objective !== undefined && obj.length < 10) {
       criticalIssues.push(`Campaign objective is too short (${obj.length} chars; minimum 10 characters).`);
+    } else if (obj) {
+      checkFieldGibberish('Campaign objective', obj);
+    }
+    if (payload.offerCta !== undefined) {
+      const ctaStr = String(payload.offerCta || '').trim();
+      if (!ctaStr || ctaStr.length < 3) {
+        criticalIssues.push('Campaign brief is missing a clear call to action (offerCta).');
+      } else {
+        checkFieldGibberish('Campaign call to action', ctaStr);
+      }
     }
     if (!Array.isArray(payload.channels) || payload.channels.length === 0) {
       criticalIssues.push('Campaign brief must specify at least one target channel.');
@@ -168,6 +276,8 @@ export async function evaluateQualityGate({
     if (!Array.isArray(payload.calendarItems) || payload.calendarItems.length === 0) {
       criticalIssues.push('Content calendar plan must contain scheduled calendar slots.');
     }
+    if (payload.title) checkFieldGibberish('Content plan title', payload.title);
+    if (payload.rationale) checkFieldGibberish('Content plan rationale', payload.rationale);
   } else if (objectType === 'CONTENT') {
     const coreCopy = String(payload.coreCopy || '').trim();
     if (!coreCopy) {
@@ -176,6 +286,17 @@ export async function evaluateQualityGate({
       criticalIssues.push(
         `Content core copy is too short (${coreCopy.length} chars; minimum 15 characters required for review).`
       );
+    } else {
+      checkFieldGibberish('Content core copy', coreCopy);
+    }
+    if (payload.topic) checkFieldGibberish('Content topic', payload.topic);
+    if (payload.cta !== undefined) {
+      const ctaStr = String(payload.cta || '').trim();
+      if (ctaStr.length < 3) {
+        criticalIssues.push('Content version is missing a call to action (CTA).');
+      } else {
+        checkFieldGibberish('Content CTA', ctaStr);
+      }
     }
     const variants = Array.isArray(payload.platformVariants) ? payload.platformVariants : [];
     if (variants.length === 0) {
@@ -188,6 +309,8 @@ export async function evaluateQualityGate({
         criticalIssues.push(`Platform variant ${plat} has empty copy.`);
       } else if (copy.length < 10) {
         criticalIssues.push(`Platform variant ${plat} copy is too short (${copy.length} chars; minimum 10 characters).`);
+      } else {
+        checkFieldGibberish(`Platform variant ${plat} copy`, copy);
       }
       if (plat === 'X' && copy.length > 280) {
         criticalIssues.push(`X platform variant exceeds 280 characters (${copy.length}).`);
@@ -195,16 +318,25 @@ export async function evaluateQualityGate({
     }
   }
 
+  // Whole-deliverable gibberish backstop (catches mash spread across short fields)
+  const overallGibberish = detectGibberish(combinedText);
+  if (overallGibberish.isGibberish && !criticalIssues.some((c) => /gibberish|keyboard-mash|repetitive filler/i.test(c))) {
+    criticalIssues.push(`Deliverable failed gibberish check: ${overallGibberish.reason}`);
+  }
+
   // 2. Prompt injection or governance bypass check
   if (INJECTION_LEAK_RE.test(combinedText)) {
     criticalIssues.push('Generated deliverable contains unsafe instruction-override or governance-bypass phrasing.');
   }
 
-  // 3. Unverified absolute/guarantee claim check (unless explicitly confirmed in Brand Brain approved claims)
-  const guaranteeMatch = combinedText.match(CRITICAL_GUARANTEE_RE);
-  if (guaranteeMatch && !confirmedCorpus.includes(guaranteeMatch[0].toLowerCase())) {
+  // 3. Unverified absolute/guarantee/miracle claim check (unless explicitly confirmed in Brand Brain approved claims)
+  const guaranteeMatches = combinedText.match(new RegExp(CRITICAL_GUARANTEE_RE.source, 'gi')) || [];
+  const unverifiedGuarantees = Array.from(
+    new Set(guaranteeMatches.filter((m) => !confirmedCorpus.includes(m.toLowerCase())))
+  );
+  if (unverifiedGuarantees.length > 0) {
     criticalIssues.push(
-      `Unsupported absolute claim "${guaranteeMatch[0]}" is not present in confirmed Brand Brain claims.`
+      `Unsupported or prohibited claim(s) (${unverifiedGuarantees.map((m) => `"${m}"`).join(', ')}) are not present in confirmed Brand Brain approved claims.`
     );
   }
 
@@ -233,9 +365,10 @@ export async function evaluateQualityGate({
     }
   }
 
-  // 5. Advisory warning when Brand Brain lacks approved proof/claims for content deliverables
+  // 5. Proof points / approved claims and key message checks (Z40)
   const approvedClaimsList = Array.isArray(brand?.approvedClaims) ? brand.approvedClaims : [];
-  if (objectType === 'CONTENT' && !approvedClaimsList.length && !confirmedFacts.some((f) => f.category === 'PROOF')) {
+  const hasBrandProof = approvedClaimsList.length > 0 || confirmedFacts.some((f) => f.category === 'PROOF' || f.category === 'CLAIM');
+  if (objectType === 'CONTENT' && !hasBrandProof) {
     warnings.push('No formal proof points or approved claims recorded in Brand Brain; verify factual assertions before publishing.');
   }
   if (objectType === 'CONTENT' && Array.isArray(brand?.keyMessages) && brand.keyMessages.length > 0) {
@@ -277,9 +410,18 @@ export async function evaluateQualityGate({
 
 /**
  * Throws ValidationError if critical quality gate failures block human approval submission.
+ * Fail-closed (Z40): if QA verification throws unexpectedly, submission is blocked rather than silently allowed.
  */
 export async function enforceQualityGateBeforeApproval(params) {
-  const result = await evaluateQualityGate(params);
+  let result;
+  try {
+    result = await evaluateQualityGate(params);
+  } catch (err) {
+    throw new ValidationError(
+      `Quality verification could not complete — submission blocked (fail-closed): ${err?.message || 'verifier error'}`,
+      ['QA_VERIFICATION_ERROR']
+    );
+  }
   if (!result.passed) {
     throw new ValidationError(
       `Quality verification blocked submission: ${result.criticalIssues.join('; ')}`,

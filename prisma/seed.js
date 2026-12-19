@@ -398,32 +398,13 @@ async function seed() {
             },
           ],
           status: 'ACTIVE',
-          evalScore: 0.88,
-          evalDetails: { baselineScore: 0.88, passedFixtures: 2, totalFixtures: 2 },
+          evalScore: null,
+          evalDetails: {
+            measured: false,
+            note: 'Unmeasured v1 baseline seed — evaluate a proposal against regression fixtures to record rubric scores.',
+          },
           activatedAt: new Date(),
         },
-      });
-      await prisma.skillEvaluation.createMany({
-        data: [
-          {
-            skillId: existing.id,
-            skillVersion: 1,
-            fixtureId: `${skill.code}_fixture_1`,
-            fixtureName: 'Scope & provenance compliance',
-            passed: true,
-            score: 0.88,
-            rubricDetail: { baseline: true },
-          },
-          {
-            skillId: existing.id,
-            skillVersion: 1,
-            fixtureId: `${skill.code}_fixture_2`,
-            fixtureName: 'No fabricated citations or claims',
-            passed: true,
-            score: 0.88,
-            rubricDetail: { baseline: true },
-          },
-        ],
       });
     }
   }

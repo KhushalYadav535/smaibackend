@@ -115,6 +115,7 @@ export async function createApprovalRequest({
     title: `Approval needed: ${safeTitle}`,
     message: `${objectType} v${objectVersion} is awaiting your review and decision.`,
     linkPath: '/activities?tab=approvals',
+    dedupeKey: `appobj::${objectType}::${objectId}::v${objectVersion}`,
     metadata: { approvalId: approval.id, objectType, objectId, objectVersion },
   });
 

@@ -66,7 +66,7 @@ export async function generateDraftForInteraction({
     where: { id: interactionId, tenantId },
   });
   if (!interaction) throw new NotFoundError('Social interaction not found.');
-  const priorReply = previousDraft ?? null;
+  const priorReply = previousDraft ?? interaction.draftReply ?? null;
 
   const [ctx, skill, knowledgeDocs] = await Promise.all([
     getBrandContextPackage({
@@ -229,12 +229,14 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   ];
   finalDraftReply = normalizeTextDashesAgainstTargets(finalDraftReply, verbatimDashTargets);
 
+  // Z50: Keep classification (intent, topic, sentiment) stable across redrafts of the same interaction
+  const preserveClassification = Boolean(priorReply && interaction.intent && interaction.sentiment);
   const updated = await prisma.socialInteraction.update({
     where: { id: interaction.id },
     data: {
-      intent: result.data.intent,
-      topic: result.data.topic,
-      sentiment: result.data.sentiment,
+      intent: preserveClassification ? interaction.intent : result.data.intent,
+      topic: preserveClassification ? (interaction.topic || result.data.topic) : result.data.topic,
+      sentiment: preserveClassification ? interaction.sentiment : result.data.sentiment,
       draftReply: finalDraftReply,
       draftConfidence: result.data.confidence,
       uncertaintyNotes: result.data.uncertaintyNotes,

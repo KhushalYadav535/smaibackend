@@ -49,6 +49,7 @@ export async function createNotification({
   message,
   linkPath = null,
   metadata = {},
+  dedupeKey = null,
 }) {
   const safeTitle = String(title || '')
     .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
@@ -60,25 +61,31 @@ export async function createNotification({
     .replace(/\bundefined\b/gi, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
-  const lockKey = `${tenantId}:${brandId || ''}:${type}:${safeTitle}`;
+  const effectiveMetadata = dedupeKey ? { ...(metadata || {}), dedupeKey } : metadata || {};
+  const lockKey = dedupeKey || `${tenantId}:${brandId || ''}:${type}:${safeTitle}`;
   const previous = pendingNotificationWrites.get(lockKey) || Promise.resolve();
   const run = previous.then(async () => {
     try {
-      const wfId = metadata && typeof metadata === 'object' ? metadata.workflowId : null;
+      const wfId = effectiveMetadata.workflowId || null;
+      const objType = effectiveMetadata.objectType || null;
+      const objId = effectiveMetadata.objectId || null;
+      const objVer = effectiveMetadata.objectVersion || null;
       const candidates = await prisma.notification.findMany({
-        where: { tenantId, type, title: safeTitle },
+        where: { tenantId, type, ...(dedupeKey ? {} : { title: safeTitle }) },
         orderBy: { createdAt: 'desc' },
-        take: 25,
+        take: 40,
       });
-      const existing = candidates.find(
-        (n) =>
-          (wfId && n.metadata && typeof n.metadata === 'object' && n.metadata.workflowId === wfId) ||
-          (n.brandId === brandId && !n.isRead)
-      );
+      const existing = candidates.find((n) => {
+        const meta = n.metadata && typeof n.metadata === 'object' ? n.metadata : {};
+        if (dedupeKey && meta.dedupeKey === dedupeKey) return true;
+        if (objType && objId && meta.objectType === objType && meta.objectId === objId && (meta.objectVersion || 1) === (objVer || 1)) return true;
+        if (wfId && meta.workflowId === wfId && n.title === safeTitle) return true;
+        return n.title === safeTitle && n.brandId === brandId && !n.isRead;
+      });
       if (existing) {
         return await prisma.notification.update({
           where: { id: existing.id },
-          data: { message: safeMessage, linkPath, metadata },
+          data: { title: safeTitle, message: safeMessage, linkPath, metadata: effectiveMetadata },
         });
       }
 
@@ -92,21 +99,23 @@ export async function createNotification({
           title: safeTitle,
           message: safeMessage,
           linkPath,
-          metadata,
+          metadata: effectiveMetadata,
         },
       });
 
       // Cross-process post-insert dedupe: keep earliest winner when concurrent workers race
       const afterInsert = await prisma.notification.findMany({
-        where: { tenantId, type, title: safeTitle },
+        where: { tenantId, type, ...(dedupeKey ? {} : { title: safeTitle }) },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        take: 25,
+        take: 40,
       });
-      const sameGroup = afterInsert.filter((n) =>
-        wfId
-          ? n.metadata && typeof n.metadata === 'object' && n.metadata.workflowId === wfId
-          : n.brandId === brandId && !n.isRead
-      );
+      const sameGroup = afterInsert.filter((n) => {
+        const meta = n.metadata && typeof n.metadata === 'object' ? n.metadata : {};
+        if (dedupeKey && meta.dedupeKey === dedupeKey) return true;
+        if (objType && objId && meta.objectType === objType && meta.objectId === objId && (meta.objectVersion || 1) === (objVer || 1)) return true;
+        if (wfId) return meta.workflowId === wfId && n.title === safeTitle;
+        return n.title === safeTitle && n.brandId === brandId && !n.isRead;
+      });
       if (sameGroup.length > 1) {
         const winner = sameGroup[0];
         const extraIds = sameGroup.slice(1).map((m) => m.id);
@@ -114,7 +123,7 @@ export async function createNotification({
         if (winner.id !== created.id) {
           return await prisma.notification.update({
             where: { id: winner.id },
-            data: { message, linkPath, metadata },
+            data: { title: safeTitle, message: safeMessage, linkPath, metadata: effectiveMetadata },
           });
         }
         return winner;
@@ -172,13 +181,18 @@ export async function syncAndCleanupNotifications(tenantId) {
       }
 
       const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
+      const objType = n.metadata && typeof n.metadata === 'object' ? n.metadata.objectType : null;
+      const objId = n.metadata && typeof n.metadata === 'object' ? n.metadata.objectId : null;
+      const objVer = n.metadata && typeof n.metadata === 'object' ? n.metadata.objectVersion : null;
+      const approvalObjKey =
+        isApprovalPrompt && objType && objId ? `appobj::${objType}::${objId}::v${objVer || 1}` : null;
       const approvalKey = isApprovalPrompt && approvalId ? `app::${approvalId}` : null;
       const normTitle = String(n.title || '')
         .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
         .replace(/\s{2,}/g, ' ')
         .trim()
         .toLowerCase();
-      const dedupeKey = approvalKey || (wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${normTitle}`);
+      const dedupeKey = approvalObjKey || approvalKey || (wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${normTitle}`);
       if (seenKeys.has(dedupeKey)) {
         deleteIds.push(n.id);
       } else {

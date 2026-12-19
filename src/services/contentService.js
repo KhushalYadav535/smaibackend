@@ -332,7 +332,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
 - If attachedAssets (and attached image pixels) are provided, directly weave their real visual details and scene context (from the attached image pixels and visualDescription) into coreCopy, creativeBrief, and platformVariants (do NOT just say generic "Include the attached image").
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
 - Never fabricate statistics, guarantees, or unapproved product claims.
-- Return JSON with keys: topicTitle, coreCopy, cta, hashtags (string[]), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
+- Return JSON with keys: topicTitle, coreCopy, cta, hashtags (string[] — derive hashtags strictly from the brand name, topic keywords, confirmedBrainFacts, or attachedDocuments; NEVER invent unrelated date tags like #Dec19Launch or generic unrelated buzzwords), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
 
   const userPrompt = JSON.stringify({
     brandName: brand.name,
@@ -376,11 +376,19 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         const lastSpace = cut.lastIndexOf(' ');
         return (lastSpace >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastSpace) : cut).trim();
       };
+      const brandTag = `#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`;
+      const topicWords = String(topic || '')
+        .replace(/[^a-zA-Z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 5 && !/^(?:about|draft|create|write|build|launch|posts?|using|brand|month|weeks?|today)$/i.test(w))
+        .slice(0, 2)
+        .map((w) => `#${w[0].toUpperCase()}${w.slice(1).toLowerCase()}`);
+      const groundedFallbackTags = Array.from(new Set([brandTag, ...topicWords].filter((t) => t.length > 2)));
       return {
         topicTitle: `${brand.name}: ${trimTopicWords(topic, 60)}`,
         coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}${visualCue}\n\n${cta}`,
         cta,
-        hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#DigitalMarketing', '#Growth'],
+        hashtags: groundedFallbackTags,
         creativeBrief: primaryAsset
           ? `Feature attached visual "${primaryAsset.originalFilename}" (${primaryAsset.visualDescription || primaryAsset.captionSuggestion || 'brand visual'}) highlighting "${topic}".`
           : `Clean light-mode editorial graphic featuring ${brand.name} visual palette and concise headline: "${topic}".`,
@@ -393,7 +401,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
               platform: 'X',
               copy: raw.slice(0, 275),
               cta,
-              hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`],
+              hashtags: [brandTag],
               formatTip: 'Keep under 280 characters with 1-2 focused hashtags.',
             };
           }
@@ -402,7 +410,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
               platform: 'INSTAGRAM',
               copy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || ''}\n\n${cta}`,
               cta,
-              hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#BrandStory', '#Insights'],
+              hashtags: groundedFallbackTags,
               formatTip: 'Pair with a 4:5 portrait graphic or carousel.',
             };
           }
@@ -412,7 +420,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
               coreCopyDraft ||
               `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway for our audience:\n• Built around real results\n• ${cta}`,
             cta,
-            hashtags: [`#${brand.name.replace(/[^a-zA-Z0-9]/g, '')}`, '#MarketingStrategy'],
+            hashtags: groundedFallbackTags,
             formatTip: p === 'LINKEDIN' ? 'Lead with a 2-line hook before the fold.' : 'Use clear visual + concise link CTA.',
           };
         }),
@@ -479,6 +487,7 @@ export async function createContentRecord({
   scheduledFor = null,
   sourceWorkflowId = null,
   sourceConversationId = null,
+  idempotencyKey = null,
   attachedAssetIds = [],
   userId = null,
   versionPayload,
@@ -488,8 +497,38 @@ export async function createContentRecord({
   const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
   if (!brand) throw new NotFoundError('Brand not found.');
 
+  // Z52: Idempotent guard so re-running/resuming a workflow or slot never creates duplicate content items
+  const resolvedIdemKey =
+    idempotencyKey ||
+    (contentPlanId && slotId
+      ? `plan_slot:${contentPlanId}:${slotId}`
+      : sourceWorkflowId && topic
+        ? `wf_content:${sourceWorkflowId}:${String(topic).trim().toLowerCase().slice(0, 80)}`
+        : null);
+  if (resolvedIdemKey || (contentPlanId && slotId)) {
+    const existing = await prisma.contentItem.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
+          ...(contentPlanId && slotId ? [{ contentPlanId, slotId }] : []),
+        ],
+      },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        assets: true,
+        campaign: { select: { id: true, name: true } },
+        contentPlan: { select: { id: true, title: true } },
+        slot: true,
+        postRecords: { orderBy: { postedAt: 'desc' } },
+      },
+    });
+    if (existing) return existing;
+  }
+
+  let qa;
   if (submitForApproval) {
-    await enforceQualityGateBeforeApproval({
+    qa = await enforceQualityGateBeforeApproval({
       tenantId,
       brandId,
       businessId,
@@ -498,17 +537,21 @@ export async function createContentRecord({
       objectVersion: 1,
       payload: { topic, ...versionPayload },
     });
+  } else {
+    try {
+      qa = await evaluateQualityGate({
+        tenantId,
+        brandId,
+        businessId,
+        objectType: 'CONTENT',
+        objectId: `draft_content_${Date.now()}`,
+        objectVersion: 1,
+        payload: { topic, ...versionPayload },
+      });
+    } catch {
+      qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+    }
   }
-
-  const qa = await evaluateQualityGate({
-    tenantId,
-    brandId,
-    businessId,
-    objectType: 'CONTENT',
-    objectId: `draft_content_${Date.now()}`,
-    objectVersion: 1,
-    payload: { topic, ...versionPayload },
-  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
   const qualityChecks =
@@ -543,6 +586,7 @@ export async function createContentRecord({
         scheduledFor: scheduledFor ? new Date(scheduledFor) : null,
         sourceWorkflowId,
         sourceConversationId,
+        idempotencyKey: resolvedIdemKey,
         createdById: userId,
       },
     });
@@ -684,15 +728,20 @@ export async function updateContentRecord({
     brand: item.brand,
   });
 
-  const qa = await evaluateQualityGate({
-    tenantId,
-    brandId: item.brandId,
-    businessId: item.businessId,
-    objectType: 'CONTENT',
-    objectId: item.id,
-    objectVersion: targetVersion,
-    payload: { topic: updates.topic ?? item.topic, coreCopy, cta, platformVariants },
-  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
+  let qa;
+  try {
+    qa = await evaluateQualityGate({
+      tenantId,
+      brandId: item.brandId,
+      businessId: item.businessId,
+      objectType: 'CONTENT',
+      objectId: item.id,
+      objectVersion: targetVersion,
+      payload: { topic: updates.topic ?? item.topic, coreCopy, cta, platformVariants },
+    });
+  } catch {
+    qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+  }
 
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
@@ -888,10 +937,27 @@ export async function createContentPlanWithAI({
   horizonWeeks = null,
   attachedDocuments = [],
   sourceWorkflowId = null,
+  idempotencyKey = null,
   submitForApproval = false,
   userId = null,
   correlationId = null,
 }) {
+  // Z52: Idempotent guard so re-running/resuming a workflow stage never creates duplicate content plans
+  const resolvedIdemKey = idempotencyKey || (sourceWorkflowId ? `wf_plan:${sourceWorkflowId}` : null);
+  if (resolvedIdemKey || sourceWorkflowId) {
+    const existing = await prisma.contentPlan.findFirst({
+      where: {
+        tenantId,
+        OR: [
+          ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
+          ...(sourceWorkflowId ? [{ sourceWorkflowId }] : []),
+        ],
+      },
+      include: { slots: { orderBy: { slotIndex: 'asc' } }, campaign: { select: { id: true, name: true } } },
+    });
+    if (existing) return existing;
+  }
+
   const inferredWeekMatch = String(objective || '').toLowerCase().match(/\b(\d{1,2})\s*-?\s*weeks?\b/);
   const effectiveWeeks = Math.max(
     1,
@@ -1054,15 +1120,32 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
 
   const planTitle = normalizeTextDashesAgainstTargets(aiPlan.data.title, planKeyMessages);
   const planRationale = normalizeTextDashesAgainstTargets(aiPlan.data.rationale, planKeyMessages);
-  const qa = await evaluateQualityGate({
-    tenantId,
-    brandId,
-    businessId,
-    objectType: 'CONTENT_PLAN',
-    objectId: `draft_plan_${Date.now()}`,
-    objectVersion: 1,
-    payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
-  }).catch(() => ({ qualityGateStatus: 'PASSED' }));
+  let qa;
+  if (submitForApproval) {
+    qa = await enforceQualityGateBeforeApproval({
+      tenantId,
+      brandId,
+      businessId,
+      objectType: 'CONTENT_PLAN',
+      objectId: `draft_plan_${Date.now()}`,
+      objectVersion: 1,
+      payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
+    });
+  } else {
+    try {
+      qa = await evaluateQualityGate({
+        tenantId,
+        brandId,
+        businessId,
+        objectType: 'CONTENT_PLAN',
+        objectId: `draft_plan_${Date.now()}`,
+        objectVersion: 1,
+        payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
+      });
+    } catch {
+      qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+    }
+  }
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
   const now = new Date();
@@ -1088,6 +1171,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
         status: initialStatus,
         version: 1,
         sourceWorkflowId,
+        idempotencyKey: resolvedIdemKey,
         createdById: userId,
       },
     });

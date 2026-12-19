@@ -343,7 +343,7 @@ Return a JSON object matching EXACTLY these camelCase keys:
 {
   "title": string (40-100 chars, specific, complete words),
   "executiveSummary": string,
-  "objectives": string[] (include any numeric target from brand goal or prompt, e.g. "25%" or lead count),
+  "objectives": string[] (ONLY derive numeric targets verbatim from brand.marketingGoal, strategicGoal, or confirmedFacts; NEVER invent percentages, awareness/conversion lifts, or user/lead counts not supplied in the brief or Brand Brain — express unquantified goals qualitatively and place any illustrative benchmarks in "assumptions"),
   "audienceSegments": [{ "segment": string, "painPoints": string[], "channels": string[] }],
   "painPoints": string[],
   "positioning": string,
@@ -522,16 +522,51 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       })
       .filter(Boolean);
     const numericGoalMatch =
-      String(brand.marketingGoal || '').match(/\b\d+(?:\.\d+)?%|\b\d+\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
-      String(task.objective || '').match(/\b\d+(?:\.\d+)?%|\b\d+\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
+      String(brand.marketingGoal || '').match(/\b\d+(?:\.\d+)?%|\b\d+(?:,\d{3})*\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
+      String(task.objective || '').match(/\b\d+(?:\.\d+)?%|\b\d+(?:,\d{3})*\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
       null;
-    const finalObjectives = cleanedObjectives.length
-      ? cleanedObjectives.map((obj, idx) =>
+    // Z44: Strip invented numeric targets from objectives that do not appear in brief/brand/Brain facts
+    const groundedNumberCorpus = [
+      brand.marketingGoal || '',
+      brand.description || '',
+      task.objective || '',
+      ...confirmedFacts.map((f) => `${f.title} ${f.value}`),
+      ...(ctx.attachedDocuments || []).map((d) => `${d.title || ''} ${d.excerpt || ''}`),
+    ]
+      .join(' ')
+      .toLowerCase();
+    const numericTargetTokenRe =
+      /\b\d+(?:\.\d+)?%|\b\d{1,3}(?:,\d{3})+\s+(?:users?|leads?|followers?|customers?|signups?|subscribers?|views?|impressions?|visits?|inquiries?|demos?|orders?)\b|\b\d+\s+(?:users?|leads?|followers?|customers?|signups?|subscribers?|demos?|orders?)\b/gi;
+    const movedAssumptions = [];
+    const groundedObjectives = (cleanedObjectives.length ? cleanedObjectives : [formattedObjective])
+      .map((obj, idx) => {
+        const str =
           idx === 1 && /^Increase qualified audience engagement and pipeline conversion$/i.test(obj)
             ? `Grow measurable channel engagement and qualified inquiries for ${safeBrandName} across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(' & ')}`
-            : obj
-        )
-      : [formattedObjective];
+            : String(obj || '').trim();
+        const nums = str.match(numericTargetTokenRe) || [];
+        const invented = nums.filter((tok) => {
+          const digits = tok.match(/\d[\d,.]*/)?.[0]?.replace(/,/g, '');
+          if (!digits) return false;
+          const plainCorpus = groundedNumberCorpus.replace(/,/g, '');
+          return !plainCorpus.includes(tok.toLowerCase()) && !new RegExp(`\\b${digits.replace('.', '\\.')}(?:%|\\s)`).test(plainCorpus);
+        });
+        if (invented.length > 0) {
+          movedAssumptions.push(`${str} (Illustrative assumption — numeric target not specified in brief or Brand Brain)`);
+          // Remove invented metric phrases cleanly while preserving qualitative intent
+          const scrubbed = str
+            .replace(/\b(?:by|to|of|achieve|reach|engage|generate|drive|increase|grow)?\s*(?:at\s+least\s+)?(?:\d+(?:\.\d+)?%|\d{1,3}(?:,\d{3})+\s+(?:users?|leads?|followers?|customers?|signups?|subscribers?|views?|impressions?|visits?|inquiries?|demos?|orders?)|\d+\s+(?:users?|leads?|followers?|customers?|signups?|subscribers?|demos?|orders?))/gi, '')
+            .replace(/\s{2,}/g, ' ')
+            .replace(/\s+([,.;:])/g, '$1')
+            .trim();
+          return scrubbed.length >= 16
+            ? scrubbed
+            : `Build measurable progress against ${safeBrandName}'s confirmed goals across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(' & ')}.`;
+        }
+        return str;
+      })
+      .filter(Boolean);
+    const finalObjectives = groundedObjectives.length ? groundedObjectives : [formattedObjective];
     if (
       numericGoalMatch &&
       !finalObjectives.some((o) => String(o).toLowerCase().includes(numericGoalMatch.toLowerCase()))
@@ -540,6 +575,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         `Achieve target goal of ${numericGoalMatch}${brand.goalTimeframe ? ` (${brand.goalTimeframe})` : ''} for ${safeBrandName}.`
       );
     }
+    const mergedAssumptions = Array.from(
+      new Set([...(Array.isArray(rawStratData.assumptions) ? rawStratData.assumptions : []), ...movedAssumptions])
+    );
     const polishedStratData = {
       ...rawStratData,
       title: resolvedTitle,
@@ -547,6 +585,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       positioning: resolvedPositioning,
       valueProposition: resolvedValueProp,
       objectives: finalObjectives,
+      assumptions: mergedAssumptions,
     };
 
     const isOfflineOrDegraded =
@@ -608,6 +647,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         brandId: workflow.brandId,
         title: polishedStratData.title,
         sourceWorkflowId: workflow.id,
+        idempotencyKey: `wf_strategy:${workflow.id}`,
         userId: workflow.createdById,
         versionPayload: {
           ...polishedStratData,
@@ -662,8 +702,36 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       brandDocuments: brandDocs,
       brand,
     });
+    // Z51: Build clean, complete campaign name without raw prompt fragments like "...anchored to approved"
+    const cleanCampaignName = (rawName, fallbackStratTitle) => {
+      let s = String(rawName || '')
+        .replace(/\bundefined\b/gi, '')
+        .replace(/^(?:develop|create|build|plan|generate)\s+(?:a\s+)?(?:structured\s+)?campaign\s+(?:brief|plan)(?:,\s*milestones,?\s*(?:and\s*)?messaging)?\s*/i, '')
+        .replace(/\s*\banchored\s+to(?:\s+approved(?:\s+strategy(?:\s+v\d+)?)?)?.*$/i, '')
+        .replace(/\s*\bbased\s+on(?:\s+approved)?\s+strategy(?:\s+v\d+)?.*$/i, '')
+        .replace(/^\s*[-—:,;]+\s*/, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      if (!s || s.length < 4 || /\banchored\s+to\b/i.test(s)) {
+        s = fallbackStratTitle
+          ? `${safeBrandName} — ${String(fallbackStratTitle).replace(/\bStrategy\b/i, 'Campaign').trim()}`
+          : `${safeBrandName} Launch Campaign`;
+      }
+      if (!/\bcampaign\b/i.test(s) && s.length <= 76) {
+        s = `${s} Campaign`;
+      }
+      let trimmed = trimAtWordBoundary(s, 88);
+      // Remove dangling prepositions/adjectives after word-boundary trim
+      trimmed = trimmed
+        .replace(/\s+(?:anchored|to|approved|for|with|across|of|and|the|in|on|by|from|a|an)$/i, '')
+        .replace(/[\s—–:,;/-]+$/, '')
+        .trim();
+      return trimmed || `${safeBrandName} Campaign`;
+    };
+    const stratNameHint = String(ctx.strategyTitle || activeStrat?.title || '').trim();
     const campaignNameFallback =
-      ctx.requestedName || trimAtWordBoundary(`${safeBrandName} — ${polishedCampaignObjective}`, 96);
+      ctx.requestedName ||
+      cleanCampaignName(stratNameHint ? `${safeBrandName} — ${stratNameHint}` : polishedCampaignObjective, stratNameHint);
 
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
@@ -789,7 +857,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       ...aiRes.data,
       name:
         ctx.requestedName ||
-        trimAtWordBoundary(String(aiRes.data.name || '').trim(), 96) ||
+        cleanCampaignName(aiRes.data.name, stratNameHint) ||
         campaignNameFallback,
       objective: cleanedCampObj,
       coreMessage: resolvedCoreMessage,
@@ -819,6 +887,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       sourceLinks,
       name: finalCampaignData.name,
       sourceWorkflowId: workflow.id,
+      idempotencyKey: `wf_campaign:${workflow.id}`,
       userId: workflow.createdById,
       versionPayload: {
         ...finalCampaignData,
@@ -882,6 +951,27 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
       const createdItems = [];
       for (const slot of planSlots) {
+        // Z52: Skip generating duplicate ContentItem if one already exists for this plan slot / workflow topic
+        const existingSlotItem = await prisma.contentItem.findFirst({
+          where: {
+            tenantId: workflow.tenantId,
+            OR: [
+              ...(plan?.id && slot.id ? [{ contentPlanId: plan.id, slotId: slot.id }] : []),
+              {
+                sourceWorkflowId: workflow.id,
+                topic: slot.topic || '',
+              },
+            ],
+          },
+          include: {
+            versions: { orderBy: { version: 'desc' } },
+            assets: true,
+          },
+        });
+        if (existingSlotItem) {
+          createdItems.push(existingSlotItem);
+          continue;
+        }
         const slotPlatforms = Array.from(
           new Set([slot.platform, ...platforms].filter((p) => ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(String(p).toUpperCase())))
         );
@@ -915,6 +1005,10 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           scheduledFor: slot.scheduledDate || null,
           sourceWorkflowId: workflow.id,
           sourceConversationId: workflow.conversationId,
+          idempotencyKey:
+            plan?.id && slot.id
+              ? `plan_slot:${plan.id}:${slot.id}`
+              : `wf_slot:${workflow.id}:${slot.slotIndex || createdItems.length + 1}`,
           userId: workflow.createdById,
           versionPayload: generated,
           submitForApproval: true,
@@ -1102,6 +1196,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       platforms,
       attachedDocuments: ctx.attachedDocuments || [],
       sourceWorkflowId: workflow.id,
+      idempotencyKey: `wf_plan:${workflow.id}`,
       submitForApproval: submitPlan,
       userId: workflow.createdById,
       correlationId,

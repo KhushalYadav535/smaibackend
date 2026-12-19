@@ -174,6 +174,69 @@ router.get('/approvals', async (req, res) => {
   res.json({ approvals });
 });
 
+router.post('/approvals/batch-decision', async (req, res) => {
+  const input = z
+    .object({
+      approvalIds: z.array(z.string().uuid()).min(1).max(50),
+      decision: z.enum(['APPROVED', 'REJECTED', 'CHANGES_REQUESTED', 'WITHDRAWN']),
+      comments: z.string().optional(),
+      activateStrategy: z.boolean().optional(),
+    })
+    .parse(req.body || {});
+
+  const results = [];
+  for (const approvalId of Array.from(new Set(input.approvalIds))) {
+    const existingApproval = await prisma.approval.findFirst({
+      where: { id: approvalId, tenantId: req.auth.tenantId },
+    });
+    if (!existingApproval) {
+      results.push({ approvalId, title: approvalId, status: 'ERROR', error: 'Approval request not found.' });
+      continue;
+    }
+    try {
+      await assertBrandScope(req.auth.tenantId, existingApproval.brandId, req.auth.userId, req.auth.role);
+      if (input.decision === 'WITHDRAWN') {
+        if (!['OWNER', 'ADMIN', 'APPROVER', 'OPERATOR'].includes(req.auth.role)) {
+          throw new Error('Insufficient permissions to dismiss approval.');
+        }
+        await prisma.approval.update({
+          where: { id: existingApproval.id },
+          data: { status: 'WITHDRAWN' },
+        });
+        await resolveApprovalNotifications({
+          tenantId: req.auth.tenantId,
+          brandId: existingApproval.brandId,
+          approvalIds: [existingApproval.id],
+          title: existingApproval.title,
+        });
+      } else {
+        await decideApproval({
+          tenantId: req.auth.tenantId,
+          approvalId: existingApproval.id,
+          userId: req.auth.userId,
+          userRole: req.auth.role,
+          decision: input.decision,
+          comments: input.comments || `Batch ${input.decision.toLowerCase()} decision.`,
+          activateStrategy: input.activateStrategy ?? true,
+          correlationId: req.correlationId,
+        });
+      }
+      results.push({ approvalId: existingApproval.id, title: existingApproval.title, status: 'OK', decision: input.decision });
+    } catch (err) {
+      results.push({
+        approvalId: existingApproval.id,
+        title: existingApproval.title,
+        status: 'ERROR',
+        error: err?.message || 'Failed to apply decision.',
+      });
+    }
+  }
+
+  const succeededCount = results.filter((r) => r.status === 'OK').length;
+  const failedCount = results.length - succeededCount;
+  res.json({ results, succeededCount, failedCount });
+});
+
 router.post('/approvals/:approvalId/decision', async (req, res) => {
   const existingApproval = await prisma.approval.findFirst({
     where: { id: req.params.approvalId, tenantId: req.auth.tenantId },
