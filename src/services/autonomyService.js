@@ -1,5 +1,6 @@
 import { prisma } from '../config/db.js';
 import { recordAudit } from './auditService.js';
+import { resolveApprovalNotifications } from './approvalService.js';
 import { enqueuePublishJob } from './publisherService.js';
 import { evaluateQualityGate } from './qualityGateService.js';
 
@@ -354,15 +355,26 @@ export async function maybeAutoApproveContentAtAutonomy({
     prisma.contentVersion.update({ where: { id: ver.id }, data: { status: 'APPROVED', qualityGateStatus: 'PASSED' } }),
     ...(approvalId
       ? [
-          prisma.approvalRequest.updateMany({
+          prisma.approval.updateMany({
             where: { id: approvalId, tenantId, status: 'PENDING' },
             data: {
               status: 'APPROVED',
-              decisionNote: `Auto-approved under brand autonomy level ${brand.autonomyLevel} after QA gate pass.`,
-              decidedAt: new Date(),
-              decidedById: userId,
+              policy: `AUTO_APPROVED_${brand.autonomyLevel}`,
             },
           }),
+          ...(userId
+            ? [
+                prisma.approvalDecision.create({
+                  data: {
+                    tenantId,
+                    approvalId,
+                    decidedById: userId,
+                    decision: 'APPROVED',
+                    comments: `Auto-approved under brand autonomy level ${brand.autonomyLevel} after QA gate pass.`,
+                  },
+                }),
+              ]
+            : []),
         ]
       : []),
   ]);
@@ -381,6 +393,15 @@ export async function maybeAutoApproveContentAtAutonomy({
       }).catch(() => null);
       if (q?.job) queuedJobs.push(q.job);
     }
+  }
+
+  if (approvalId) {
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId,
+      approvalIds: [approvalId],
+      title: `Content: ${item.topic}`,
+    }).catch(() => {});
   }
 
   await recordAudit({

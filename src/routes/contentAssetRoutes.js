@@ -280,8 +280,20 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
       coreCopyDraft: input.coreCopy || '',
     });
   } else {
+    // Z58: Manual Create Post (AI copy off) honors objective & CTA cleanly instead of emitting topic-only filler
+    const manualBody = String(input.coreCopy || '').trim()
+      ? String(input.coreCopy).trim()
+      : [
+          input.topic,
+          input.objective && input.objective.trim().toLowerCase() !== input.topic.trim().toLowerCase()
+            ? input.objective.trim()
+            : null,
+          input.cta ? input.cta.trim() : null,
+        ]
+          .filter(Boolean)
+          .join(' — ');
     versionPayload = {
-      coreCopy: input.coreCopy || input.topic,
+      coreCopy: manualBody,
       cta: input.cta || '',
       hashtags: input.hashtags || [],
       creativeBrief: input.creativeBrief || '',
@@ -289,12 +301,14 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
         input.platformVariants ||
         selectedPlatforms.map((p) => ({
           platform: p,
-          copy: input.coreCopy || input.topic,
+          copy: manualBody,
           cta: input.cta || '',
           hashtags: input.hashtags || [],
           formatTip: '',
         })),
-      rationale: 'Created manually in Content Studio.',
+      rationale: String(input.coreCopy || '').trim()
+        ? 'Created manually in Content Studio.'
+        : 'Built from supplied Topic / Objective / CTA brief fields (AI copy disabled) — review and customize before publishing.',
     };
   }
 
@@ -339,6 +353,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
 
   res.status(201).json({
     contentItem: { ...fresh, assets: fresh.assets.map(serializeAsset) },
+    autonomy: item._autonomy || { autoApproved: false },
   });
 });
 
@@ -692,7 +707,7 @@ router.post(
       correlationId: req.correlationId,
     });
 
-    res.status(201).json({ asset });
+    res.status(asset._deduplicated ? 200 : 201).json({ asset, deduplicated: Boolean(asset._deduplicated) });
   }
 );
 

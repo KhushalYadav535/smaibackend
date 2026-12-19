@@ -640,8 +640,9 @@ export async function createContentRecord({
     });
   });
 
+  let autonomyResult = { autoApproved: false };
   if (submitForApproval) {
-    await createApprovalRequest({
+    const approval = await createApprovalRequest({
       tenantId,
       businessId,
       brandId,
@@ -653,6 +654,19 @@ export async function createContentRecord({
       workflowId: sourceWorkflowId,
       requestedById: userId,
       correlationId,
+    });
+    // Z65: Wire L2+/L3+ autonomy auto-approval into create-with-submit and slot-generation paths too
+    autonomyResult = await maybeAutoApproveContentAtAutonomy({
+      tenantId,
+      brandId,
+      contentItemId: item.id,
+      contentVersion: 1,
+      approvalId: approval?.id || null,
+      userId,
+      correlationId,
+    }).catch((err) => {
+      console.error('maybeAutoApproveContentAtAutonomy failed (create):', err?.message);
+      return { autoApproved: false, error: err?.message };
     });
   }
 
@@ -667,6 +681,24 @@ export async function createContentRecord({
     objectVersion: 1,
     correlationId,
   });
+
+  if (autonomyResult?.autoApproved) {
+    const freshItem = await prisma.contentItem.findUnique({
+      where: { id: item.id },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        assets: true,
+        campaign: { select: { id: true, name: true } },
+        contentPlan: { select: { id: true, title: true } },
+        slot: true,
+        postRecords: { orderBy: { postedAt: 'desc' } },
+      },
+    });
+    if (freshItem) {
+      Object.defineProperty(freshItem, '_autonomy', { value: autonomyResult, enumerable: false });
+      return freshItem;
+    }
+  }
 
   return item;
 }
@@ -884,7 +916,10 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     approvalId: approval?.id || null,
     userId,
     correlationId,
-  }).catch(() => ({ autoApproved: false }));
+  }).catch((err) => {
+    console.error('maybeAutoApproveContentAtAutonomy failed (submit):', err?.message);
+    return { autoApproved: false, error: err?.message };
+  });
 
   return {
     contentId: item.id,
@@ -965,15 +1000,24 @@ export async function createContentPlanWithAI({
   userId = null,
   correlationId = null,
 }) {
-  // Z52: Idempotent guard so re-running/resuming a workflow stage never creates duplicate content plans
-  const resolvedIdemKey = idempotencyKey || (sourceWorkflowId ? `wf_plan:${sourceWorkflowId}` : null);
-  if (resolvedIdemKey || sourceWorkflowId) {
+  // Z52 / Z68: Idempotent guard so re-running/resuming a workflow or campaign approval never creates duplicate content plans
+  const resolvedIdemKey =
+    idempotencyKey ||
+    (sourceWorkflowId
+      ? `wf_plan:${sourceWorkflowId}`
+      : campaignId && sourceCampaignVersion
+        ? `camp_plan:${campaignId}:v${sourceCampaignVersion}`
+        : null);
+  if (resolvedIdemKey || sourceWorkflowId || (campaignId && sourceCampaignVersion)) {
     const existing = await prisma.contentPlan.findFirst({
       where: {
         tenantId,
         OR: [
           ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
           ...(sourceWorkflowId ? [{ sourceWorkflowId }] : []),
+          ...(campaignId && sourceCampaignVersion
+            ? [{ campaignId, status: { notIn: ['REJECTED'] } }]
+            : []),
         ],
       },
       include: { slots: { orderBy: { slotIndex: 'asc' } }, campaign: { select: { id: true, name: true } } },

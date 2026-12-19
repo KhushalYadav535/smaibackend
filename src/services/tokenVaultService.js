@@ -148,6 +148,15 @@ export async function refreshSocialAccountToken({ accountId, tenantId = null, co
     return { ok: false, errorCode: 'NOT_FOUND', humanMessage: 'Social account not found.' };
   }
 
+  if (!account.encryptedToken && !account.encryptedRefreshToken) {
+    const msg = `No OAuth token stored for this handle-only ${account.platform} account — reconnect via OAuth to enable automatic refresh and publishing.`;
+    await prisma.socialAccount.update({
+      where: { id: account.id },
+      data: { lastError: msg },
+    });
+    return { ok: false, degraded: true, errorCode: 'HANDLE_ONLY_ACCOUNT', humanMessage: msg };
+  }
+
   if (account.platform === 'LINKEDIN') {
     const refreshToken = decryptSecret(account.encryptedRefreshToken);
     if (!refreshToken) {

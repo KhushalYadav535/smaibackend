@@ -262,6 +262,7 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
 
   const deleteIds = [];
   const seenKeys = new Set();
+  const unreadNotificationsByBrand = {};
   let unreadNotifications = 0;
 
   for (const n of rawNotifications) {
@@ -295,7 +296,12 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       continue;
     }
     seenKeys.add(dedupeKey);
-    if (!n.isRead) unreadNotifications += 1;
+    if (!n.isRead) {
+      unreadNotifications += 1;
+      if (n.brandId) {
+        unreadNotificationsByBrand[n.brandId] = (unreadNotificationsByBrand[n.brandId] || 0) + 1;
+      }
+    }
   }
 
   if (deleteIds.length > 0) {
@@ -317,6 +323,7 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
     businesses,
     counts: {
       unreadNotifications,
+      unreadNotificationsByBrand,
       pendingApprovals,
       pendingApprovalsByBrand,
     },

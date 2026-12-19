@@ -720,7 +720,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       if (!/\bcampaign\b/i.test(s) && s.length <= 76) {
         s = `${s} Campaign`;
       }
-      let trimmed = trimAtWordBoundary(s, 88);
+      let trimmed = trimAtWordBoundary(s, 64);
       // Remove dangling prepositions/adjectives after word-boundary trim
       trimmed = trimmed
         .replace(/\s+(?:anchored|to|approved|for|with|across|of|and|the|in|on|by|from|a|an)$/i, '')

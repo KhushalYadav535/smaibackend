@@ -287,11 +287,19 @@ router.delete('/approvals/:approvalId', requireRole('OWNER', 'ADMIN', 'APPROVER'
 
 router.get('/notifications', async (req, res) => {
   await syncAndCleanupNotifications(req.auth.tenantId);
+  const requestedBrandId = req.query.brandId ? String(req.query.brandId).trim() : null;
+  const scopeAll = String(req.query.scope || '').toLowerCase() === 'all';
+  if (requestedBrandId && !scopeAll) {
+    await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId, req.auth.role);
+  }
   const [rawNotifications, activeBrands] = await Promise.all([
     prisma.notification.findMany({
-      where: { tenantId: req.auth.tenantId },
+      where: {
+        tenantId: req.auth.tenantId,
+        ...(requestedBrandId && !scopeAll ? { brandId: requestedBrandId } : {}),
+      },
       orderBy: { createdAt: 'desc' },
-      take: 40,
+      take: 200,
     }),
     prisma.brand.findMany({
       where: { tenantId: req.auth.tenantId },
@@ -310,6 +318,7 @@ router.get('/notifications', async (req, res) => {
       .replace(/\s{2,}/g, ' ')
       .trim() || fallback;
 
+  let unreadCount = 0;
   for (const n of rawNotifications) {
     if (n.brandId && !validBrands.has(n.brandId)) continue;
     const cleanTitle = sanitizeNotifText(n.title, 'Agency Update');
@@ -327,10 +336,11 @@ router.get('/notifications', async (req, res) => {
         : `${n.type}::${n.brandId || ''}::${cleanTitle.toLowerCase()}`;
     if (seenKeys.has(dedupeKey)) continue;
     seenKeys.add(dedupeKey);
+    if (!n.isRead) unreadCount += 1;
     notifications.push({ ...n, title: cleanTitle, message: cleanMessage });
   }
 
-  res.json({ notifications });
+  res.json({ notifications, unreadCount, scope: requestedBrandId && !scopeAll ? 'brand' : 'all' });
 });
 
 router.post('/notifications/:id/read', async (req, res) => {
@@ -342,8 +352,16 @@ router.post('/notifications/:id/read', async (req, res) => {
 });
 
 router.post('/notifications/read-all', async (req, res) => {
+  const brandId = (req.body?.brandId || req.query?.brandId || '').toString().trim() || null;
+  if (brandId) {
+    await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId, req.auth.role);
+  }
   const updated = await prisma.notification.updateMany({
-    where: { tenantId: req.auth.tenantId, isRead: false },
+    where: {
+      tenantId: req.auth.tenantId,
+      isRead: false,
+      ...(brandId ? { brandId } : {}),
+    },
     data: { isRead: true },
   });
   res.json({ updated: updated.count });

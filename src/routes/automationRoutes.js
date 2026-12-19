@@ -87,7 +87,8 @@ router.post('/social-accounts/:accountId/refresh', requireRole('OWNER', 'ADMIN',
     tenantId: req.auth.tenantId,
     correlationId: req.correlationId,
   });
-  res.status(result.ok ? 200 : 400).json(result);
+  // Z69: Return labelled degraded payload as 200 so UI renders the exact humanMessage instead of raw "Request failed (400)"
+  res.status(result.errorCode === 'NOT_FOUND' ? 404 : 200).json(result);
 });
 
 router.post('/brands/:brandId/social-accounts/refresh-all', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {

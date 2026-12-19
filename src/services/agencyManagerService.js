@@ -248,8 +248,8 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
   const lower = messageText.toLowerCase();
   const { isConsultativeAdviceAsk, isExplicitProfileShare, asksDifferentWorkflow } = isConsultativePivotMessage(messageText);
 
-  // If answering a pending clarification question, preserve original intent and merge answer — UNLESS user pivoted to a different topic/advice ask!
-  if (pendingClarification && !isConsultativeAdviceAsk && !isExplicitProfileShare && !asksDifferentWorkflow) {
+  // If answering a pending clarification question, preserve original intent and merge answer — UNLESS user explicitly pivoted to a different workflow!
+  if (pendingClarification && !isConsultativeAdviceAsk && !asksDifferentWorkflow) {
     const platforms = [];
     if (lower.includes('linkedin')) platforms.push('LINKEDIN');
     if (lower.includes('instagram') || lower.includes('ig')) platforms.push('INSTAGRAM');
@@ -260,19 +260,24 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
       messageText,
       ctx.brand.preferredChannels
     );
+    const origIntent = pendingClarification.originalIntent || 'STRATEGY';
     return {
-      intent: pendingClarification.originalIntent || 'STRATEGY',
-      riskClass: 'MATERIAL_RECORD_CHANGE',
+      intent: origIntent,
+      riskClass: origIntent === 'AD_SIMULATION' ? 'RECOMMENDATION' : 'MATERIAL_RECORD_CHANGE',
       needsClarification: false,
       clarificationQuestion: null,
       extractedParams: {
         objective: messageText,
         topic: messageText,
         platforms: platforms.length ? platforms : ctx.brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM'],
-        channel: channel || 'MULTI_CHANNEL',
-        adChannels: mentionedChannels?.length >= 2 ? mentionedChannels : null,
-        budget: parsedBudget || 1500,
-        durationDays: parsedDurationDays || 30,
+        ...(origIntent === 'AD_SIMULATION'
+          ? {
+              channel: channel || 'MULTI_CHANNEL',
+              adChannels: mentionedChannels?.length >= 2 ? mentionedChannels : null,
+              budget: parsedBudget || 1500,
+              durationDays: parsedDurationDays || 30,
+            }
+          : {}),
       },
     };
   }
@@ -331,7 +336,11 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
     };
   }
 
-  const isExplicitSimulation = /\b(simulat|forecast|project|hypothetical|what\s+if|ad\s+spend|ad\s+budget|budget\s+of|\$\s*\d+)\b/i.test(lower);
+  // Z54: Only route to AD_SIMULATION on an explicit simulation/forecast request or spend modeling ask —
+  // never hijack a strategy goal or onboarding message simply because it mentions the word "budget".
+  const isExplicitSimulation =
+    /\b(simulat(?:e|ion|ing)|forecast|project(?:ion|ed)?|hypothetical|what\s+if|model\s+(?:an?\s+)?ad)\b/i.test(lower) ||
+    (/\$\s*\d{2,}/.test(lower) && /\b(ad|ads|spend|budget|campaign\s+test|days?)\b/i.test(lower));
   const isPerformanceQuestion =
     /\b(performance|metric|metrics|analytic|insight|roi\s+report|top\s+performing\s+channel|\bctr\b|\bcpc\b|\bcpl\b|cost\s+per\s+lead|cost\s+per\s+click)\b/i.test(lower);
 
@@ -348,10 +357,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
     };
   }
 
-  if (
-    (lower.includes('ad') || isExplicitSimulation) &&
-    (lower.includes('budget') || lower.includes('simulat') || lower.includes('spend') || /\$\s*\d+/.test(lower))
-  ) {
+  if (isExplicitSimulation && !/\b(strategy|marketing\s+plan|goal|objective)\b/i.test(lower)) {
     const { parsedBudget, parsedDurationDays, channel, mentionedChannels } = extractAdParameters(
       messageText,
       ctx.brand.preferredChannels
@@ -846,10 +852,10 @@ async function executeHandleAgencyConversationMessage({
 
   // 2. Classify intent, risk, and whether material clarification is needed
   const pivotSignals = isConsultativePivotMessage(messageText);
+  // Z54: Keep onboarding / clarification answers bound to the asking stage (never hijack as PROFILE_UPDATE or AD_SIMULATION)
   const pendingClarification =
     conversation.pendingClarification &&
     !pivotSignals.isConsultativeAdviceAsk &&
-    !pivotSignals.isExplicitProfileShare &&
     !pivotSignals.asksDifferentWorkflow
       ? conversation.pendingClarification
       : null;
@@ -914,6 +920,42 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
   let analysis = analysisRes.data;
   if (skipClarification && analysis.needsClarification) {
     analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
+  }
+
+  // Z53: Deterministic backstop when user explicitly asks only to confirm attachments / quote text / create nothing
+  const asksReadOnlyConfirmNoCreate =
+    /\b(?:create\s+nothing|do\s+not\s+create|don'?t\s+create|no\s+new\s+(?:workflow|strategy|campaign|post|records?)|only\s+(?:confirm|quote|read|review|list|summarize)|just\s+(?:confirm|quote|read|review|list))\b/i.test(
+      messageText
+    );
+  if (!regenerateReply && asksReadOnlyConfirmNoCreate) {
+    analysis = {
+      ...analysis,
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { ...(analysis.extractedParams || {}), objective: messageText },
+    };
+  }
+
+  // Z54: If replying to a pending clarification (e.g., STRATEGY onboarding goal mentioning "budget"),
+  // never let keyword "budget" hijack it into AD_SIMULATION.
+  if (
+    !regenerateReply &&
+    pendingClarification &&
+    pendingClarification.originalIntent &&
+    pendingClarification.originalIntent !== 'AD_SIMULATION' &&
+    analysis.intent === 'AD_SIMULATION' &&
+    !/\bsimulat(?:e|ion|ing)|forecast|hypothetical\b/i.test(messageText)
+  ) {
+    analysis = {
+      ...analysis,
+      intent: pendingClarification.originalIntent,
+      riskClass: 'MATERIAL_RECORD_CHANGE',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { ...(analysis.extractedParams || {}), objective: messageText },
+    };
   }
 
   // Deterministic publish-routing backstop so "publish ... approved launch post" never misroutes to CAMPAIGN or POST_GENERATION
@@ -1380,7 +1422,8 @@ Remember:
           ? '\n- Provide a fresh, varied consultative angle and actionable next-step guidance without duplicating prior phrasing.'
           : ''
       }
-- When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly instead of claiming you cannot view images.`,
+- When attached images are included (via attachedImages metadata or multimodal image content), inspect and describe the visual elements directly instead of claiming you cannot view images.
+- When attachedDocuments or attachedImages are present and the user asks to confirm filenames, quote text (such as a Key Message), or says "create nothing", list every attached filename verbatim, quote any requested Key Message character-for-character from attachedDocuments.excerpt / facts, and confirm no new deliverables were created.`,
       userPrompt: enrichedUserPrompt,
       imageParts: assetImageParts,
       offlineFallback: () => {
@@ -1400,9 +1443,34 @@ Remember:
             : '';
           return `Looking at **${ctx.brand.name}** with fresh eyes:${wfSummary} With ${ctx.confirmedFacts.length} verified Brand Brain insights loaded, my recommendation is to review any items awaiting approval first, then focus on your highest-leverage channel mix.`;
         }
-        if (attachedAssetsSummary.length > 0) {
-          const img = attachedAssetsSummary[0];
-          return `For **${ctx.brand.name}**, reviewing attached visual **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'The visual is attached and ready to anchor an upcoming post or campaign brief.'} Would you like me to draft post copy tailored around this visual?`;
+        if (attachedAssetsSummary.length > 0 || attachedDocsSummary.length > 0) {
+          const allNames = [
+            ...attachedDocsSummary.map((d) => d.title),
+            ...attachedAssetsSummary.map((a) => a.filename),
+          ];
+          const parts = [`Confirmed attached file(s) for **${ctx.brand.name}**: ${allNames.map((n) => `**${n}**`).join(', ')}.`];
+          for (const d of attachedDocsSummary) {
+            const rawText = stripInternalMarkup(d.excerpt || '');
+            const kmMatch = rawText.match(/key\s+message\s*:\s*([^\n\r]+)/i);
+            const kmFact = d.facts.find((f) => /key\s+message/i.test(f));
+            if (kmMatch) {
+              parts.push(`Key Message from **${d.title}**: "${kmMatch[1].trim()}"`);
+            } else if (kmFact) {
+              parts.push(`From **${d.title}**: "${kmFact.replace(/^key\s+message\s*:\s*/i, '').trim()}"`);
+            } else if (rawText) {
+              parts.push(`Excerpt from **${d.title}**: "${rawText.slice(0, 220)}"`);
+            }
+          }
+          if (attachedAssetsSummary.length > 0) {
+            const img = attachedAssetsSummary[0];
+            parts.push(
+              `Image **${img.filename}**${img.dimensions ? ` (${img.dimensions})` : ''}: ${img.visualDescription || img.altText || img.captionSuggestion || 'Received and ready for review.'}`
+            );
+          }
+          if (asksReadOnlyConfirmNoCreate) {
+            parts.push('Per your instruction, **no new workflows, strategies, campaigns, or content records were created**.');
+          }
+          return parts.join('\n\n');
         }
         const pendingCount = relationshipMemory.pendingApprovals.length;
         const m = relationshipMemory.metricsSummary;

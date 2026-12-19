@@ -6572,3 +6572,377 @@ test('40. Post-MVP native automation (§1–§10): cross-tenant isolation, Idemp
   const exec2 = await executeProactiveProposal({ tenantId: tenantA, proposalId: draftProp.id, userId: userA, autoMode: false });
   assert.equal(exec2.executed, false);
 });
+
+test('41. Run 21 QA fixes (TEST22): Z65 L2/L3 auto-approve, Z66/Z40 QA ratio & proactive execution, Z53/Z54 chat attachments & onboarding routing, Z67 brand-scoped notifications, Z68 campaign plan dedupe, Z69 handle-only refresh 200 degraded, Z58 manual post brief, Z59 asset dedupe flag', async () => {
+  const uniq = Date.now() + 4141;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run21 Owner',
+      email: `run21_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run21 Tenant ${uniq}`,
+      businessName: 'Run21 Biz',
+      brandName: 'TEST22 Bottle',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Create second brand for Z67 brand-scoped notifications verification
+  const brand2Res = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'Other Brand R21', preferredChannels: ['LINKEDIN'] },
+  });
+  assert.equal(brand2Res.status, 201);
+  const brand2Id = brand2Res.data.brand.id;
+
+  // Z65 (L2_AUTO_APPROVE): create-with-submit AND resubmit both auto-approve & resolve prisma.approval
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L2_AUTO_APPROVE', manualOverride: true },
+  });
+  const l2Create = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'TEST22 Bottle Launch',
+      objective: 'Introduce TEST22 Bottle insulated hydration to teams',
+      cta: 'Explore TEST22 Bottle',
+      coreCopy: 'Carry clean water all day with TEST22 Bottle insulated stainless steel design built for busy teams.',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(l2Create.status, 201);
+  assert.equal(l2Create.data.autonomy?.autoApproved, true, 'Z65: L2 create-with-submit must auto-approve');
+  assert.equal(l2Create.data.contentItem.status, 'APPROVED');
+  const l2Approval = await prisma.approval.findFirst({
+    where: { tenantId, objectType: 'CONTENT', objectId: l2Create.data.contentItem.id },
+  });
+  assert.equal(l2Approval?.status, 'APPROVED');
+  assert.equal(l2Approval?.policy, 'AUTO_APPROVED_L2_AUTO_APPROVE');
+
+  // Resubmit path (DRAFT -> POST /content/:id/submit) at L2
+  const draftPost = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'TEST22 Resubmit Test',
+    objective: 'Verify resubmit auto-approves at L2',
+    platforms: ['LINKEDIN'],
+    userId,
+    submitForApproval: false,
+    versionPayload: {
+      coreCopy: 'Upgrade daily office hydration with durable TEST22 Bottle refills and zero single-use plastic waste.',
+      cta: 'Learn more',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Upgrade daily office hydration with durable TEST22 Bottle refills and zero single-use plastic waste.' },
+      ],
+    },
+  });
+  const l2Sub = await submitContentForApproval({ tenantId, contentId: draftPost.id, userId });
+  assert.equal(l2Sub.status, 'APPROVED');
+  assert.equal(l2Sub.autonomy?.autoApproved, true);
+
+  // Z65 (L3_AUTO_PUBLISH): auto-approves AND enqueues publish job
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L3_AUTO_PUBLISH', manualOverride: true },
+  });
+  const l3Create = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'TEST22 L3 Auto Queue',
+      coreCopy: 'Simple durable hydration for modern teams with TEST22 Bottle insulated stainless steel construction.',
+      cta: 'See specs',
+      platforms: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(l3Create.status, 201);
+  assert.equal(l3Create.data.autonomy?.autoApproved, true);
+  const queuedL3 = await prisma.publishJob.findFirst({
+    where: { tenantId, contentItemId: l3Create.data.contentItem.id, platform: 'LINKEDIN' },
+  });
+  assert.ok(queuedL3?.id, 'Z65: L3_AUTO_PUBLISH must enqueue PublishJob automatically');
+
+  // Switch back to L1_ASSIST for remaining checks
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L1_ASSIST', manualOverride: false },
+  });
+
+  // Z66 + Z40: Punchy repeated brand copy across 2 identical variants PASSES; bad copy routes proactive to human review; junk blocks
+  await api(`/brands/${brandId}`, {
+    method: 'PATCH',
+    token,
+    body: { keyMessages: ['Refill TEST22 Bottle daily'] },
+  });
+  const shortBrandCopy = 'Holiday Season is here! Refill TEST22 Bottle daily with TEST22 Bottle. Explore TEST22 Bottle today #TEST22Bottle #HolidaySeason';
+  const z66Qa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z66_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'TEST22 Bottle — Holiday Season',
+      coreCopy: shortBrandCopy,
+      cta: 'Explore TEST22 Bottle today',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: shortBrandCopy },
+        { platform: 'INSTAGRAM', copy: shortBrandCopy },
+      ],
+    },
+  });
+  assert.equal(z66Qa.passed, true, `Z66: Legitimate short copy repeated across variants must pass, got: ${z66Qa.criticalIssues.join('; ')}`);
+
+  // Bad proactive draft must NOT dead-end in PROPOSED — must save as NEEDS_REVIEW draft
+  const badSig = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalType: 'FESTIVAL_CALENDAR',
+      title: 'Blocked Draft Test',
+      summary: 'Synthetic QA-blocked proposal',
+      confidence: 0.8,
+      dedupeKey: `bad_sig_${uniq}`,
+    },
+  });
+  const badProp = await prisma.proactiveProposal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalId: badSig.id,
+      triggerSummary: 'Bad claim draft',
+      suggestedAction: 'Review claim',
+      actionType: 'DRAFT_POST',
+      rationale: 'Test graceful human-review fallback.',
+      expectedImpact: 'Zero dead-end proposals.',
+      riskClass: 'LOW',
+      confidence: 0.8,
+      prewrittenDraft: {
+        topic: 'Bad Miracle Draft',
+        coreCopy: 'asdf qwer zxcv guaranteed cure 100% miracle solution',
+        cta: 'Buy now',
+        platforms: ['LINKEDIN'],
+      },
+    },
+  });
+  const badExec = await executeProactiveProposal({ tenantId, proposalId: badProp.id, userId, autoMode: false });
+  assert.equal(badExec.executed, true);
+  assert.equal(badExec.routedToHumanReview, true);
+  assert.ok(badExec.executedContentId);
+
+  // Z53: Chat attachment + "only confirm both filenames and quote key message, create nothing" => GENERAL_QUESTION, 0 workflows
+  const briefDoc = await ingestKnowledgeFile({
+    tenantId,
+    businessId,
+    brandId,
+    file: {
+      buffer: Buffer.from('Key Message: TEST22-ONLY refill, reuse, repeat.\nAudience: Ops teams.\n', 'utf8'),
+      mimetype: 'text/plain',
+      originalname: 'TEST22-brief.txt',
+      size: 68,
+    },
+    title: 'TEST22-brief.txt',
+    userId,
+  });
+  const tinyPng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+  const imgAsset = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    file: { buffer: tinyPng, mimetype: 'image/png', originalname: 'TEST22-photo.png', size: tinyPng.length },
+    runAiAnalysis: false,
+    userId,
+  });
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Z53 Attachment Confirm Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  const z53Turn = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: convId,
+    userId,
+    messageText: 'Only confirm both filenames and quote the key message verbatim, create nothing.',
+    attachmentIds: [briefDoc.id, imgAsset.id],
+  });
+  assert.equal(z53Turn.workflow, null, 'Z53: "create nothing" must spawn zero workflows');
+  assert.equal(z53Turn.assistantMessage.intent, 'GENERAL_QUESTION');
+  assert.match(z53Turn.assistantMessage.content, /TEST22-brief\.txt/);
+  assert.match(z53Turn.assistantMessage.content, /TEST22-photo\.png/);
+  assert.match(z53Turn.assistantMessage.content, /TEST22-ONLY refill, reuse, repeat\./);
+
+  // Z54: Answering a pending STRATEGY clarification with the word "budget" must NOT hijack into AD_SIMULATION
+  const conv2 = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Z54 Onboarding Thread' },
+  });
+  await prisma.conversation.update({
+    where: { id: conv2.data.conversation.id },
+    data: {
+      pendingClarification: {
+        field: 'objective',
+        question: 'What is your primary 90-day goal?',
+        whyItMatters: 'Aligns strategy',
+        required: true,
+        suggestedOptions: ['Grow leads'],
+        originalIntent: 'STRATEGY',
+        originalRequest: 'Create marketing strategy',
+      },
+    },
+  });
+  const z54Turn = await handleAgencyConversationMessage({
+    tenantId,
+    conversationId: conv2.data.conversation.id,
+    userId,
+    messageText: 'Our goal is to grow qualified B2B leads within a lean marketing budget.',
+  });
+  assert.equal(z54Turn.assistantMessage.intent, 'STRATEGY', 'Z54: keyword "budget" in strategy answer must NOT hijack to AD_SIMULATION');
+  assert.notEqual(z54Turn.workflow?.intent, 'AD_SIMULATION');
+
+  // Z67 + Z61: Notifications strictly brand-scoped with exact unreadCount
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId,
+    type: 'PROACTIVE_REMINDER',
+    title: 'Brand1 Alert R21',
+    message: 'Scoped to Brand 1',
+  });
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId: brand2Id,
+    type: 'PROACTIVE_REMINDER',
+    title: 'Brand2 Alert R21',
+    message: 'Scoped to Brand 2',
+  });
+  const nBrand1 = await api(`/notifications?brandId=${brandId}`, { token });
+  assert.equal(nBrand1.status, 200);
+  assert.ok(nBrand1.data.notifications.every((n) => n.brandId === brandId));
+  assert.equal(
+    nBrand1.data.unreadCount,
+    nBrand1.data.notifications.filter((n) => !n.isRead).length
+  );
+  await api('/notifications/read-all', { method: 'POST', token, body: { brandId } });
+  const nBrand2After = await api(`/notifications?brandId=${brand2Id}`, { token });
+  assert.ok(nBrand2After.data.notifications.some((n) => !n.isRead), 'Marking Brand 1 read must leave Brand 2 unread');
+
+  // Z68: createContentPlanWithAI dedupes per campaignId + sourceCampaignVersion
+  const camp = await prisma.campaign.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      name: 'Z68 Dedupe Campaign',
+      status: 'APPROVED',
+      currentVersion: 1,
+    },
+  });
+  const p1 = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    campaignId: camp.id,
+    sourceCampaignVersion: 1,
+    objective: '2-week plan for Z68 Dedupe Campaign',
+    platforms: ['LINKEDIN'],
+    horizonWeeks: 1,
+    cadencePerWeek: 2,
+    userId,
+  });
+  const p2 = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    campaignId: camp.id,
+    sourceCampaignVersion: 1,
+    objective: 'Duplicate campaign approval dispatch plan',
+    platforms: ['LINKEDIN'],
+    horizonWeeks: 1,
+    cadencePerWeek: 2,
+    userId,
+  });
+  assert.equal(p1.id, p2.id, 'Z68: campaign approval plan dispatch must be idempotent');
+
+  // Z69: Refresh on handle-only account returns HTTP 200 with labelled degraded humanMessage
+  const handleAcc = await api(`/brands/${brandId}/social-accounts`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      accountHandle: '@test22handleonly',
+      displayName: 'Handle Only LinkedIn',
+    },
+  });
+  assert.equal(handleAcc.status, 201);
+  const refRes = await api(`/social-accounts/${handleAcc.data.account.id}/refresh`, {
+    method: 'POST',
+    token,
+  });
+  assert.equal(refRes.status, 200, 'Z69: handle-only refresh should return labelled degraded 200, not raw 400');
+  assert.equal(refRes.data.ok, false);
+  assert.equal(refRes.data.degraded, true);
+  assert.match(String(refRes.data.humanMessage || ''), /handle-only/i);
+
+  // Z58: Manual Create Post (AI copy off) incorporates objective + CTA honestly
+  const manPost = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Manual Brief Topic',
+      objective: 'Drive wholesale inquiries from eco grocers',
+      cta: 'Request catalog',
+      platforms: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(manPost.status, 201);
+  const manVer = manPost.data.contentItem.versions[0];
+  assert.match(manVer.coreCopy, /wholesale inquiries/i);
+  assert.match(manVer.coreCopy, /Request catalog/i);
+  assert.match(manVer.rationale, /AI copy disabled/i);
+
+  // Z59: Re-uploading identical asset flags deduplicated: true
+  const reup = await saveUploadedCreativeAsset({
+    tenantId,
+    businessId,
+    brandId,
+    file: { buffer: tinyPng, mimetype: 'image/png', originalname: 'TEST22-photo.png', size: tinyPng.length },
+    runAiAnalysis: false,
+    userId,
+  });
+  assert.equal(reup._deduplicated, true, 'Z59: identical asset re-upload must flag _deduplicated');
+
+  // §2.4: Unauthenticated scheduler tick must fail closed (401 or 503 when secret unset)
+  const tickNoAuth = await fetch(`${baseUrl}/internal/scheduler/tick`, { method: 'POST' });
+  assert.ok([401, 503].includes(tickNoAuth.status), `Expected 401/503, got ${tickNoAuth.status}`);
+});

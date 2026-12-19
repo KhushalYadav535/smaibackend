@@ -289,7 +289,9 @@ export async function saveUploadedCreativeAsset({
       include: { variants: true },
     });
     if (existingOnItem) {
-      return serializeAsset(existingOnItem);
+      const out = serializeAsset(existingOnItem);
+      Object.defineProperty(out, '_deduplicated', { value: true, enumerable: false });
+      return out;
     }
   }
 
@@ -340,7 +342,9 @@ export async function saveUploadedCreativeAsset({
             include: { variants: true },
           })
         : existingAsset;
-    return serializeAsset(updatedExisting);
+    const out = serializeAsset(updatedExisting);
+    Object.defineProperty(out, '_deduplicated', { value: true, enumerable: false });
+    return out;
   }
 
   const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
@@ -702,7 +706,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
               messages: [
                 {
                   role: 'user',
-                  content: `Create a high-craft square social media marketing visual for "${brand.name}" (primary accent color ${accent}). Art direction: ${c.imagePrompt}. Clean studio lighting, crisp modern composition, no garbled or tiny text overlays, no watermarks.`,
+                  content: `Create a clean, high-craft square social media visual for "${brand.name}" (primary accent color ${accent}). Art direction: ${c.imagePrompt}. Clean studio lighting, modern minimal editorial composition. CRITICAL: ZERO text, NO words, NO letters, NO numbers, NO typography, NO watermarks, NO logos inside the image.`,
                 },
               ],
             }),

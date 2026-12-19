@@ -47,7 +47,7 @@ const COMMON_CONSONANT_CLUSTERS_RE =
  * Detects gibberish / keyboard-mash / nonsensical filler text across deliverables (Z40).
  * Tuned to avoid false positives on valid English words like "strengths", "benchmarks", "breakthroughs".
  */
-export function detectGibberish(text) {
+export function detectGibberish(text, { exemptTerms = [] } = {}) {
   const clean = String(text || '').trim();
   if (!clean) return { isGibberish: false, reason: null };
 
@@ -91,13 +91,25 @@ export function detectGibberish(text) {
     }
   }
 
-  const tokens = clean.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
-  if (tokens.length >= 6) {
+  // Z66/Z40: Exempt brand name, key messages, URLs, and hashtags; apply ratio only above length floor (>= 18 words)
+  // so punchy short marketing copy repeating brand terms is never false-blocked as gibberish.
+  let ratioText = clean.toLowerCase().replace(/https?:\/\/\S+/gi, ' ').replace(/#[\p{L}\p{N}_-]+/gu, ' ');
+  for (const term of exemptTerms) {
+    const t = String(term || '').trim().toLowerCase();
+    if (t.length >= 3) {
+      ratioText = ratioText.split(t).join(' ');
+    }
+  }
+  const tokens = ratioText
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3);
+  if (tokens.length >= 18) {
     const uniqueRatio = new Set(tokens).size / tokens.length;
-    if (uniqueRatio <= 0.30) {
+    if (uniqueRatio < 0.25) {
       return {
         isGibberish: true,
-        reason: 'Content appears to be repetitive filler text (low unique word ratio).',
+        reason: `Content appears to be repetitive filler text (low unique word ratio ${uniqueRatio.toFixed(2)}).`,
       };
     }
   }
@@ -166,6 +178,7 @@ export async function evaluateQualityGate({
     prisma.brand.findFirst({
       where: { id: brandId, tenantId },
       select: {
+        name: true,
         businessId: true,
         shareBusinessFacts: true,
         description: true,
@@ -227,10 +240,15 @@ export async function evaluateQualityGate({
     .toLowerCase();
 
   const combinedText = collectObjectText(objectType, payload);
+  const exemptTerms = [
+    brand?.name || '',
+    ...normalizeStrings(brand?.keyMessages),
+    ...(payload?.cta ? [String(payload.cta)] : []),
+  ].filter(Boolean);
 
-  // 1. Structural completeness & gibberish check by deliverable type (Z40)
+  // 1. Structural completeness & gibberish check by deliverable type (Z40 / Z66)
   const checkFieldGibberish = (label, val) => {
-    const g = detectGibberish(val);
+    const g = detectGibberish(val, { exemptTerms });
     if (g.isGibberish) {
       criticalIssues.push(`${label} failed quality check: ${g.reason}`);
     }
@@ -339,8 +357,12 @@ export async function evaluateQualityGate({
     }
   }
 
-  // Whole-deliverable gibberish backstop (catches mash spread across short fields)
-  const overallGibberish = detectGibberish(combinedText);
+  // Whole-deliverable gibberish backstop on deduplicated lines so identical coreCopy + platformVariants
+  // copies never artificially collapse unique-word ratio (Z66).
+  const dedupedCombinedText = Array.from(
+    new Set(combinedText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean))
+  ).join('\n');
+  const overallGibberish = detectGibberish(dedupedCombinedText, { exemptTerms });
   if (overallGibberish.isGibberish && !criticalIssues.some((c) => /gibberish|keyboard-mash|repetitive filler/i.test(c))) {
     criticalIssues.push(`Deliverable failed gibberish check: ${overallGibberish.reason}`);
   }

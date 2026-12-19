@@ -382,33 +382,57 @@ export async function executeProactiveProposal({ tenantId, proposalId, userId = 
 
   let executedContentId = null;
   let executedWorkflowId = null;
+  let routedToHumanReview = false;
+  let humanReviewReason = null;
 
   if (proposal.actionType === 'DRAFT_POST' && proposal.prewrittenDraft?.topic) {
     const d = proposal.prewrittenDraft;
-    const item = await createContentRecord({
+    const platforms = Array.isArray(d.platforms) && d.platforms.length ? d.platforms : ['LINKEDIN'];
+    const baseCopy = String(d.coreCopy || proposal.suggestedAction || '').trim();
+    const baseCta = String(d.cta || 'Learn more').trim();
+    const hashtags = Array.isArray(d.hashtags) ? d.hashtags : [];
+    const payloadArgs = {
       tenantId,
       businessId: proposal.businessId,
       brandId: proposal.brandId,
       topic: d.topic,
       objective: proposal.suggestedAction,
-      platforms: Array.isArray(d.platforms) && d.platforms.length ? d.platforms : ['LINKEDIN'],
+      platforms,
       idempotencyKey: `proactive_prop:${proposal.id}`,
       userId,
       versionPayload: {
-        coreCopy: d.coreCopy || proposal.suggestedAction,
-        cta: d.cta || 'Learn more',
-        hashtags: Array.isArray(d.hashtags) ? d.hashtags : [],
-        platformVariants: (Array.isArray(d.platforms) && d.platforms.length ? d.platforms : ['LINKEDIN']).map((plat) => ({
+        coreCopy: baseCopy,
+        cta: baseCta,
+        hashtags,
+        platformVariants: platforms.map((plat) => ({
           platform: plat,
-          copy: d.coreCopy || proposal.suggestedAction,
-          cta: d.cta || 'Learn more',
-          hashtags: Array.isArray(d.hashtags) ? d.hashtags : [],
+          copy: baseCopy,
+          cta: baseCta,
+          hashtags,
         })),
       },
-      submitForApproval: !autoMode,
       correlationId,
-    });
-    executedContentId = item.id;
+    };
+    try {
+      const item = await createContentRecord({
+        ...payloadArgs,
+        submitForApproval: !autoMode,
+      });
+      executedContentId = item.id;
+    } catch (err) {
+      // Z66: Never dead-end a proactive approval if QA blocks generated copy — save as DRAFT needing human review with clear reason.
+      humanReviewReason = err?.message || 'Quality check required manual review before submitting.';
+      routedToHumanReview = true;
+      const draftItem = await createContentRecord({
+        ...payloadArgs,
+        submitForApproval: false,
+      });
+      await prisma.contentItem.update({
+        where: { id: draftItem.id },
+        data: { status: 'NEEDS_REVIEW', needsReviewReason: humanReviewReason },
+      });
+      executedContentId = draftItem.id;
+    }
   } else if (proposal.actionType === 'CAMPAIGN_IDEA') {
     const wf = await createAndStartWorkflow({
       tenantId,
@@ -460,7 +484,14 @@ export async function executeProactiveProposal({ tenantId, proposalId, userId = 
     correlationId,
   });
 
-  return { executed: true, proposal: updated, executedContentId, executedWorkflowId };
+  return {
+    executed: true,
+    proposal: updated,
+    executedContentId,
+    executedWorkflowId,
+    routedToHumanReview,
+    humanReviewReason,
+  };
 }
 
 export async function runProactiveSensingAllBrands({ tenantId = null, now = new Date(), correlationId = null } = {}) {
