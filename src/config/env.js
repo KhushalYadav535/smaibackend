@@ -101,16 +101,37 @@ export const env = {
   ),
   mediaCdnBaseUrl: cleanEnvUrl(process.env.MEDIA_CDN_BASE_URL || ''),
 
-  // Real image generation provider (optional — falls back to labelled TEMPLATE_SVG when unset)
-  imageGen: {
-    apiKey: process.env.IMAGE_GEN_API_KEY || process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY || '',
-    provider: String(process.env.IMAGE_GEN_PROVIDER || (process.env.OPENAI_API_KEY ? 'openai' : 'openrouter')).toLowerCase(),
-    baseUrl: cleanEnvUrl(
-      process.env.IMAGE_GEN_BASE_URL || (process.env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1')
-    ),
-    model: process.env.IMAGE_GEN_MODEL || process.env.OPENROUTER_IMAGE_MODEL || (process.env.OPENAI_API_KEY ? 'gpt-image-1' : ''),
-    timeoutMs: Number(process.env.IMAGE_GEN_TIMEOUT_MS || 45000),
-  },
+  // Real image generation provider (defaults to OpenRouter google/gemini-nano-banana-2.1 when OPENROUTER_API_KEY is set;
+  // falls back honestly to labelled TEMPLATE_SVG when disabled or unreachable)
+  imageGen: (() => {
+    const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY);
+    const hasOpenAI = Boolean(process.env.OPENAI_API_KEY);
+    const provider = String(
+      process.env.IMAGE_GEN_PROVIDER || (hasOpenRouter ? 'openrouter' : hasOpenAI ? 'openai' : 'openrouter')
+    ).toLowerCase();
+    const isOpenRouter = provider === 'openrouter';
+    return {
+      apiKey:
+        process.env.IMAGE_GEN_API_KEY ||
+        (isOpenRouter ? process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY : process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY) ||
+        '',
+      provider,
+      baseUrl: cleanEnvUrl(
+        process.env.IMAGE_GEN_BASE_URL ||
+          (isOpenRouter
+            ? process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1'
+            : 'https://api.openai.com/v1')
+      ),
+      model:
+        process.env.IMAGE_GEN_MODEL ||
+        process.env.OPENROUTER_IMAGE_MODEL ||
+        (isOpenRouter && hasOpenRouter ? 'google/gemini-nano-banana-2.1' : hasOpenAI ? 'gpt-image-1' : ''),
+      fallbackModel:
+        process.env.IMAGE_GEN_FALLBACK_MODEL ||
+        (isOpenRouter && hasOpenRouter ? 'google/gemini-3.1-flash-lite-image' : ''),
+      timeoutMs: Number(process.env.IMAGE_GEN_TIMEOUT_MS || 45000),
+    };
+  })(),
 
   // Social platform OAuth config (centrally managed; never sent to browser)
   meta: {

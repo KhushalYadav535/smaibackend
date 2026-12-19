@@ -636,46 +636,141 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
 
-  // §5: Attempt real raster image generation behind the art-direction prompt when IMAGE_GEN_MODEL / API key is configured.
-  // Never silently hide failures — fallback to TEMPLATE_SVG explicitly records degradedReason.
+  // §5: Attempt real raster image generation behind the art-direction prompt.
+  // Supports OpenRouter multimodal chat/completions (modalities: ["image", "text"]) with automatic fallback model,
+  // plus OpenAI-compatible /images/generations. Never silently hides failures — fallback to TEMPLATE_SVG records degradedReason.
   let rasterBuffer = null;
   let rasterMime = null;
+  let rasterExt = 'png';
   let rasterProvider = null;
   let imageGenDegradedReason = null;
-  if (env.imageGen?.model && env.imageGen?.apiKey) {
-    try {
+
+  const parseImageDataUri = (rawUrl) => {
+    const str = String(rawUrl || '').trim();
+    const m = str.match(/^data:(image\/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
+    if (!m) return null;
+    const normMime = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
+    const ext = normMime === 'image/jpeg' ? 'jpg' : normMime === 'image/webp' ? 'webp' : 'png';
+    const buf = Buffer.from(m[2].replace(/\s+/g, ''), 'base64');
+    return buf.length > 0 ? { buffer: buf, mimeType: normMime, ext } : null;
+  };
+
+  const extractOpenRouterImage = (genJson) => {
+    const msg = genJson?.choices?.[0]?.message;
+    const candidates = [];
+    if (Array.isArray(msg?.images)) {
+      for (const img of msg.images) {
+        candidates.push(img?.image_url?.url || img?.url || (typeof img === 'string' ? img : null));
+      }
+    }
+    if (Array.isArray(msg?.content)) {
+      for (const part of msg.content) {
+        if (part?.type === 'image_url') candidates.push(part?.image_url?.url);
+      }
+    }
+    return candidates.find((u) => typeof u === 'string' && u.trim().length > 0) || null;
+  };
+
+  const isOffline = String(process.env.LLM_OFFLINE_MODE || '').toLowerCase() === 'true';
+  if (isOffline) {
+    imageGenDegradedReason = 'LLM_OFFLINE_MODE is enabled — using labelled TEMPLATE_SVG fallback.';
+  } else if (env.imageGen?.model && env.imageGen?.apiKey) {
+    const isOpenRouter =
+      env.imageGen.provider === 'openrouter' || /openrouter\.ai/i.test(env.imageGen.baseUrl || '');
+    const modelsToTry = [env.imageGen.model, env.imageGen.fallbackModel]
+      .map((m) => String(m || '').trim())
+      .filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+    const errors = [];
+
+    for (const modelId of modelsToTry) {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), env.imageGen.timeoutMs || 45000);
       try {
-        const genRes = await fetch(`${env.imageGen.baseUrl.replace(/\/+$/, '')}/images/generations`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${env.imageGen.apiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            model: env.imageGen.model,
-            prompt: c.imagePrompt,
-            size: '1024x1024',
-            response_format: 'b64_json',
-          }),
-          signal: controller.signal,
-        });
-        const genJson = await genRes.json().catch(() => ({}));
-        const b64 = genJson?.data?.[0]?.b64_json;
-        if (genRes.ok && b64) {
-          rasterBuffer = Buffer.from(b64, 'base64');
-          rasterMime = 'image/png';
-          rasterProvider = `${env.imageGen.provider}:${env.imageGen.model}`;
+        if (isOpenRouter) {
+          const genRes = await fetch(`${env.imageGen.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${env.imageGen.apiKey}`,
+              'Content-Type': 'application/json',
+              'HTTP-Referer': env.frontendUrl?.split(',')[0] || 'https://smai-seven.vercel.app',
+              'X-Title': 'SM Management',
+            },
+            body: JSON.stringify({
+              model: modelId,
+              modalities: ['image', 'text'],
+              image_config: { aspect_ratio: '1:1' },
+              messages: [
+                {
+                  role: 'user',
+                  content: `Create a high-craft square social media marketing visual for "${brand.name}" (primary accent color ${accent}). Art direction: ${c.imagePrompt}. Clean studio lighting, crisp modern composition, no garbled or tiny text overlays, no watermarks.`,
+                },
+              ],
+            }),
+            signal: controller.signal,
+          });
+          const genJson = await genRes.json().catch(() => ({}));
+          const imgRef = extractOpenRouterImage(genJson);
+          if (genRes.ok && imgRef) {
+            const parsedUri = parseImageDataUri(imgRef);
+            if (parsedUri) {
+              rasterBuffer = parsedUri.buffer;
+              rasterMime = parsedUri.mimeType;
+              rasterExt = parsedUri.ext;
+              rasterProvider = `openrouter:${modelId}`;
+              break;
+            }
+            if (/^https:\/\//i.test(imgRef)) {
+              const dl = await fetch(imgRef, { signal: controller.signal });
+              if (dl.ok) {
+                const ct = String(dl.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
+                rasterMime = ['image/png', 'image/jpeg', 'image/webp'].includes(ct) ? ct : 'image/png';
+                rasterExt = rasterMime === 'image/jpeg' ? 'jpg' : rasterMime === 'image/webp' ? 'webp' : 'png';
+                rasterBuffer = Buffer.from(await dl.arrayBuffer());
+                rasterProvider = `openrouter:${modelId}`;
+                break;
+              }
+            }
+          }
+          errors.push(
+            `${modelId}: ${genJson?.error?.message || `HTTP ${genRes.status} without image payload`}`
+          );
         } else {
-          imageGenDegradedReason =
-            genJson?.error?.message || `Image provider returned HTTP ${genRes.status} without b64_json payload.`;
+          const genRes = await fetch(`${env.imageGen.baseUrl.replace(/\/+$/, '')}/images/generations`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${env.imageGen.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model: modelId,
+              prompt: c.imagePrompt,
+              size: '1024x1024',
+              response_format: 'b64_json',
+            }),
+            signal: controller.signal,
+          });
+          const genJson = await genRes.json().catch(() => ({}));
+          const b64 = genJson?.data?.[0]?.b64_json;
+          if (genRes.ok && b64) {
+            rasterBuffer = Buffer.from(b64, 'base64');
+            rasterMime = 'image/png';
+            rasterExt = 'png';
+            rasterProvider = `${env.imageGen.provider}:${modelId}`;
+            break;
+          }
+          errors.push(
+            `${modelId}: ${genJson?.error?.message || `HTTP ${genRes.status} without b64_json payload`}`
+          );
         }
+      } catch (err) {
+        errors.push(`${modelId}: ${err?.message || 'timeout/network failure'}`);
       } finally {
         clearTimeout(timer);
       }
-    } catch (err) {
-      imageGenDegradedReason = `Image provider error: ${err?.message || 'timeout/network failure'}`;
+    }
+
+    if (!rasterBuffer) {
+      imageGenDegradedReason = `Image provider error: ${errors.join(' | ') || 'no image returned'}`;
     }
   } else {
     imageGenDegradedReason = 'IMAGE_GEN_MODEL is not configured — using labelled TEMPLATE_SVG fallback.';
@@ -688,7 +783,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
     const topicSlug = normalizedHeadline.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28);
     const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
     await fs.mkdir(targetDir, { recursive: true });
-    const rasterKey = `${tenantId}/${brandId}/assets/${uuidv4()}.png`;
+    const rasterKey = `${tenantId}/${brandId}/assets/${uuidv4()}.${rasterExt}`;
     await fs.writeFile(path.join(env.storageDir, rasterKey), rasterBuffer);
 
     const rasterAsset = await prisma.creativeAsset.create({
@@ -699,7 +794,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
         contentItemId,
         campaignId,
         storageKey: rasterKey,
-        originalFilename: `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-ai.png`,
+        originalFilename: `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-ai.${rasterExt}`,
         mimeType: rasterMime,
         sizeBytes: rasterBuffer.length,
         width: rasterDims.width || 1024,

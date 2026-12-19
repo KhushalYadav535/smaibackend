@@ -67,7 +67,11 @@ export function idempotencyMiddleware(req, res, next) {
                 expiresAt: new Date(Date.now() + 24 * 3600 * 1000),
               },
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              originalJson(body);
+            });
+          return res;
         }
         return originalJson(body);
       };
