@@ -785,6 +785,27 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
     const rasterDims = readImageDimensions(rasterBuffer, rasterMime);
     const brandSlug = brand.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'brand';
     const topicSlug = normalizedHeadline.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28);
+    const origFilename = `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-ai.${rasterExt}`;
+
+    // Z76: Dedupe generated Visual Card by content hash or matching (contentItemId, originalFilename)
+    const dupRaster = await prisma.creativeAsset.findFirst({
+      where: {
+        tenantId,
+        brandId,
+        erasedAt: null,
+        OR: [
+          { checksum: rasterChecksum },
+          ...(contentItemId ? [{ contentItemId, originalFilename: origFilename }] : []),
+        ],
+      },
+      include: { variants: true },
+    });
+    if (dupRaster) {
+      const out = serializeAsset(dupRaster);
+      Object.defineProperty(out, '_deduplicated', { value: true, enumerable: false });
+      return out;
+    }
+
     const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
     await fs.mkdir(targetDir, { recursive: true });
     const rasterKey = `${tenantId}/${brandId}/assets/${uuidv4()}.${rasterExt}`;
@@ -798,7 +819,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
         contentItemId,
         campaignId,
         storageKey: rasterKey,
-        originalFilename: `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-ai.${rasterExt}`,
+        originalFilename: origFilename,
         mimeType: rasterMime,
         sizeBytes: rasterBuffer.length,
         width: rasterDims.width || 1024,

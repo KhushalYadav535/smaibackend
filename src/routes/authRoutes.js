@@ -305,7 +305,7 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
   }
 
   if (deleteIds.length > 0) {
-    prisma.notification
+    await prisma.notification
       .deleteMany({ where: { id: { in: deleteIds }, tenantId } })
       .catch(() => {});
   }

@@ -283,6 +283,7 @@ export async function generatePlatformVariantsWithAI({
   contentType = 'SINGLE_IMAGE',
   platforms = ['LINKEDIN', 'INSTAGRAM'],
   coreCopyDraft = '',
+  coreHashtagsOverride = null,
   ctaOverride = null,
   previousCta = '',
   previousVariants = [],
@@ -442,6 +443,13 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     finalCoreCopy = `${stripInternalMarkup(verbatimKeyMessages[0])}\n\n${finalCoreCopy}`;
   }
 
+  const effectiveCoreHashtags =
+    Array.isArray(coreHashtagsOverride) && coreHashtagsOverride.length > 0
+      ? Array.from(new Set(coreHashtagsOverride.map((h) => String(h || '').trim()).filter(Boolean)))
+      : Array.isArray(result.data.hashtags)
+      ? Array.from(new Set(result.data.hashtags.map((h) => String(h || '').trim()).filter(Boolean)))
+      : [];
+
   const normalizedVariants = reconcilePlatformVariants({
     platforms: targetPlatforms,
     variants: (result.data.platformVariants || []).map((v) => ({
@@ -452,13 +460,16 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     coreCopyDraft: coreCopyDraft ? stripInternalMarkup(coreCopyDraft) : '',
     finalCoreCopy,
     keyMessages: verbatimKeyMessages.map((m) => stripInternalMarkup(m)),
-    coreHashtags: result.data.hashtags || [],
+    coreHashtags: effectiveCoreHashtags,
     ctaFallback: stripInternalMarkup(ctaOverride || result.data.cta),
     ctaOverride: ctaOverride ? stripInternalMarkup(ctaOverride) : null,
     previousCta: stripInternalMarkup(previousCta),
     previousVariants,
     regenerateVariation,
   });
+
+  // Z76 / Z44: Return exact reconciled coreHashtags so UI, variants, and exported JSON stay 100% identical
+  result.data.hashtags = effectiveCoreHashtags;
 
   const resolvedCta = stripInternalMarkup(ctaOverride || result.data.cta);
   const qualityChecks = evaluateContentQuality({
@@ -756,6 +767,7 @@ export async function updateContentRecord({
       contentType: item.contentType,
       platforms: targetPlatforms,
       coreCopyDraft: coreCopy,
+      coreHashtagsOverride: Array.isArray(hashtags) && hashtags.length > 0 ? hashtags : null,
       ctaOverride: cta || null,
       previousCta: latest?.cta || '',
     });
@@ -1000,7 +1012,7 @@ export async function createContentPlanWithAI({
   userId = null,
   correlationId = null,
 }) {
-  // Z52 / Z68: Idempotent guard so re-running/resuming a workflow or campaign approval never creates duplicate content plans
+  // Z52 / Z68 / Z75: Idempotent guard so re-running/resuming a workflow or campaign approval never creates duplicate content plans
   const resolvedIdemKey =
     idempotencyKey ||
     (sourceWorkflowId
@@ -1008,14 +1020,15 @@ export async function createContentPlanWithAI({
       : campaignId && sourceCampaignVersion
         ? `camp_plan:${campaignId}:v${sourceCampaignVersion}`
         : null);
-  if (resolvedIdemKey || sourceWorkflowId || (campaignId && sourceCampaignVersion)) {
+  if (resolvedIdemKey || sourceWorkflowId || campaignId) {
     const existing = await prisma.contentPlan.findFirst({
       where: {
         tenantId,
+        brandId,
         OR: [
           ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
           ...(sourceWorkflowId ? [{ sourceWorkflowId }] : []),
-          ...(campaignId && sourceCampaignVersion
+          ...(campaignId
             ? [{ campaignId, status: { notIn: ['REJECTED'] } }]
             : []),
         ],

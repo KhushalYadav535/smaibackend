@@ -951,16 +951,21 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
 
       const createdItems = [];
       for (const slot of planSlots) {
-        // Z52: Skip generating duplicate ContentItem if one already exists for this plan slot / workflow topic
+        // Z52 / Z75: Skip generating duplicate ContentItem if one already exists for this plan slot, workflow topic,
+        // or matching normalized topic manually drafted on the same ContentPlan.
+        const normSlotTopic = String(slot.topic || '').trim();
         const existingSlotItem = await prisma.contentItem.findFirst({
           where: {
             tenantId: workflow.tenantId,
+            brandId: workflow.brandId,
             OR: [
               ...(plan?.id && slot.id ? [{ contentPlanId: plan.id, slotId: slot.id }] : []),
-              {
-                sourceWorkflowId: workflow.id,
-                topic: slot.topic || '',
-              },
+              ...(plan?.id && normSlotTopic
+                ? [{ contentPlanId: plan.id, topic: { equals: normSlotTopic, mode: 'insensitive' } }]
+                : []),
+              ...(normSlotTopic
+                ? [{ sourceWorkflowId: workflow.id, topic: { equals: normSlotTopic, mode: 'insensitive' } }]
+                : []),
             ],
           },
           include: {

@@ -292,22 +292,27 @@ router.get('/notifications', async (req, res) => {
   if (requestedBrandId && !scopeAll) {
     await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId, req.auth.role);
   }
-  const [rawNotifications, activeBrands] = await Promise.all([
+  const [rawNotifications, activeBrands, pendingApprovalsList] = await Promise.all([
     prisma.notification.findMany({
       where: {
         tenantId: req.auth.tenantId,
         ...(requestedBrandId && !scopeAll ? { brandId: requestedBrandId } : {}),
       },
       orderBy: { createdAt: 'desc' },
-      take: 200,
+      take: 250,
     }),
     prisma.brand.findMany({
       where: { tenantId: req.auth.tenantId },
       select: { id: true },
     }),
+    prisma.approval.findMany({
+      where: { tenantId: req.auth.tenantId, status: 'PENDING' },
+      select: { id: true },
+    }),
   ]);
 
   const validBrands = new Set(activeBrands.map((b) => b.id));
+  const pendingApprovalIds = new Set(pendingApprovalsList.map((a) => a.id));
   const seenKeys = new Set();
   const notifications = [];
 
@@ -328,6 +333,8 @@ router.get('/notifications', async (req, res) => {
     const appId = meta ? meta.approvalId : null;
     const isApproval =
       n.type === 'APPROVAL_REQUIRED' || String(cleanTitle).startsWith('Approval needed:');
+    // Z74: Filter stale non-pending approval notifications identically to GET /me so badge === panel count
+    if (isApproval && (!appId || !pendingApprovalIds.has(appId))) continue;
     const dedupeKey =
       isApproval && appId
         ? `app::${appId}`

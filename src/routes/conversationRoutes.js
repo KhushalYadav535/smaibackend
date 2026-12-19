@@ -213,7 +213,11 @@ router.post(
         userId: req.auth.userId,
         correlationId: req.correlationId,
       });
-      return res.status(201).json({ type: 'IMAGE_ASSET', attachment: asset });
+      return res.status(asset._deduplicated ? 200 : 201).json({
+        type: 'IMAGE_ASSET',
+        attachment: asset,
+        deduplicated: Boolean(asset._deduplicated),
+      });
     }
 
     const doc = await ingestKnowledgeFile({
@@ -225,7 +229,11 @@ router.post(
       userId: req.auth.userId,
       correlationId: req.correlationId,
     });
-    return res.status(201).json({ type: 'KNOWLEDGE_DOCUMENT', attachment: doc });
+    return res.status(doc._deduplicated ? 200 : 201).json({
+      type: 'KNOWLEDGE_DOCUMENT',
+      attachment: doc,
+      deduplicated: Boolean(doc._deduplicated),
+    });
   }
 );
 

@@ -6946,3 +6946,213 @@ test('41. Run 21 QA fixes (TEST22): Z65 L2/L3 auto-approve, Z66/Z40 QA ratio & p
   const tickNoAuth = await fetch(`${baseUrl}/internal/scheduler/tick`, { method: 'POST' });
   assert.ok([401, 503].includes(tickNoAuth.status), `Expected 401/503, got ${tickNoAuth.status}`);
 });
+
+test('42. Run 22 QA fixes (TEST23): Z71 manual Create Post with explicit CTA/copy/hashtags passes QA, Z75 batch skips manually drafted slot, Z76/Z44 auto-sync keeps core & variant hashtags identical, Z74 notification badge matches filtered list even with stale approval alerts, Z77 junk campaign objective blocked at submit, Z72 conversation attachment dedupe flag', async () => {
+  const uniq = Date.now() + 4242;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run22 Owner',
+      email: `run22_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run22 Tenant ${uniq}`,
+      businessName: 'Run22 Biz',
+      brandName: 'TEST23 Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Z71: Manual Create Post with explicit topic/objective/coreCopy/CTA/hashtags + submitForApproval=true PASSES QA
+  const manualRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      generateVisualCard: false,
+      topic: 'TEST23 Manual Launch Post',
+      objective: 'Drive early wholesale interest for refill starter kits',
+      coreCopy: 'Switch your office breakroom to TEST23 Brand durable steel refill stations with zero single-use waste.',
+      cta: 'Book a quick demo',
+      hashtags: ['#TEST23', '#RefillReuseRepeat'],
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(manualRes.status, 201, `Z71 failed: ${JSON.stringify(manualRes.data)}`);
+  const manualItem = manualRes.data.contentItem;
+  assert.equal(manualItem.status, 'IN_REVIEW');
+  assert.equal(manualItem.versions[0].cta, 'Book a quick demo');
+  assert.deepEqual(manualItem.versions[0].hashtags, ['#TEST23', '#RefillReuseRepeat']);
+
+  // Z76 / Z44: Editing coreCopy with auto-sync ON keeps core & variant hashtags IDENTICAL (no invented tags)
+  const syncedPatch = await api(`/content/${manualItem.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: 'Switch your entire workplace to TEST23 Brand durable steel refill stations built to last for years.',
+      cta: 'Request pricing today',
+      hashtags: ['#TEST23', '#RefillReuseRepeat'],
+      syncVariantsFromCore: true,
+      expectedVersion: 1,
+    },
+  });
+  assert.equal(syncedPatch.status, 200);
+  const vSynced = syncedPatch.data.contentItem.versions[0];
+  assert.deepEqual(vSynced.hashtags, ['#TEST23', '#RefillReuseRepeat']);
+  for (const pv of vSynced.platformVariants) {
+    assert.deepEqual(
+      pv.hashtags,
+      ['#TEST23', '#RefillReuseRepeat'],
+      `Z76/Z44: ${pv.platform} hashtags must match core hashtags verbatim`
+    );
+  }
+
+  // Z75: Batch plan execution skips a slot that was already manually drafted (matching contentPlanId + slotId OR topic)
+  const plan = await createContentPlanWithAI({
+    tenantId,
+    businessId,
+    brandId,
+    objective: '1-week TEST23 launch calendar',
+    platforms: ['LINKEDIN'],
+    horizonWeeks: 1,
+    cadencePerWeek: 2,
+    userId,
+  });
+  assert.ok(plan.slots.length >= 2);
+  const slot0 = plan.slots[0];
+  const manualSlotDraft = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      contentPlanId: plan.id,
+      slotId: slot0.id,
+      topic: slot0.topic,
+      coreCopy: 'Manually drafted slot copy for TEST23 Brand refill campaign that should never be duplicated by batch.',
+      cta: 'Explore refills',
+      platforms: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(manualSlotDraft.status, 201);
+  assert.equal(manualSlotDraft.data.contentItem.slotId, slot0.id);
+
+  // Trigger content_creator batch task for this plan; verify slot0 is reused, NOT duplicated
+  const wf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z75 Batch Slot Test',
+      objective: 'Draft slots',
+      intent: 'POST_GENERATION',
+      status: 'RUNNING',
+      createdById: userId,
+    },
+  });
+  const task = await prisma.workflowTask.create({
+    data: {
+      tenantId,
+      workflowId: wf.id,
+      stepOrder: 1,
+      assignedCapability: 'content_creator',
+      objective: 'Draft planned slots',
+      expectedOutputSchema: 'CONTENT_ITEM_BATCH',
+      status: 'RUNNING',
+      contextPackage: { contentPlanId: plan.id, platforms: ['LINKEDIN'] },
+    },
+  });
+  await executeSpecialistTask({ workflow: wf, task });
+  const slot0Rows = await prisma.contentItem.findMany({
+    where: { tenantId, contentPlanId: plan.id, slotId: slot0.id },
+  });
+  assert.equal(slot0Rows.length, 1, 'Z75: Batch must skip manually drafted slot and keep exactly 1 ContentItem');
+
+  // Z74: Badge unread count in GET /me === GET /notifications?brandId=... even when a stale APPROVAL_REQUIRED row exists
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId,
+    type: 'APPROVAL_REQUIRED',
+    title: 'Approval needed: Ghost Item',
+    message: 'Stale alert for non-pending approval',
+    metadata: { approvalId: '00000000-0000-0000-0000-000000000000' },
+  });
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId,
+    type: 'PROACTIVE_REMINDER',
+    title: 'Real Unread Alert Z74',
+    message: 'Genuine unread alert',
+  });
+  const meRes = await api('/me', { token });
+  const notifRes = await api(`/notifications?brandId=${brandId}`, { token });
+  assert.equal(
+    meRes.data.counts.unreadNotificationsByBrand[brandId] || 0,
+    notifRes.data.unreadCount,
+    'Z74: /me badge count and /notifications?brandId unreadCount must match identically'
+  );
+  assert.equal(
+    notifRes.data.notifications.some((n) => n.title.includes('Ghost Item')),
+    false,
+    'Z74: Stale non-pending approval alert must not appear in panel'
+  );
+
+  // Z77: Junk campaign objective "asdf qwer zxcv" blocks at submit
+  const badCamp = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Junk Objective Test',
+      objective: 'asdf qwer zxcv',
+      coreMessage: 'Valid core message describing refillable bottles for workplaces.',
+      offerCta: 'Learn more',
+      channels: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(badCamp.status, 400, 'Z77: Junk campaign objective "asdf qwer zxcv" must block submission');
+  assert.match(String(badCamp.data?.error?.message || ''), /gibberish|keyboard-mash|quality/i);
+
+  // Z72: Duplicate conversation image attachment returns deduplicated: true
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Z72 Attach Dedupe' },
+  });
+  const convId = convRes.data.conversation.id;
+  const tinyPng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+  const fd1 = new FormData();
+  fd1.append('file', new Blob([tinyPng], { type: 'image/png' }), 'z72.png');
+  const up1 = await fetch(`${baseUrl}/conversations/${convId}/attachments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: fd1,
+  });
+  const up1Json = await up1.json();
+  assert.equal(up1.status, 201);
+  assert.equal(up1Json.deduplicated, false);
+
+  const fd2 = new FormData();
+  fd2.append('file', new Blob([tinyPng], { type: 'image/png' }), 'z72.png');
+  const up2 = await fetch(`${baseUrl}/conversations/${convId}/attachments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: fd2,
+  });
+  const up2Json = await up2.json();
+  assert.equal(up2.status, 200);
+  assert.equal(up2Json.deduplicated, true);
+});

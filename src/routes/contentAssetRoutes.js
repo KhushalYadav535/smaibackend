@@ -249,6 +249,8 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
       generateWithAi: z.boolean().optional(),
       generateVisualCard: z.boolean().optional(),
       campaignId: z.string().uuid().nullable().optional(),
+      contentPlanId: z.string().uuid().nullable().optional(),
+      slotId: z.string().uuid().nullable().optional(),
       contentType: z
         .enum(['TEXT_POST', 'SINGLE_IMAGE', 'CAROUSEL', 'SHORT_VIDEO_SCRIPT', 'CAPTION_VARIANTS'])
         .default('SINGLE_IMAGE'),
@@ -317,6 +319,8 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
     businessId: brand.businessId,
     brandId: brand.id,
     campaignId: input.campaignId || null,
+    contentPlanId: input.contentPlanId || null,
+    slotId: input.slotId || null,
     contentType: input.contentType,
     topic: input.topic,
     objective: input.objective || input.topic,
@@ -681,7 +685,7 @@ router.post('/assets/complete-upload', requireRole('OWNER', 'ADMIN', 'OPERATOR')
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
-  res.status(201).json({ asset });
+  res.status(asset._deduplicated ? 200 : 201).json({ asset, deduplicated: Boolean(asset._deduplicated) });
 });
 
 router.post(
@@ -735,7 +739,7 @@ router.post('/assets/generate-concept', requireRole('OWNER', 'ADMIN', 'OPERATOR'
     correlationId: req.correlationId,
   });
 
-  res.status(201).json({ asset });
+  res.status(asset._deduplicated ? 200 : 201).json({ asset, deduplicated: Boolean(asset._deduplicated) });
 });
 
 router.post('/assets/:assetId/confirm-metadata', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
