@@ -7156,3 +7156,222 @@ test('42. Run 22 QA fixes (TEST23): Z71 manual Create Post with explicit CTA/cop
   assert.equal(up2.status, 200);
   assert.equal(up2Json.deduplicated, true);
 });
+
+test('43. Run 23 QA fixes (TEST24): Z80 manual demotion auto-pins & 24h cooldown blocks auto-promote, Z75/Z82 single plan per brand+strategy version on 2nd campaign approval, Z77/Z83 junk AI campaign objective blocks synchronously (0 workflows), Z85 garbled hashtag blocked, Z87 kill-switch holds QUEUED jobs & Retry-while-held stays HELD, Z86 digest updates on proposal dismiss', async () => {
+  const uniq = Date.now() + 4343;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run23 Owner',
+      email: `run23_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run23 Tenant ${uniq}`,
+      businessName: 'Run23 Biz',
+      brandName: 'TEST24 Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Z80: Seed 6 passing QA checks so brand WOULD qualify for auto-promotion, set L3, then manually demote to L1
+  await prisma.qualityGateCheck.createMany({
+    data: Array.from({ length: 6 }, (_, i) => ({
+      tenantId,
+      brandId,
+      objectType: 'CONTENT',
+      objectId: `z80_qa_${i}_${uniq}`,
+      objectVersion: 1,
+      passed: true,
+      criticalIssues: [],
+      warnings: [],
+      verifierVersion: 'qa_gate_v2.0',
+    })),
+  });
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L3_AUTO_PUBLISH', manualOverride: false },
+  });
+  const demoteRes = await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L1_ASSIST', manualOverride: false, reason: 'Human demotion' },
+  });
+  assert.equal(demoteRes.status, 200);
+  assert.equal(demoteRes.data.brand.autonomyLevel, 'L1_ASSIST');
+  assert.equal(demoteRes.data.brand.autonomyOverride, true, 'Z80: Manual demotion must force autonomyOverride=true');
+
+  const evalPinned = await evaluateBrandAutonomyLadder({ tenantId, brandId, applyChange: true });
+  assert.equal(evalPinned.evaluation.action, 'HOLD');
+  assert.equal(evalPinned.brandLevel, 'L1_ASSIST');
+
+  // Even after explicitly unpinning, 24h cooldown holds L1_ASSIST
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { unpinAutoPromote: true, manualOverride: false },
+  });
+  const evalCooldown = await evaluateBrandAutonomyLadder({ tenantId, brandId, applyChange: true });
+  assert.equal(evalCooldown.evaluation.action, 'HOLD');
+  assert.equal(evalCooldown.brandLevel, 'L1_ASSIST');
+  assert.match(String(evalCooldown.evaluation.reason || ''), /cooldown/i);
+
+  // Z77 / Z83: AI campaign generation with junk objective "asdf qwer zxcv" blocks synchronously with 0 workflows started
+  const beforeWfCount = await prisma.workflow.count({ where: { tenantId, brandId } });
+  const junkAiCamp = await api(`/brands/${brandId}/campaigns`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      name: 'Junk AI Campaign',
+      objective: 'asdf qwer zxcv',
+      channels: ['LINKEDIN'],
+    },
+  });
+  assert.equal(junkAiCamp.status, 400, 'Z77/Z83: Junk AI campaign objective must block synchronously before workflow starts');
+  const afterWfCount = await prisma.workflow.count({ where: { tenantId, brandId } });
+  assert.equal(afterWfCount, beforeWfCount, 'Z77/Z83: Zero workflows may be created for junk objective');
+
+  // Z75 / Z82: One active non-rejected ContentPlan per (brandId, sourceStrategyVersion) on automated campaign approval dispatch
+  const camp1 = await prisma.campaign.create({
+    data: { tenantId, businessId, brandId, name: 'Camp 1 Z82', sourceStrategyVersion: 1, status: 'APPROVED', currentVersion: 1 },
+  });
+  const camp2 = await prisma.campaign.create({
+    data: { tenantId, businessId, brandId, name: 'Camp 2 Z82', sourceStrategyVersion: 1, status: 'APPROVED', currentVersion: 1 },
+  });
+  const existingPlan = await prisma.contentPlan.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      campaignId: camp1.id,
+      sourceStrategyVersion: 1,
+      title: 'Existing Strategy v1 Plan',
+      rationale: 'Primary plan for strategy v1',
+      status: 'APPROVED',
+      version: 1,
+      calendarItems: [{ dayLabel: 'Week 1', platform: 'LINKEDIN', pillar: 'Core', topic: 'Launch post', contentType: 'TEXT_POST' }],
+    },
+  });
+  const { enqueueNextStageInTransaction } = await import('../src/services/marketingDeliveryService.js');
+  const dispatch2 = await prisma.$transaction((tx) =>
+    enqueueNextStageInTransaction({
+      tx,
+      approval: {
+        id: 'app-z82-test',
+        tenantId,
+        businessId,
+        brandId,
+        objectType: 'CAMPAIGN',
+        objectId: camp2.id,
+        objectVersion: 1,
+        title: 'Campaign: Camp 2 Z82',
+      },
+      sourceObject: camp2,
+      actorId: userId,
+    })
+  );
+  assert.equal(dispatch2.created, false);
+  assert.equal(dispatch2.skippedReason, 'CONTENT_PLAN_ALREADY_EXISTS');
+  assert.equal(dispatch2.existingPlanId, existingPlan.id);
+
+  // Z85: Garbled hashtag fails QA gate
+  const badHashQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z85_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Clean Topic',
+      coreCopy: 'Durable insulated steel bottles built for busy office teams every day.',
+      cta: 'Explore options',
+      hashtags: ['#asdfqwer'],
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Durable insulated steel bottles built for busy office teams every day.' },
+      ],
+    },
+  });
+  assert.equal(badHashQa.passed, false);
+  assert.match(badHashQa.criticalIssues.join(' '), /hashtag/i);
+
+  // Z87: Brand kill switch immediately transitions QUEUED jobs to HELD, and Retry while held keeps HELD
+  const postItem = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z87 Kill Hold Check',
+    objective: 'Verify immediate hold',
+    platforms: ['LINKEDIN'],
+    userId,
+    versionPayload: {
+      coreCopy: 'Reusable bottles reduce single-use plastic waste for modern workplaces every week.',
+      cta: 'Learn more',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Reusable bottles reduce single-use plastic waste for modern workplaces every week.' },
+      ],
+    },
+  });
+  await prisma.contentItem.update({ where: { id: postItem.id }, data: { status: 'APPROVED' } });
+  await prisma.contentVersion.updateMany({ where: { contentItemId: postItem.id, version: 1 }, data: { status: 'APPROVED' } });
+  const enq = await enqueuePublishJob({
+    tenantId,
+    contentItemId: postItem.id,
+    contentVersion: 1,
+    platform: 'LINKEDIN',
+    userId,
+  });
+  assert.equal(enq.job.status, 'QUEUED');
+  const haltRes = await api(`/brands/${brandId}/kill-switch`, {
+    method: 'POST',
+    token,
+    body: { active: true, reason: 'Run23 emergency halt' },
+  });
+  assert.equal(haltRes.status, 200);
+  assert.equal(haltRes.data.heldCount, 1);
+  const retryWhileHeld = await api(`/publish-queue/${enq.job.id}/retry`, { method: 'POST', token });
+  assert.equal(retryWhileHeld.status, 200);
+  assert.equal(retryWhileHeld.data.heldByKillSwitch, true);
+  assert.equal(retryWhileHeld.data.job.status, 'HELD');
+  assert.match(retryWhileHeld.data.message, /kill switch/i);
+
+  // Z86: Dismissing a proactive proposal immediately updates today's DailyDigest stats.pendingProposals
+  const sig = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalType: 'FESTIVAL_CALENDAR',
+      title: 'Z86 Digest Test',
+      summary: 'Check digest sync',
+      confidence: 0.85,
+      dedupeKey: `z86_sig_${uniq}`,
+    },
+  });
+  const prop = await prisma.proactiveProposal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalId: sig.id,
+      triggerSummary: 'Z86 proposal',
+      suggestedAction: 'Dismiss test',
+      actionType: 'DRAFT_POST',
+      rationale: 'Verify immediate digest sync',
+      expectedImpact: 'Counts agree',
+      riskClass: 'LOW',
+      confidence: 0.85,
+    },
+  });
+  await api(`/brands/${brandId}/daily-digest/generate`, { method: 'POST', token });
+  const disRes = await api(`/proactive/proposals/${prop.id}/dismiss`, { method: 'POST', token });
+  assert.equal(disRes.status, 200);
+  const digAfter = await api(`/brands/${brandId}/daily-digest`, { token });
+  assert.equal(digAfter.data.digests[0].stats.pendingProposals, 0, 'Z86: Digest pendingProposals must sync to 0 immediately after dismiss');
+});

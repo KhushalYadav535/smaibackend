@@ -1,10 +1,11 @@
 import { prisma } from '../config/db.js';
-import { recordAudit } from './auditService.js';
+import { createNotification, recordAudit } from './auditService.js';
 import { resolveApprovalNotifications } from './approvalService.js';
 import { enqueuePublishJob } from './publisherService.js';
 import { evaluateQualityGate } from './qualityGateService.js';
 
 const LADDER = ['L1_ASSIST', 'L2_AUTO_APPROVE', 'L3_AUTO_PUBLISH', 'L4_FULL_LOOP'];
+const PROMOTION_COOLDOWN_MS = 24 * 60 * 60 * 1000; // Z80: 24h cooldown after any manual or automated level change
 
 function levenshteinRatio(a = '', b = '') {
   const s1 = String(a || '');
@@ -26,7 +27,8 @@ export async function setBrandAutonomyLevel({
   tenantId,
   brandId,
   autonomyLevel,
-  manualOverride = true,
+  manualOverride = undefined,
+  unpinAutoPromote = false,
   maxPostsPerDay = undefined,
   maxProactivePerDay = undefined,
   prohibitedClaims = undefined,
@@ -39,10 +41,28 @@ export async function setBrandAutonomyLevel({
   const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
   if (!brand) return null;
 
+  // Z80: Manual level changes (and especially demotions) pin autonomyOverride=true by default
+  // so auto-promotion can never override a human demotion unless explicitly unpinned.
+  const levelChanged = Boolean(autonomyLevel && autonomyLevel !== brand.autonomyLevel);
+  const isManualDemotion =
+    levelChanged && LADDER.indexOf(autonomyLevel) < LADDER.indexOf(brand.autonomyLevel);
+  const resolvedOverride = isManualDemotion
+    ? true
+    : levelChanged && !unpinAutoPromote
+      ? manualOverride === undefined
+        ? true
+        : Boolean(manualOverride || true)
+      : manualOverride !== undefined
+        ? Boolean(manualOverride)
+        : unpinAutoPromote
+          ? false
+          : brand.autonomyOverride;
+
   const updated = await prisma.brand.update({
     where: { id: brand.id },
     data: {
-      ...(autonomyLevel ? { autonomyLevel, autonomyOverride: Boolean(manualOverride), autonomyUpdatedAt: new Date() } : {}),
+      ...(autonomyLevel ? { autonomyLevel, autonomyOverride: resolvedOverride, autonomyUpdatedAt: new Date() } : {}),
+      ...(autonomyLevel === undefined && manualOverride !== undefined ? { autonomyOverride: Boolean(manualOverride) } : {}),
       ...(maxPostsPerDay !== undefined ? { maxPostsPerDay: Math.max(1, Math.min(20, Number(maxPostsPerDay))) } : {}),
       ...(maxProactivePerDay !== undefined ? { maxProactivePerDay: Math.max(0, Math.min(20, Number(maxProactivePerDay))) } : {}),
       ...(Array.isArray(prohibitedClaims) ? { prohibitedClaims } : {}),
@@ -193,14 +213,26 @@ export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDay
     complaintRate <= 0.05 &&
     underperformingProposals === 0;
 
+  const cooldownActive =
+    Boolean(brand.autonomyUpdatedAt) &&
+    Date.now() - new Date(brand.autonomyUpdatedAt).getTime() < PROMOTION_COOLDOWN_MS;
+
   if (shouldDemote && idx > 0) {
     toLevel = LADDER[idx - 1];
     action = 'DEMOTE';
     reason = `Demoted due to quality/complaint threshold breach (QA pass=${qaPassRate}, complaint=${complaintRate}, underperforming proactive=${underperformingProposals}).`;
-  } else if (canPromote && idx < LADDER.length - 1 && !brand.autonomyOverride) {
-    toLevel = LADDER[idx + 1];
-    action = 'PROMOTE';
-    reason = `Promoted on measured rolling ${windowDays}d quality (QA pass=${qaPassRate}, avg edit distance=${avgEditDistance}, complaint=${complaintRate}).`;
+  } else if (canPromote && idx < LADDER.length - 1) {
+    if (brand.autonomyOverride) {
+      action = 'HOLD';
+      reason = `Held at ${brand.autonomyLevel} because level is pinned by human override (unpin explicitly to re-enable auto-promotion).`;
+    } else if (cooldownActive) {
+      action = 'HOLD';
+      reason = `Held at ${brand.autonomyLevel} during 24h cooldown after recent autonomy change.`;
+    } else {
+      toLevel = LADDER[idx + 1];
+      action = 'PROMOTE';
+      reason = `Promoted on measured rolling ${windowDays}d quality (QA pass=${qaPassRate}, avg edit distance=${avgEditDistance}, complaint=${complaintRate}).`;
+    }
   }
 
   const evalRecord = await prisma.autonomyEvaluation.create({
@@ -218,11 +250,22 @@ export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDay
     },
   });
 
-  if (applyChange && toLevel !== brand.autonomyLevel && (!brand.autonomyOverride || action === 'DEMOTE')) {
+  if (applyChange && action !== 'HOLD' && toLevel !== brand.autonomyLevel && (!brand.autonomyOverride || action === 'DEMOTE')) {
     await prisma.brand.update({
       where: { id: brand.id },
       data: { autonomyLevel: toLevel, autonomyUpdatedAt: new Date() },
     });
+    await createNotification({
+      tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      type: 'PROACTIVE_REMINDER',
+      title: `Autonomy ${action === 'PROMOTE' ? 'auto-promoted' : 'auto-demoted'}: ${brand.name}`,
+      message: `${brand.autonomyLevel} → ${toLevel}. ${reason}`,
+      linkPath: '/automation',
+      dedupeKey: `autonomy_change::${brand.id}::${action}::${toLevel}::${new Date().toISOString().slice(0, 10)}`,
+      metadata: { fromLevel: brand.autonomyLevel, toLevel, action },
+    }).catch(() => {});
     await recordAudit({
       tenantId,
       businessId: brand.businessId,

@@ -16,7 +16,8 @@ import {
   submitCampaignForApproval,
   updateCampaignRecord,
 } from '../services/campaignService.js';
-import { NotFoundError } from '../utils/errors.js';
+import { detectGibberish, stripInternalMarkup } from '../services/qualityGateService.js';
+import { NotFoundError, ValidationError } from '../utils/errors.js';
 
 const router = Router();
 router.use(authenticate);
@@ -245,6 +246,27 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
     .parse(req.body);
 
   if (input.generateWithAi) {
+    // Z77 / Z83: Validate campaign objective/name/CTA synchronously BEFORE starting any agent workflow
+    const objStr = String(input.objective || '').trim();
+    const objCheck = detectGibberish(objStr);
+    if (objCheck.isGibberish) {
+      throw new ValidationError(`Campaign objective failed quality check: ${objCheck.reason}`, [objCheck.reason]);
+    }
+    if (/\b(?:guaranteed\s+(?:cure|results|returns?)|100%\s+miracle|miracle\s+cure)\b/i.test(objStr)) {
+      throw new ValidationError('Campaign objective contains unsupported/prohibited guarantee or miracle claims.');
+    }
+    if (input.name) {
+      const nameCheck = detectGibberish(String(input.name).trim());
+      if (nameCheck.isGibberish) {
+        throw new ValidationError(`Campaign name failed quality check: ${nameCheck.reason}`, [nameCheck.reason]);
+      }
+    }
+    if (input.offerCta) {
+      const ctaCheck = detectGibberish(stripInternalMarkup(String(input.offerCta)));
+      if (ctaCheck.isGibberish) {
+        throw new ValidationError(`Campaign CTA failed quality check: ${ctaCheck.reason}`, [ctaCheck.reason]);
+      }
+    }
     const channelsExplicitlyEmpty = Array.isArray(input.channels) && input.channels.length === 0;
     const resolvedInputChannels = channelsExplicitlyEmpty
       ? []

@@ -1012,7 +1012,10 @@ export async function createContentPlanWithAI({
   userId = null,
   correlationId = null,
 }) {
-  // Z52 / Z68 / Z75: Idempotent guard so re-running/resuming a workflow or campaign approval never creates duplicate content plans
+  // Z52 / Z68 / Z75 / Z82 policy:
+  // Automated workflow plan creation (sourceWorkflowId set) enforces ONE active non-rejected ContentPlan
+  // per (tenantId, brandId, sourceStrategyVersion) so approving multiple campaigns never creates extra plans.
+  // Standalone manual plans created directly by operators remain allowed when no campaign/workflow dedupe matches.
   const resolvedIdemKey =
     idempotencyKey ||
     (sourceWorkflowId
@@ -1028,8 +1031,9 @@ export async function createContentPlanWithAI({
         OR: [
           ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
           ...(sourceWorkflowId ? [{ sourceWorkflowId }] : []),
-          ...(campaignId
-            ? [{ campaignId, status: { notIn: ['REJECTED'] } }]
+          ...(campaignId ? [{ campaignId, status: { notIn: ['REJECTED'] } }] : []),
+          ...(sourceWorkflowId && sourceStrategyVersion !== null
+            ? [{ sourceStrategyVersion, status: { notIn: ['REJECTED'] } }]
             : []),
         ],
       },

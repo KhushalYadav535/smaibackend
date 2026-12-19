@@ -147,12 +147,27 @@ router.post('/publish-queue/:jobId/retry', requireRole('OWNER', 'ADMIN', 'OPERAT
     where: { id: req.params.jobId, tenantId: req.auth.tenantId },
   });
   if (!existing) throw new NotFoundError('Publish job not found.');
-  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const brand = await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const tenant = await prisma.tenant.findUnique({
+    where: { id: req.auth.tenantId },
+    select: { killSwitchActive: true, killSwitchReason: true },
+  });
+  // Z87: Honest Retry-while-held behavior when emergency kill switch is active
+  if (tenant?.killSwitchActive || brand?.killSwitchActive) {
+    const holdMsg = tenant?.killSwitchActive
+      ? `Tenant-wide kill switch is active (${tenant.killSwitchReason || 'Paused globally'}) — job remains HELD.`
+      : `Brand kill switch is active (${brand.killSwitchReason || 'Paused'}) — job remains HELD.`;
+    const heldJob = await prisma.publishJob.update({
+      where: { id: existing.id },
+      data: { status: 'HELD', holdReason: holdMsg },
+    });
+    return res.json({ job: heldJob, heldByKillSwitch: true, message: holdMsg });
+  }
   const job = await prisma.publishJob.update({
     where: { id: existing.id },
     data: { status: 'QUEUED', holdReason: null, nextRetryAt: null, publishAt: new Date() },
   });
-  res.json({ job });
+  res.json({ job, heldByKillSwitch: false, message: `Re-queued ${job.platform} publish job.` });
 });
 
 router.post('/publish-queue/:jobId/cancel', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -219,6 +234,7 @@ router.patch('/brands/:brandId/autonomy', requireRole('OWNER', 'ADMIN'), async (
     .object({
       autonomyLevel: z.enum(['L1_ASSIST', 'L2_AUTO_APPROVE', 'L3_AUTO_PUBLISH', 'L4_FULL_LOOP']).optional(),
       manualOverride: z.boolean().optional(),
+      unpinAutoPromote: z.boolean().optional(),
       maxPostsPerDay: z.number().int().min(1).max(20).optional(),
       maxProactivePerDay: z.number().int().min(0).max(20).optional(),
       prohibitedClaims: z.array(z.string()).optional(),
@@ -259,7 +275,16 @@ router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
-  res.json({ brand: updated });
+  // Z87: Immediately transition QUEUED jobs to HELD so HELD count updates right away
+  let heldCount = 0;
+  if (input.active) {
+    const held = await prisma.publishJob.updateMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'QUEUED' },
+      data: { status: 'HELD', holdReason: `Held by emergency brand kill switch: ${input.reason || 'Paused by operator'}` },
+    });
+    heldCount = held.count;
+  }
+  res.json({ brand: updated, heldCount });
 });
 
 router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
@@ -271,7 +296,15 @@ router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, re
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
-  res.json({ tenant });
+  let heldCount = 0;
+  if (input.active) {
+    const held = await prisma.publishJob.updateMany({
+      where: { tenantId: req.auth.tenantId, status: 'QUEUED' },
+      data: { status: 'HELD', holdReason: `Held by tenant-wide emergency kill switch: ${input.reason || 'Paused globally'}` },
+    });
+    heldCount = held.count;
+  }
+  res.json({ tenant, heldCount });
 });
 
 router.get('/brands/:brandId/daily-digest', async (req, res) => {
@@ -341,6 +374,7 @@ router.post('/brands/:brandId/proactive/sense', requireRole('OWNER', 'ADMIN', 'O
     brandId: brand.id,
     correlationId: req.correlationId,
   });
+  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: brand.id }).catch(() => {});
   res.json(result);
 });
 
@@ -357,6 +391,7 @@ router.post('/proactive/proposals/:proposalId/approve', requireRole('OWNER', 'AD
     autoMode: false,
     correlationId: req.correlationId,
   });
+  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => {});
   res.json(result);
 });
 
@@ -371,6 +406,7 @@ router.post('/proactive/proposals/:proposalId/dismiss', requireRole('OWNER', 'AD
     data: { status: 'DISMISSED', decidedById: req.auth.userId, decidedAt: new Date() },
   });
   await prisma.proactiveSignal.update({ where: { id: existing.signalId }, data: { status: 'DISMISSED' } });
+  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => {});
   res.json({ proposal });
 });
 

@@ -306,6 +306,31 @@ export async function enqueueNextStageInTransaction({
     return { workflow: null, created: false, skippedReason: 'NO_SUCCESSOR_STAGE' };
   }
 
+  // Z75 / Z82 policy: Enforce at most ONE active non-rejected ContentPlan per (brandId, sourceStrategyVersion)
+  // on automated campaign-approval dispatch so approving a second campaign never silently spawns extra plans.
+  if (nextStage === 'content_calendar') {
+    const stratVersion = sourceObject?.sourceStrategyVersion ?? null;
+    const existingPlan = await tx.contentPlan.findFirst({
+      where: {
+        tenantId: approval.tenantId,
+        brandId: approval.brandId,
+        status: { notIn: ['REJECTED'] },
+        ...(stratVersion !== null
+          ? { sourceStrategyVersion: stratVersion }
+          : { campaignId: approval.objectId }),
+      },
+      select: { id: true, title: true, version: true },
+    });
+    if (existingPlan) {
+      return {
+        workflow: null,
+        created: false,
+        skippedReason: 'CONTENT_PLAN_ALREADY_EXISTS',
+        existingPlanId: existingPlan.id,
+      };
+    }
+  }
+
   const idempotencyKey = buildWorkflowIdempotencyKey(
     approval.objectType,
     approval.objectId,

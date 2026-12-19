@@ -13,7 +13,7 @@ const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
 const KEYBOARD_MASH_RE =
-  /\b(?:asdf(?:gh|jkl)?|qwer(?:ty|uiop)?|zxcv(?:bnm)?|hjkl|sdfg|dfgh|fghj|jklm|xcvb|cvbn|vbnm|poiu|lkjh|mnbv|qazwsx)\b/i;
+  /(?:asdf(?:gh|jkl)?|qwer(?:ty|uiop)?|zxcv(?:bnm)?|hjkl|sdfg|dfgh|fghj|jklm|xcvb|cvbn|vbnm|poiu|lkjh|mnbv|qazwsx)/i;
 
 const ALLOWED_VOWELLESS_TOKENS = new Set([
   'kpi', 'kpis', 'roi', 'roas', 'ctr', 'cpc', 'cpm', 'cpl', 'cvr', 'cta', 'ctas',
@@ -335,6 +335,18 @@ export async function evaluateQualityGate({
         criticalIssues.push('Content version is missing a call to action (CTA).');
       } else {
         checkFieldGibberish('Content CTA', ctaStr);
+      }
+    }
+    // Z85: Validate hashtags are not garbled keyboard-mash
+    if (Array.isArray(payload.hashtags)) {
+      for (const rawTag of payload.hashtags) {
+        const cleanTag = String(rawTag || '').replace(/^#+/, '').trim();
+        if (!cleanTag) continue;
+        const tg = detectGibberish(cleanTag, { exemptTerms });
+        if (tg.isGibberish) {
+          criticalIssues.push(`Content hashtag "#${cleanTag}" failed quality check: ${tg.reason}`);
+          break;
+        }
       }
     }
     const variants = Array.isArray(payload.platformVariants) ? payload.platformVariants : [];
