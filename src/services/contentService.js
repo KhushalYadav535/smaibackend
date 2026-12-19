@@ -5,9 +5,10 @@ import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { createApprovalRequest } from './approvalService.js';
+import { maybeAutoApproveContentAtAutonomy } from './autonomyService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
-import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate, stripInternalMarkup } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export const PLATFORM_LIMITS = {
@@ -307,11 +308,13 @@ export async function generatePlatformVariantsWithAI({
   ]);
   const brand = ctx.brand;
 
-  const attachedKeyLine = attachedDocuments
-    .flatMap((d) => [d.excerpt, ...(d.proposedFacts || [])])
-    .filter(Boolean)
-    .join(' ')
-    .trim();
+  const attachedKeyLine = stripInternalMarkup(
+    attachedDocuments
+      .flatMap((d) => [d.excerpt, ...(d.proposedFacts || [])])
+      .filter(Boolean)
+      .join(' ')
+      .trim()
+  );
   const verbatimKeyMessages = extractVerbatimKeyMessages({
     confirmedFacts: ctx.confirmedFacts,
     attachedDocuments,
@@ -429,28 +432,35 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
   });
 
   // Preserve coreCopyDraft verbatim on edits/regeneration AND inject verbatim Key Messages on fresh AI generation
-  let finalCoreCopy = coreCopyDraft
-    ? String(coreCopyDraft)
-    : normalizeTextDashesAgainstTargets(result.data.coreCopy, verbatimKeyMessages);
+  // Z60: Always strip leaked internal markup tags (e.g. <untrusted_document_content>) from generated copy & variants
+  let finalCoreCopy = stripInternalMarkup(
+    coreCopyDraft
+      ? String(coreCopyDraft)
+      : normalizeTextDashesAgainstTargets(result.data.coreCopy, verbatimKeyMessages)
+  );
   if (!coreCopyDraft && verbatimKeyMessages.length > 0 && !finalCoreCopy.includes(verbatimKeyMessages[0])) {
-    finalCoreCopy = `${verbatimKeyMessages[0]}\n\n${finalCoreCopy}`;
+    finalCoreCopy = `${stripInternalMarkup(verbatimKeyMessages[0])}\n\n${finalCoreCopy}`;
   }
 
   const normalizedVariants = reconcilePlatformVariants({
     platforms: targetPlatforms,
-    variants: result.data.platformVariants || [],
-    coreCopyDraft,
+    variants: (result.data.platformVariants || []).map((v) => ({
+      ...v,
+      copy: stripInternalMarkup(v.copy),
+      cta: stripInternalMarkup(v.cta),
+    })),
+    coreCopyDraft: coreCopyDraft ? stripInternalMarkup(coreCopyDraft) : '',
     finalCoreCopy,
-    keyMessages: verbatimKeyMessages,
+    keyMessages: verbatimKeyMessages.map((m) => stripInternalMarkup(m)),
     coreHashtags: result.data.hashtags || [],
-    ctaFallback: ctaOverride || result.data.cta,
-    ctaOverride,
-    previousCta,
+    ctaFallback: stripInternalMarkup(ctaOverride || result.data.cta),
+    ctaOverride: ctaOverride ? stripInternalMarkup(ctaOverride) : null,
+    previousCta: stripInternalMarkup(previousCta),
     previousVariants,
     regenerateVariation,
   });
 
-  const resolvedCta = ctaOverride || result.data.cta;
+  const resolvedCta = stripInternalMarkup(ctaOverride || result.data.cta);
   const qualityChecks = evaluateContentQuality({
     platformVariants: normalizedVariants,
     coreCopy: finalCoreCopy,
@@ -460,6 +470,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
 
   return {
     ...result.data,
+    topicTitle: result.data.topicTitle ? stripInternalMarkup(result.data.topicTitle) : result.data.topicTitle,
     cta: resolvedCta,
     coreCopy: finalCoreCopy,
     platformVariants: normalizedVariants,
@@ -865,10 +876,22 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     correlationId,
   });
 
+  const autonomyResult = await maybeAutoApproveContentAtAutonomy({
+    tenantId,
+    brandId: item.brandId,
+    contentItemId: item.id,
+    contentVersion: item.currentVersion,
+    approvalId: approval?.id || null,
+    userId,
+    correlationId,
+  }).catch(() => ({ autoApproved: false }));
+
   return {
     contentId: item.id,
     version: item.currentVersion,
-    approval,
+    status: autonomyResult?.autoApproved ? 'APPROVED' : 'IN_REVIEW',
+    approval: autonomyResult?.autoApproved ? { ...approval, status: 'APPROVED' } : approval,
+    autonomy: autonomyResult,
     qualityGate: {
       passed: qa.passed,
       status: qa.qualityGateStatus,

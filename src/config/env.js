@@ -94,6 +94,23 @@ export const env = {
 
   // Encryption & signed URLs (never falls back to static zeros in production)
   tokenEncryptionKey: resolvedTokenEncryptionKey,
+  schedulerSecret: String(process.env.SCHEDULER_SECRET || '').trim(),
+  publicBackendUrl: cleanEnvUrl(
+    process.env.PUBLIC_BACKEND_URL || process.env.RENDER_EXTERNAL_URL || '',
+    `http://localhost:${Number(process.env.PORT || 5000)}`
+  ),
+  mediaCdnBaseUrl: cleanEnvUrl(process.env.MEDIA_CDN_BASE_URL || ''),
+
+  // Real image generation provider (optional — falls back to labelled TEMPLATE_SVG when unset)
+  imageGen: {
+    apiKey: process.env.IMAGE_GEN_API_KEY || process.env.OPENAI_API_KEY || process.env.OPENROUTER_API_KEY || '',
+    provider: String(process.env.IMAGE_GEN_PROVIDER || (process.env.OPENAI_API_KEY ? 'openai' : 'openrouter')).toLowerCase(),
+    baseUrl: cleanEnvUrl(
+      process.env.IMAGE_GEN_BASE_URL || (process.env.OPENAI_API_KEY ? 'https://api.openai.com/v1' : process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1')
+    ),
+    model: process.env.IMAGE_GEN_MODEL || process.env.OPENROUTER_IMAGE_MODEL || (process.env.OPENAI_API_KEY ? 'gpt-image-1' : ''),
+    timeoutMs: Number(process.env.IMAGE_GEN_TIMEOUT_MS || 45000),
+  },
 
   // Social platform OAuth config (centrally managed; never sent to browser)
   meta: {
@@ -101,6 +118,7 @@ export const env = {
     appSecret: process.env.META_APP_SECRET || '',
     graphApiVersion: process.env.META_GRAPH_API_VERSION || 'v26.0',
     redirectUri: cleanEnvUrl(process.env.META_REDIRECT_URI),
+    scopes: String(process.env.META_SCOPES || '').trim(),
     webhookVerifyToken: process.env.META_WEBHOOK_VERIFY_TOKEN || '',
   },
   linkedin: {
@@ -108,6 +126,7 @@ export const env = {
     clientSecret: process.env.Linkedin_Secret_Token || '',
     redirectUri: cleanEnvUrl(process.env.LINKEDIN_REDIRECT_URI || process.env.Linkedin_Redirect_Uri),
     scopes: String(process.env.LINKEDIN_SCOPES || 'openid profile email').trim(),
+    apiVersion: String(process.env.LINKEDIN_API_VERSION || '202501').trim(),
   },
 
   // OpenRouter AI Gateway

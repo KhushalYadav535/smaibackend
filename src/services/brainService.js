@@ -893,55 +893,131 @@ export async function replaceKnowledgeDocument({
   });
   if (!oldDoc) throw new NotFoundError('Original knowledge document not found.');
 
+  // Z56: Document Replace preserves the original KnowledgeDocument record ID & versions in place!
   const effectiveOrigin = origin || oldDoc.origin || 'CLIENT_SUPPLIED';
-  let newDoc;
+  let extractedText = oldDoc.extractedText || '';
+  let proposedFacts = Array.isArray(oldDoc.proposedFacts) ? oldDoc.proposedFacts : [];
+  let originalFilename = oldDoc.originalFilename;
+  let mimeType = oldDoc.mimeType;
+  let fileSize = oldDoc.fileSize;
+  let storageKey = oldDoc.storageKey;
+  let sourceUrl = oldDoc.sourceUrl;
+  let sourceType = oldDoc.sourceType;
+  let extractionStatus = 'EXTRACTED';
+
   if (file) {
-    newDoc = await ingestKnowledgeFile({
-      tenantId,
-      businessId: oldDoc.businessId,
-      brandId: oldDoc.brandId,
-      file,
-      title: title || `${oldDoc.title} (v${oldDoc.version + 1})`,
-      origin: effectiveOrigin,
-      userId,
-      correlationId,
-    });
+    const tempBuf = file.buffer || Buffer.alloc(0);
+    const sig = validateFileSignature(tempBuf, file.mimetype, file.originalname);
+    if (!sig.valid) throw new ValidationError(sig.reason || 'Unsupported replacement file.');
+    const ext = (String(file.originalname || '').split('.').pop() || 'txt').toLowerCase();
+    if (!['pdf', 'txt', 'md', 'csv', 'json'].includes(ext)) {
+      throw new ValidationError('Knowledge documents support PDF, TXT, MD, CSV, and JSON files.');
+    }
+    if (ext === 'pdf') {
+      const parsed = await pdfParse(tempBuf);
+      extractedText = (parsed?.text || '').slice(0, 50000);
+    } else {
+      extractedText = tempBuf.toString('utf8').slice(0, 50000);
+    }
+    const brandName = oldDoc.brandId
+      ? (await prisma.brand.findUnique({ where: { id: oldDoc.brandId }, select: { name: true } }))?.name || 'Business'
+      : 'Business';
+    const extraction =
+      effectiveOrigin === 'THIRD_PARTY_REFERENCE'
+        ? { facts: [] }
+        : await extractProposedFactsFromText({
+            text: extractedText,
+            brandName,
+            defaultScope: oldDoc.brandId ? 'BRAND' : 'BUSINESS',
+            tenantId,
+            businessId: oldDoc.businessId,
+            brandId: oldDoc.brandId,
+          });
+    proposedFacts = extraction.facts || [];
+    const nextDir = path.join(env.storageDir, tenantId, oldDoc.brandId || 'business');
+    await fs.mkdir(nextDir, { recursive: true });
+    storageKey = `${tenantId}/${oldDoc.brandId || 'business'}/${uuidv4()}.${ext}`;
+    await fs.writeFile(path.join(env.storageDir, storageKey), tempBuf);
+    originalFilename = file.originalname;
+    mimeType = sig.detectedType || file.mimetype;
+    fileSize = tempBuf.length;
+    sourceType = 'FILE_UPLOAD';
+    sourceUrl = null;
   } else if (url) {
-    newDoc = await ingestKnowledgeUrl({
-      tenantId,
-      businessId: oldDoc.businessId,
-      brandId: oldDoc.brandId,
-      url,
-      title: title || `${oldDoc.title} (v${oldDoc.version + 1})`,
-      origin: effectiveOrigin,
-      userId,
-      correlationId,
-    });
+    const safeUrl = validateSafePublicUrl(url);
+    if (!safeUrl.valid) throw new ValidationError(safeUrl.reason || 'Unsafe URL.');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const urlRes = await fetch(safeUrl.url, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'SMManagementBot/1.0 (+https://sm-management.local)' },
+      });
+      if (!urlRes.ok) {
+        throw new ValidationError(`Unable to fetch replacement URL (HTTP ${urlRes.status}).`);
+      }
+      const html = await urlRes.text();
+      extractedText = stripHtmlToText(html).slice(0, 50000);
+    } finally {
+      clearTimeout(timer);
+    }
+    const brandName = oldDoc.brandId
+      ? (await prisma.brand.findUnique({ where: { id: oldDoc.brandId }, select: { name: true } }))?.name || 'Business'
+      : 'Business';
+    const extraction =
+      effectiveOrigin === 'THIRD_PARTY_REFERENCE'
+        ? { facts: [] }
+        : await extractProposedFactsFromText({
+            text: extractedText,
+            brandName,
+            defaultScope: oldDoc.brandId ? 'BRAND' : 'BUSINESS',
+            tenantId,
+            businessId: oldDoc.businessId,
+            brandId: oldDoc.brandId,
+          });
+    proposedFacts = extraction.facts || [];
+    sourceUrl = safeUrl.url;
+    sourceType = 'REFERENCE_URL';
   } else {
     throw new ValidationError('Provide either a replacement file or URL.');
   }
 
   const now = new Date();
+  const nextVersion = (oldDoc.version || 1) + 1;
+  const priorHistory = Array.isArray(oldDoc.sourceLinks) ? oldDoc.sourceLinks : [];
+  const nextHistory = [
+    ...priorHistory,
+    {
+      type: 'PREVIOUS_VERSION',
+      version: oldDoc.version || 1,
+      title: oldDoc.title,
+      originalFilename: oldDoc.originalFilename,
+      replacedAt: now.toISOString(),
+    },
+  ];
+  const reasonNote = `Source document "${oldDoc.title}" was updated to v${nextVersion}. Verify claims remain accurate.`;
+
   await prisma.$transaction(async (tx) => {
     await tx.knowledgeDocument.update({
       where: { id: oldDoc.id },
       data: {
-        isReplaced: true,
-        replacedById: newDoc.id,
+        title: title || oldDoc.title,
+        sourceType,
+        origin: effectiveOrigin,
+        originalFilename,
+        mimeType,
+        fileSize,
+        storageKey,
+        sourceUrl,
+        extractedText,
+        extractionStatus,
+        proposedFacts,
+        version: nextVersion,
+        isReplaced: false,
         replacedAt: now,
+        sourceLinks: nextHistory,
       },
     });
-    await tx.knowledgeDocument.update({
-      where: { id: newDoc.id },
-      data: {
-        version: oldDoc.version + 1,
-        sourceLinks: [
-          { type: 'REPLACES_DOCUMENT', id: oldDoc.id, version: oldDoc.version, title: oldDoc.title },
-        ],
-      },
-    });
-
-    const reasonNote = `Source document "${oldDoc.title}" was replaced by v${oldDoc.version + 1}. Verify claims remain accurate.`;
 
     // Flag dependent BrainFacts needing review
     await tx.brainFact.updateMany({
@@ -983,11 +1059,11 @@ export async function replaceKnowledgeDocument({
           businessId: oldDoc.businessId,
           brandId: oldDoc.brandId,
           type: 'WORKFLOW_BLOCKED',
-          title: `Document replaced: ${oldDoc.title}`,
-          message: `"${oldDoc.title}" was replaced by v${oldDoc.version + 1}. Dependent facts and deliverables have been flagged for review.`,
+          title: `Document updated: ${oldDoc.title} (v${nextVersion})`,
+          message: `"${oldDoc.title}" was replaced in place with v${nextVersion}. Dependent facts and deliverables have been flagged for review.`,
           reasonWhySent: 'Triggered automatically on knowledge document replacement so derived claims and deliverables can be re-verified.',
           linkPath: '/brands',
-          metadata: { oldDocumentId: oldDoc.id, newDocumentId: newDoc.id },
+          metadata: { documentId: oldDoc.id, version: nextVersion },
         },
       })
       .catch(() => {});
@@ -1000,13 +1076,13 @@ export async function replaceKnowledgeDocument({
     actorId: userId,
     action: 'KNOWLEDGE_DOCUMENT_REPLACED',
     objectType: 'KNOWLEDGE_DOCUMENT',
-    objectId: newDoc.id,
-    objectVersion: oldDoc.version + 1,
-    details: { replacedDocumentId: oldDoc.id },
+    objectId: oldDoc.id,
+    objectVersion: nextVersion,
+    details: { preservedDocumentId: oldDoc.id, version: nextVersion },
     correlationId,
   });
 
-  return prisma.knowledgeDocument.findUnique({ where: { id: newDoc.id } });
+  return prisma.knowledgeDocument.findUnique({ where: { id: oldDoc.id } });
 }
 
 /**

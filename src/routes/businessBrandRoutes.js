@@ -7,6 +7,7 @@ import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope, assertBusinessScope } from '../middleware/scope.js';
 import { recordAudit } from '../services/auditService.js';
 import { computeBrandReadiness } from '../services/onboardingGateService.js';
+import { exchangeMetaLongLivedPageTokens, sanitizeSocialAccount } from '../services/tokenVaultService.js';
 import { encryptSecret } from '../utils/crypto.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
@@ -429,20 +430,11 @@ router.get('/brands/:brandId/social-accounts', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const accounts = await prisma.socialAccount.findMany({
     where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    select: {
-      id: true,
-      platform: true,
-      accountHandle: true,
-      displayName: true,
-      status: true,
-      metadata: true,
-      connectedAt: true,
-      updatedAt: true,
-    },
+    orderBy: { connectedAt: 'desc' },
   });
 
   res.json({
-    accounts,
+    accounts: accounts.map(sanitizeSocialAccount),
     platformOAuthConfigured: {
       meta: Boolean(env.meta.appId && env.meta.appSecret),
       linkedin: Boolean(env.linkedin.clientId && env.linkedin.clientSecret),
@@ -455,10 +447,15 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId);
   const input = z
     .object({
-      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X']),
+      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X', 'YOUTUBE']),
       accountHandle: z.string().min(1),
       displayName: z.string().min(1),
       accessToken: z.string().optional(),
+      refreshToken: z.string().optional(),
+      externalAccountId: z.string().optional(),
+      externalAccountType: z.string().optional(),
+      scopes: z.string().optional(),
+      tokenExpiresAt: z.string().datetime().optional(),
     })
     .parse(req.body);
 
@@ -472,15 +469,12 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
       displayName: input.displayName,
       status: 'CONNECTED',
       encryptedToken: input.accessToken ? encryptSecret(input.accessToken) : null,
+      encryptedRefreshToken: input.refreshToken ? encryptSecret(input.refreshToken) : null,
+      externalAccountId: input.externalAccountId || null,
+      externalAccountType: input.externalAccountType || null,
+      scopes: input.scopes || null,
+      tokenExpiresAt: input.tokenExpiresAt ? new Date(input.tokenExpiresAt) : null,
       connectedAt: new Date(),
-    },
-    select: {
-      id: true,
-      platform: true,
-      accountHandle: true,
-      displayName: true,
-      status: true,
-      connectedAt: true,
     },
   });
 
@@ -495,7 +489,7 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
     correlationId: req.correlationId,
   });
 
-  res.status(201).json({ account });
+  res.status(201).json({ account: sanitizeSocialAccount(account) });
 });
 
 router.delete('/brands/:brandId/social-accounts/:accountId', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
@@ -619,12 +613,19 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
   const targetPlatform = input.platform || (stateData.platform === 'META' ? 'FACEBOOK' : stateData.platform);
 
   let tokenValue = '';
+  let refreshTokenValue = null;
+  let tokenExpiresAt = null;
+  let refreshTokenExpiresAt = null;
+  let externalAccountId = null;
+  let externalAccountType = null;
+  let scopes = null;
   let tokenMeta = {
     connectedVia: 'OAUTH2',
-    apiVersion: stateData.platform === 'META' ? env.meta.graphApiVersion : 'v2',
+    apiVersion: stateData.platform === 'META' ? env.meta.graphApiVersion : env.linkedin.apiVersion,
   };
   let resolvedHandle = input.accountHandle || `@${brand.name.toLowerCase().replace(/\s+/g, '')}`;
   let resolvedName = input.displayName || `${brand.name} (${targetPlatform})`;
+  let linkedInstagramAccount = null;
 
   if (stateData.platform === 'META' && env.meta.appId && env.meta.appSecret) {
     const tokenRes = await fetch(
@@ -638,41 +639,42 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
     if (!tokenRes.ok || !tokenJson.access_token) {
       throw new ValidationError(tokenJson.error?.message || 'Meta OAuth code exchange failed.');
     }
-    tokenValue = tokenJson.access_token;
-    let expiresInSec = typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null;
-    let tokenType = 'SHORT_LIVED';
 
-    // Best-effort exchange for a long-lived Meta user token (~60 days)
-    try {
-      const llRes = await fetch(
-        `https://graph.facebook.com/${env.meta.graphApiVersion}/oauth/access_token?grant_type=fb_exchange_token&client_id=${encodeURIComponent(
-          env.meta.appId
-        )}&client_secret=${encodeURIComponent(env.meta.appSecret)}&fb_exchange_token=${encodeURIComponent(
-          tokenValue
-        )}`
-      );
-      if (llRes.ok) {
-        const llJson = await llRes.json().catch(() => null);
-        if (llJson?.access_token) {
-          tokenValue = llJson.access_token;
-          tokenType = 'LONG_LIVED';
-          if (typeof llJson.expires_in === 'number') {
-            expiresInSec = llJson.expires_in;
-          }
-        }
+    const metaExchange = await exchangeMetaLongLivedPageTokens(tokenJson.access_token);
+    const primaryPage = metaExchange.pages?.[0] || null;
+
+    if (targetPlatform === 'INSTAGRAM' && primaryPage?.igBusinessAccountId) {
+      tokenValue = primaryPage.pageAccessToken || metaExchange.userAccessToken;
+      externalAccountId = primaryPage.igBusinessAccountId;
+      externalAccountType = 'IG_BUSINESS';
+      resolvedName = input.displayName || `${primaryPage.pageName} (Instagram)`;
+      resolvedHandle = input.accountHandle || `@${primaryPage.pageName.toLowerCase().replace(/[^a-z0-9]+/g, '')}`;
+    } else if (primaryPage?.pageAccessToken) {
+      tokenValue = primaryPage.pageAccessToken;
+      externalAccountId = primaryPage.pageId;
+      externalAccountType = 'FB_PAGE';
+      resolvedName = input.displayName || `${primaryPage.pageName} (Facebook Page)`;
+      resolvedHandle = input.accountHandle || `fb:${primaryPage.pageId}`;
+      if (primaryPage.igBusinessAccountId) {
+        linkedInstagramAccount = primaryPage;
       }
-    } catch {
-      // Keep short-lived access token if long-lived exchange is temporarily unreachable
+    } else {
+      tokenValue = metaExchange.userAccessToken;
+      externalAccountType = 'USER';
     }
+
+    scopes = env.meta.scopes || null;
+    tokenExpiresAt = metaExchange.expiresInSec
+      ? new Date(Date.now() + metaExchange.expiresInSec * 1000)
+      : primaryPage?.pageAccessToken
+        ? null // Long-lived Meta Page tokens generally do not expire unless revoked
+        : null;
     tokenMeta = {
       ...tokenMeta,
-      tokenType,
-      ...(expiresInSec
-        ? {
-            expiresIn: expiresInSec,
-            tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-          }
-        : {}),
+      tokenType: metaExchange.tokenType,
+      pagesDiscovered: metaExchange.pages?.length || 0,
+      hasInstagramBusiness: Boolean(primaryPage?.igBusinessAccountId),
+      ...(metaExchange.expiresInSec ? { expiresIn: metaExchange.expiresInSec } : {}),
     };
   } else if (stateData.platform === 'LINKEDIN' && env.linkedin.clientId && env.linkedin.clientSecret) {
     const tokenRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
@@ -691,26 +693,32 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
       throw new ValidationError(tokenJson.error_description || 'LinkedIn OAuth code exchange failed.');
     }
     tokenValue = tokenJson.access_token;
+    refreshTokenValue = tokenJson.refresh_token || null;
     const expiresInSec = typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : null;
+    const refreshExpiresInSec =
+      typeof tokenJson.refresh_token_expires_in === 'number' ? tokenJson.refresh_token_expires_in : null;
+    tokenExpiresAt = expiresInSec ? new Date(Date.now() + expiresInSec * 1000) : null;
+    refreshTokenExpiresAt = refreshExpiresInSec ? new Date(Date.now() + refreshExpiresInSec * 1000) : null;
+    scopes = tokenJson.scope || env.linkedin.scopes || null;
     tokenMeta = {
       ...tokenMeta,
-      scopes: tokenJson.scope || env.linkedin.scopes,
-      hasRefreshToken: Boolean(tokenJson.refresh_token),
-      ...(expiresInSec
-        ? {
-            expiresIn: expiresInSec,
-            tokenExpiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
-          }
-        : {}),
+      scopes,
+      hasRefreshToken: Boolean(refreshTokenValue),
+      ...(expiresInSec ? { expiresIn: expiresInSec } : {}),
+      ...(refreshExpiresInSec ? { refreshTokenExpiresIn: refreshExpiresInSec } : {}),
     };
 
-    // Populate connected member display name/handle via LinkedIn OpenID userinfo when authorized
+    // Populate connected member display name/handle & URN via LinkedIn OpenID userinfo
     try {
       const profileRes = await fetch('https://api.linkedin.com/v2/userinfo', {
         headers: { Authorization: `Bearer ${tokenValue}` },
       });
       if (profileRes.ok) {
         const profile = await profileRes.json().catch(() => null);
+        if (profile?.sub) {
+          externalAccountId = `urn:li:person:${profile.sub}`;
+          externalAccountType = 'LI_MEMBER';
+        }
         if (profile?.name && !input.displayName) {
           resolvedName = `${profile.name} (LinkedIn)`;
         }
@@ -725,30 +733,77 @@ router.post('/social-accounts/oauth-callback', requireRole('OWNER', 'ADMIN', 'OP
     throw new ValidationError('OAuth credentials for selected provider are missing.');
   }
 
+  const normalizedPlatform = ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X', 'YOUTUBE'].includes(targetPlatform)
+    ? targetPlatform
+    : 'FACEBOOK';
+
   const account = await prisma.socialAccount.create({
     data: {
       tenantId: req.auth.tenantId,
       businessId: brand.businessId,
       brandId: brand.id,
-      platform: ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'].includes(targetPlatform) ? targetPlatform : 'FACEBOOK',
+      platform: normalizedPlatform,
       accountHandle: resolvedHandle,
       displayName: resolvedName,
       status: 'CONNECTED',
       encryptedToken: encryptSecret(tokenValue),
+      encryptedRefreshToken: refreshTokenValue ? encryptSecret(refreshTokenValue) : null,
+      tokenExpiresAt,
+      refreshTokenExpiresAt,
+      lastRefreshedAt: new Date(),
+      externalAccountId,
+      externalAccountType,
+      scopes,
       metadata: tokenMeta,
       connectedAt: new Date(),
     },
-    select: {
-      id: true,
-      platform: true,
-      accountHandle: true,
-      displayName: true,
-      status: true,
-      connectedAt: true,
-    },
   });
 
-  res.status(201).json({ account });
+  // Also link associated Instagram Business Account automatically when connecting a Meta Page
+  let extraInstagramAccount = null;
+  if (normalizedPlatform === 'FACEBOOK' && linkedInstagramAccount?.igBusinessAccountId) {
+    extraInstagramAccount = await prisma.socialAccount
+      .create({
+        data: {
+          tenantId: req.auth.tenantId,
+          businessId: brand.businessId,
+          brandId: brand.id,
+          platform: 'INSTAGRAM',
+          accountHandle: `@${linkedInstagramAccount.pageName.toLowerCase().replace(/[^a-z0-9]+/g, '')}`,
+          displayName: `${linkedInstagramAccount.pageName} (Instagram)`,
+          status: 'CONNECTED',
+          encryptedToken: encryptSecret(linkedInstagramAccount.pageAccessToken || tokenValue),
+          externalAccountId: linkedInstagramAccount.igBusinessAccountId,
+          externalAccountType: 'IG_BUSINESS',
+          scopes,
+          metadata: { ...tokenMeta, linkedPageId: linkedInstagramAccount.pageId },
+          connectedAt: new Date(),
+        },
+      })
+      .catch(() => null);
+  }
+
+  await recordAudit({
+    tenantId: req.auth.tenantId,
+    businessId: brand.businessId,
+    brandId: brand.id,
+    actorId: req.auth.userId,
+    action: 'SOCIAL_ACCOUNT_OAUTH_CONNECTED',
+    objectType: 'SOCIAL_ACCOUNT',
+    objectId: account.id,
+    details: {
+      platform: normalizedPlatform,
+      externalAccountType,
+      hasRefreshToken: Boolean(refreshTokenValue),
+      tokenExpiresAt: tokenExpiresAt ? tokenExpiresAt.toISOString() : null,
+    },
+    correlationId: req.correlationId,
+  });
+
+  res.status(201).json({
+    account: sanitizeSocialAccount(account),
+    ...(extraInstagramAccount ? { linkedInstagramAccount: sanitizeSocialAccount(extraInstagramAccount) } : {}),
+  });
 });
 
 router.get('/brands/:brandId/members', requireRole('OWNER', 'ADMIN'), async (req, res) => {

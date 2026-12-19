@@ -291,6 +291,36 @@ enum ProposalStatus {
   ROLLED_BACK
 }
 
+enum AutonomyLevel {
+  L1_ASSIST
+  L2_AUTO_APPROVE
+  L3_AUTO_PUBLISH
+  L4_FULL_LOOP
+}
+
+enum PublishJobStatus {
+  QUEUED
+  PUBLISHING
+  PUBLISHED
+  FAILED
+  HELD
+  CANCELLED
+}
+
+enum ProactiveSignalStatus {
+  NEW
+  PROPOSED
+  EXECUTED
+  DISMISSED
+  EXPIRED
+}
+
+enum ProactiveRiskClass {
+  LOW
+  MEDIUM
+  HIGH
+}
+
 enum NotificationType {
   CLARIFICATION_REQUIRED
   APPROVAL_REQUIRED
@@ -301,6 +331,9 @@ enum NotificationType {
   PROACTIVE_REMINDER
   SCHEDULED_SUMMARY
   METRICS_REMINDER
+  TOKEN_EXPIRY_ALERT
+  PUBLISH_FAILED
+  DAILY_DIGEST
 }
 
 // ============================================================
@@ -321,6 +354,10 @@ model Tenant {
   quietHoursStart         Int?
   quietHoursEnd           Int?
   schedulerTimezone       String               @default("UTC")
+  killSwitchActive        Boolean              @default(false)
+  killSwitchReason        String?
+  killSwitchAt            DateTime?
+  digestEnabled           Boolean              @default(true)
   createdAt               DateTime             @default(now())
   updatedAt               DateTime             @updatedAt
 
@@ -379,6 +416,12 @@ model Tenant {
   auditLogs               AuditLog[]
   scheduledJobRuns        ScheduledJobRun[]
   qualityGateChecks       QualityGateCheck[]
+  publishJobs             PublishJob[]
+  autonomyEvaluations     AutonomyEvaluation[]
+  proactiveSignals        ProactiveSignal[]
+  proactiveProposals      ProactiveProposal[]
+  dailyDigests            DailyDigest[]
+  idempotencyRecords      IdempotencyRecord[]
 }
 
 model User {
@@ -473,10 +516,21 @@ model Brand {
   keyMessages        Json     @default("[]")
   preferredChannels  Json     @default("[]")
   approvedClaims     Json     @default("[]")
-  offersPricing      Json     @default("[]")
-  shareBusinessFacts Boolean  @default(true)
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
+  offersPricing      Json          @default("[]")
+  shareBusinessFacts Boolean       @default(true)
+  autonomyLevel      AutonomyLevel @default(L1_ASSIST)
+  autonomyOverride   Boolean       @default(false)
+  autonomyUpdatedAt  DateTime?
+  killSwitchActive   Boolean       @default(false)
+  killSwitchReason   String?
+  maxPostsPerDay     Int           @default(3)
+  maxProactivePerDay Int           @default(4)
+  prohibitedClaims   Json          @default("[]")
+  proactiveEnabled   Boolean       @default(true)
+  proactiveMinConfidence Float     @default(0.65)
+  lastDigestAt       DateTime?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
 
   tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business            Business             @relation(fields: [businessId], references: [id], onDelete: Cascade)
@@ -506,6 +560,11 @@ model Brand {
   feedbacks           Feedback[]
   scheduledJobRuns    ScheduledJobRun[]
   qualityGateChecks   QualityGateCheck[]
+  publishJobs         PublishJob[]
+  autonomyEvaluations AutonomyEvaluation[]
+  proactiveSignals    ProactiveSignal[]
+  proactiveProposals  ProactiveProposal[]
+  dailyDigests        DailyDigest[]
 
   @@index([tenantId])
   @@index([tenantId, businessId])
@@ -1211,39 +1270,55 @@ model ApprovalDecision {
 // ============================================================
 
 model SocialAccount {
-  id             String              @id @default(uuid())
-  tenantId       String
-  businessId     String
-  brandId        String
-  platform       SocialPlatform
-  accountHandle  String
-  displayName    String
-  status         SocialAccountStatus @default(DISCONNECTED)
-  encryptedToken String?             @db.Text
-  metadata       Json                @default("{}")
-  connectedAt    DateTime?
-  updatedAt      DateTime            @updatedAt
+  id                    String              @id @default(uuid())
+  tenantId              String
+  businessId            String
+  brandId               String
+  platform              SocialPlatform
+  accountHandle         String
+  displayName           String
+  status                SocialAccountStatus @default(DISCONNECTED)
+  encryptedToken        String?             @db.Text
+  encryptedRefreshToken String?             @db.Text
+  tokenExpiresAt        DateTime?
+  refreshTokenExpiresAt DateTime?
+  lastRefreshedAt       DateTime?
+  externalAccountId     String?
+  externalAccountType   String?
+  scopes                String?
+  expiryAlertSentAt     DateTime?
+  lastError             String?             @db.Text
+  metadata              Json                @default("{}")
+  connectedAt           DateTime?
+  updatedAt             DateTime            @updatedAt
 
   tenant       Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   business     Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
   brand        Brand               @relation(fields: [brandId], references: [id], onDelete: Cascade)
   interactions SocialInteraction[]
+  publishJobs  PublishJob[]
 
   @@index([tenantId, businessId, brandId])
 }
 
 model SocialInteraction {
-  id               String               @id @default(uuid())
-  tenantId         String
-  businessId       String
-  brandId          String
-  socialAccountId  String?
-  platform         SocialPlatform
-  interactionType  InteractionType      @default(COMMENT)
-  authorName       String
-  authorHandle     String?
-  messageText      String               @db.Text
-  intent           String?
+  id                    String               @id @default(uuid())
+  tenantId              String
+  businessId            String
+  brandId               String
+  socialAccountId       String?
+  platform              SocialPlatform
+  interactionType       InteractionType      @default(COMMENT)
+  authorName            String
+  authorHandle          String?
+  messageText           String               @db.Text
+  externalInteractionId String?              @unique
+  externalPostId        String?
+  autoReplied           Boolean              @default(false)
+  repliedAt             DateTime?
+  externalReplyId       String?
+  escalationReason      String?              @db.Text
+  intent                String?
   topic            String?
   sentiment        InteractionSentiment @default(NEUTRAL)
   draftReply       String?              @db.Text
@@ -1313,6 +1388,8 @@ model PerformanceMetric {
   derivedCpm      Float?
   derivedCtr      Float?
   derivedCpl      Float?
+  externalPostId  String?
+  source          String         @default("MANUAL")
   rawMetrics      Json           @default("{}")
   createdAt       DateTime       @default(now())
 
@@ -1739,6 +1816,7 @@ model ContentPostRecord {
   postedAt      DateTime       @default(now())
   postUrl       String?
   externalRef   String?
+  publishedVia  String         @default("MANUAL")
   notes         String?        @db.Text
   recordedById  String?
   createdAt     DateTime       @default(now())
@@ -1896,4 +1974,153 @@ model IntegrationConnection {
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   @@index([tenantId])
+}
+
+// ============================================================
+// POST-MVP AUTOMATION: PUBLISHER QUEUE, AUTONOMY, PROACTIVE & IDEMPOTENCY
+// ============================================================
+
+model PublishJob {
+  id              String           @id @default(uuid())
+  tenantId        String
+  businessId      String
+  brandId         String
+  contentItemId   String
+  contentVersion  Int              @default(1)
+  socialAccountId String?
+  platform        SocialPlatform
+  payloadSnapshot Json             @default("{}")
+  mediaUrls       Json             @default("[]")
+  publishAt       DateTime         @default(now())
+  idempotencyKey  String           @unique
+  status          PublishJobStatus @default(QUEUED)
+  attempts        Int              @default(0)
+  maxAttempts     Int              @default(4)
+  nextRetryAt     DateTime?
+  lockedAt        DateTime?
+  externalPostId  String?
+  externalPostUrl String?
+  holdReason      String?          @db.Text
+  lastError       String?          @db.Text
+  publishedAt     DateTime?
+  createdById     String?
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  tenant        Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand         Brand          @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  socialAccount SocialAccount? @relation(fields: [socialAccountId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, status, publishAt])
+  @@index([brandId, platform, status])
+}
+
+model AutonomyEvaluation {
+  id             String        @id @default(uuid())
+  tenantId       String
+  brandId        String
+  fromLevel      AutonomyLevel
+  toLevel        AutonomyLevel
+  action         String
+  qaPassRate     Float
+  avgEditDistance Float
+  complaintRate  Float
+  windowDays     Int           @default(30)
+  reason         String        @db.Text
+  triggeredById  String?
+  createdAt      DateTime      @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, brandId, createdAt])
+}
+
+model ProactiveSignal {
+  id            String                @id @default(uuid())
+  tenantId      String
+  businessId    String
+  brandId       String
+  signalType    String
+  title         String
+  summary       String                @db.Text
+  confidence    Float                 @default(0.7)
+  severity      String                @default("INFO")
+  timeSensitive Boolean               @default(false)
+  sourceRef     String?
+  rawPayload    Json                  @default("{}")
+  dedupeKey     String                @unique
+  status        ProactiveSignalStatus @default(NEW)
+  detectedAt    DateTime              @default(now())
+  expiresAt     DateTime?
+
+  tenant    Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand     Brand               @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  proposals ProactiveProposal[]
+
+  @@index([tenantId, brandId, detectedAt])
+}
+
+model ProactiveProposal {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  businessId         String
+  brandId            String
+  signalId           String
+  triggerSummary     String             @db.Text
+  suggestedAction    String             @db.Text
+  actionType         String             @default("DRAFT_POST")
+  rationale          String             @db.Text
+  expectedImpact     String             @db.Text
+  riskClass          ProactiveRiskClass @default(LOW)
+  confidence         Float              @default(0.7)
+  prewrittenDraft    Json               @default("{}")
+  status             String             @default("PROPOSED")
+  executedWorkflowId String?
+  executedContentId  String?
+  outcomeScore       Float?
+  decidedById        String?
+  decidedAt          DateTime?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  tenant Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand           @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  signal ProactiveSignal @relation(fields: [signalId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, brandId, status])
+  @@index([signalId])
+}
+
+model DailyDigest {
+  id         String   @id @default(uuid())
+  tenantId   String
+  brandId    String?
+  digestDate String
+  summary    String   @db.Text
+  exceptions Json     @default("[]")
+  stats      Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  brand  Brand? @relation(fields: [brandId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, brandId, digestDate])
+  @@index([tenantId, digestDate])
+}
+
+model IdempotencyRecord {
+  id           String   @id @default(uuid())
+  tenantId     String?
+  key          String   @unique
+  method       String
+  path         String
+  statusCode   Int
+  responseBody Json     @default("{}")
+  createdAt    DateTime @default(now())
+  expiresAt    DateTime
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
 }

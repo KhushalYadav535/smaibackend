@@ -6,6 +6,7 @@ import { openApiDocument } from './config/openapi.js';
 import { correlationMiddleware } from './middleware/correlation.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { createRateLimiter } from './middleware/rateLimit.js';
+import { idempotencyMiddleware } from './middleware/idempotency.js';
 import authRoutes from './routes/authRoutes.js';
 import businessBrandRoutes from './routes/businessBrandRoutes.js';
 import brainResearchRoutes from './routes/brainResearchRoutes.js';
@@ -14,6 +15,7 @@ import activityApprovalRoutes from './routes/activityApprovalRoutes.js';
 import strategyCampaignRoutes from './routes/strategyCampaignRoutes.js';
 import contentAssetRoutes, { serveSignedAssetFile, stageSignedAssetUpload } from './routes/contentAssetRoutes.js';
 import performanceLearningRoutes from './routes/performanceLearningRoutes.js';
+import automationRoutes from './routes/automationRoutes.js';
 
 export function createApp() {
   const app = express();
@@ -57,7 +59,17 @@ export function createApp() {
   app.put('/api/v1/assets/upload-stage/:uploadId', express.raw({ type: '*/*', limit: '12mb' }), stageSignedAssetUpload);
   app.post('/api/v1/assets/upload-stage/:uploadId', express.raw({ type: '*/*', limit: '12mb' }), stageSignedAssetUpload);
 
-  app.use(express.json({ limit: '4mb' }));
+  app.use(
+    express.json({
+      limit: '4mb',
+      verify: (req, _res, buf) => {
+        // Capture raw body for Meta X-Hub-Signature-256 webhook verification (§7)
+        if (String(req.originalUrl || '').startsWith('/api/v1/webhooks/meta')) {
+          req.rawBody = Buffer.from(buf);
+        }
+      },
+    })
+  );
   app.use(correlationMiddleware);
 
   app.get('/health', (_req, res) => {
@@ -78,6 +90,7 @@ export function createApp() {
   app.get('/api/v1/assets/:assetId/file', serveSignedAssetFile);
   app.use('/api/v1/auth', authLimiter);
   app.use('/api/v1', apiLimiter);
+  app.use('/api/v1', idempotencyMiddleware);
 
   // FR-SC-9: External Cron Scheduler Endpoint protected strictly by SCHEDULER_SECRET (no JWT_SECRET fallback)
   app.post('/api/v1/internal/scheduler/tick', async (req, res) => {
@@ -107,6 +120,7 @@ export function createApp() {
   app.use('/api/v1', strategyCampaignRoutes);
   app.use('/api/v1', contentAssetRoutes);
   app.use('/api/v1', performanceLearningRoutes);
+  app.use('/api/v1', automationRoutes);
 
   app.use((req, res) => {
     res.status(404).json({

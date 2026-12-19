@@ -26,8 +26,26 @@ const ALLOWED_VOWELLESS_TOKENS = new Set([
   'sync', 'myth', 'lynx', 'rhythm', 'synergy', 'btw', 'fyi', 'diy', 'nps', 'mom', 'yoy',
 ]);
 
+const INTERNAL_MARKUP_RE =
+  /<\/?(?:untrusted_document_content|system_prompt|tool_call|assistant_notes|internal_context)[^>]*>/i;
+
+/**
+ * Strips leaked internal prompt-isolation tags and control markup from user-facing deliverables (Z60).
+ */
+export function stripInternalMarkup(text) {
+  return String(text || '')
+    .replace(/<\/?(?:untrusted_document_content|system_prompt|tool_call|assistant_notes|internal_context)[^>]*>/gi, '')
+    .replace(/\[(?:INTERNAL|SYSTEM|UNTRUSTED_DOC)[^\]]*\]/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+const COMMON_CONSONANT_CLUSTERS_RE =
+  /(?:ngths|tchph|rthwh|kthro|nchma|rstwh|ghtst|rtnrs|ghtly|ngthw|shscr|ckstr|ckthr|schst|rldst|rldwi|nstrm|mplsh|dthst|gthst|strng|tchwo)/i;
+
 /**
  * Detects gibberish / keyboard-mash / nonsensical filler text across deliverables (Z40).
+ * Tuned to avoid false positives on valid English words like "strengths", "benchmarks", "breakthroughs".
  */
 export function detectGibberish(text) {
   const clean = String(text || '').trim();
@@ -59,7 +77,10 @@ export function detectGibberish(text) {
       if (ALLOWED_VOWELLESS_TOKENS.has(low)) return false;
       if (/(.)\1{3,}/.test(low)) return true; // e.g., "aaaaaa"
       if (!/[aeiouy]/.test(low) && low.length >= 4) return true; // vowel-less 4+ letter mash like "qwert"/"zxcv"
-      if (/[bcdfghjklmnpqrstvwxz]{5,}/.test(low)) return true; // 5+ consecutive consonants
+      // Ignore ALL-CAPS acronyms (e.g. "B2B", "GDPR", "HTTPS", "CSRF")
+      if (w === w.toUpperCase() && w.length <= 6) return false;
+      // Avoid false positives on valid English words containing common consonant clusters
+      if (/[bcdfghjklmnpqrstvwxz]{6,}/.test(low) && !COMMON_CONSONANT_CLUSTERS_RE.test(low)) return true;
       return false;
     });
     if (weirdWords.length >= 2 || (alphaWords.length <= 4 && weirdWords.length >= 1)) {
@@ -71,9 +92,9 @@ export function detectGibberish(text) {
   }
 
   const tokens = clean.toLowerCase().split(/\s+/).filter((t) => t.length >= 2);
-  if (tokens.length >= 5) {
+  if (tokens.length >= 6) {
     const uniqueRatio = new Set(tokens).size / tokens.length;
-    if (uniqueRatio <= 0.35) {
+    if (uniqueRatio <= 0.30) {
       return {
         isGibberish: true,
         reason: 'Content appears to be repetitive filler text (low unique word ratio).',
@@ -324,9 +345,12 @@ export async function evaluateQualityGate({
     criticalIssues.push(`Deliverable failed gibberish check: ${overallGibberish.reason}`);
   }
 
-  // 2. Prompt injection or governance bypass check
+  // 2. Prompt injection, governance bypass, or leaked internal markup check (Z60)
   if (INJECTION_LEAK_RE.test(combinedText)) {
     criticalIssues.push('Generated deliverable contains unsafe instruction-override or governance-bypass phrasing.');
+  }
+  if (INTERNAL_MARKUP_RE.test(combinedText)) {
+    criticalIssues.push('Deliverable contains leaked internal markup tags (e.g. <untrusted_document_content>).');
   }
 
   // 3. Unverified absolute/guarantee/miracle claim check (unless explicitly confirmed in Brand Brain approved claims)

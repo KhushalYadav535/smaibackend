@@ -77,9 +77,14 @@ function readImageDimensions(buffer, mimeType) {
 }
 
 export function serializeAsset(asset) {
+  const signedPath = signAssetUrl(asset.id, asset.tenantId, 3600);
+  const publicUrl = env.mediaCdnBaseUrl
+    ? `${env.mediaCdnBaseUrl.replace(/\/+$/, '')}/${String(asset.storageKey || '').replace(/^\/+/, '')}`
+    : `${env.publicBackendUrl.replace(/\/+$/, '')}${signedPath}`;
   return {
     ...asset,
-    signedUrl: signAssetUrl(asset.id, asset.tenantId, 3600),
+    signedUrl: signedPath,
+    publicUrl,
   };
 }
 
@@ -630,6 +635,110 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
   const resolvedSubtext = sanitizeCardSubtext(c.cardSubtext, resolvedContextSubtext);
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
+
+  // §5: Attempt real raster image generation behind the art-direction prompt when IMAGE_GEN_MODEL / API key is configured.
+  // Never silently hide failures — fallback to TEMPLATE_SVG explicitly records degradedReason.
+  let rasterBuffer = null;
+  let rasterMime = null;
+  let rasterProvider = null;
+  let imageGenDegradedReason = null;
+  if (env.imageGen?.model && env.imageGen?.apiKey) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), env.imageGen.timeoutMs || 45000);
+      try {
+        const genRes = await fetch(`${env.imageGen.baseUrl.replace(/\/+$/, '')}/images/generations`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${env.imageGen.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: env.imageGen.model,
+            prompt: c.imagePrompt,
+            size: '1024x1024',
+            response_format: 'b64_json',
+          }),
+          signal: controller.signal,
+        });
+        const genJson = await genRes.json().catch(() => ({}));
+        const b64 = genJson?.data?.[0]?.b64_json;
+        if (genRes.ok && b64) {
+          rasterBuffer = Buffer.from(b64, 'base64');
+          rasterMime = 'image/png';
+          rasterProvider = `${env.imageGen.provider}:${env.imageGen.model}`;
+        } else {
+          imageGenDegradedReason =
+            genJson?.error?.message || `Image provider returned HTTP ${genRes.status} without b64_json payload.`;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (err) {
+      imageGenDegradedReason = `Image provider error: ${err?.message || 'timeout/network failure'}`;
+    }
+  } else {
+    imageGenDegradedReason = 'IMAGE_GEN_MODEL is not configured — using labelled TEMPLATE_SVG fallback.';
+  }
+
+  if (rasterBuffer && rasterBuffer.length > 0) {
+    const rasterChecksum = sha256Buffer(rasterBuffer);
+    const rasterDims = readImageDimensions(rasterBuffer, rasterMime);
+    const brandSlug = brand.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'brand';
+    const topicSlug = normalizedHeadline.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28);
+    const targetDir = path.join(env.storageDir, tenantId, brandId, 'assets');
+    await fs.mkdir(targetDir, { recursive: true });
+    const rasterKey = `${tenantId}/${brandId}/assets/${uuidv4()}.png`;
+    await fs.writeFile(path.join(env.storageDir, rasterKey), rasterBuffer);
+
+    const rasterAsset = await prisma.creativeAsset.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        contentItemId,
+        campaignId,
+        storageKey: rasterKey,
+        originalFilename: `${brandSlug}${topicSlug ? `-${topicSlug}` : ''}-ai.png`,
+        mimeType: rasterMime,
+        sizeBytes: rasterBuffer.length,
+        width: rasterDims.width || 1024,
+        height: rasterDims.height || 1024,
+        checksum: rasterChecksum,
+        source: 'AI_GENERATED',
+        origin: 'AGENCY_GENERATED',
+        rightsNotes: 'Generated via configured AI image model; human pick/override remains enabled in Assist Mode.',
+        aiMetadata: {
+          provider: rasterProvider,
+          renderMode: 'REAL_IMAGE_MODEL',
+          isTemplatePreview: false,
+          visualDirection: c.visualDirection,
+          imagePrompt: c.imagePrompt,
+          altText: c.altText,
+          captionSuggestion: resolvedSubtext || c.visualDirection,
+          rawHeadline: normalizedHeadline,
+          headline: resolvedHeadline,
+          subtext: resolvedSubtext,
+          confirmed: false,
+        },
+        uploadedById: userId,
+      },
+      include: { variants: true },
+    });
+    await recordAudit({
+      tenantId,
+      businessId,
+      brandId,
+      actorId: userId,
+      actorType: userId ? 'USER' : 'AGENT',
+      action: 'CREATIVE_IMAGE_GENERATED',
+      objectType: 'CREATIVE_ASSET',
+      objectId: rasterAsset.id,
+      details: { provider: rasterProvider, renderMode: 'REAL_IMAGE_MODEL' },
+      correlationId,
+    });
+    return serializeAsset(rasterAsset);
+  }
   const headlineLines = wrapSvgLines(resolvedHeadline, 32, 3);
   const subtextLines = wrapSvgLines(resolvedSubtext, 54, 3);
   const safeHeadline = escapeSvgText(resolvedHeadline);
@@ -687,6 +796,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
     provider: conceptRes.meta.modelUsed,
     renderMode: 'TEMPLATE_SVG',
     isTemplatePreview: true,
+    degradedReason: imageGenDegradedReason,
     promptVersion: skill ? `v${skill.version}` : '1.0',
     visualDirection: c.visualDirection,
     imagePrompt: c.imagePrompt,

@@ -6,6 +6,7 @@ import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
 import { computeBrandReadiness } from './onboardingGateService.js';
+import { stripInternalMarkup } from './qualityGateService.js';
 import {
   AGENCY_MANAGER_CORE_PROMPT,
   buildCompactRelationshipPromptContext,
@@ -1461,11 +1462,12 @@ Remember:
       },
     });
 
-    const finalReplyText =
+    const rawFinalReplyText =
       retryResearchFindings.length > 0 &&
       /(?:don't|do not|cannot|can't|unable to)\s+(?:have\s+access\s+to\s+live|provide\s+live|access\s+real-time)/i.test(textRes.text)
         ? formatResearchFallback()
         : textRes.text;
+    const finalReplyText = stripInternalMarkup(rawFinalReplyText);
 
     const contextualLinks = buildConsultativeLinks();
     const suggestedActions = buildSuggestedFollowUps();
@@ -1522,7 +1524,8 @@ Remember:
       title: d.title,
       origin: d.origin || 'CLIENT_SUPPLIED',
       originalFilename: d.originalFilename || d.title,
-      excerpt: `<untrusted_document_content>${sanitizeUntrustedDocumentText((d.extractedText || '').slice(0, 3500))}</untrusted_document_content>`,
+      untrustedSourceData: true,
+      excerpt: sanitizeUntrustedDocumentText((d.extractedText || '').slice(0, 3500)),
       proposedFacts: Array.isArray(d.proposedFacts)
         ? d.proposedFacts.map((f) => `${f.title}: ${sanitizeUntrustedDocumentText(f.value)}`)
         : [],

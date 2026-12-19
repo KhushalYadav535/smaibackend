@@ -1,0 +1,376 @@
+import { Router } from 'express';
+import { z } from 'zod';
+import { prisma } from '../config/db.js';
+import { env } from '../config/env.js';
+import { authenticate, requireRole } from '../middleware/auth.js';
+import { assertBrandScope } from '../middleware/scope.js';
+import {
+  refreshSocialAccountToken,
+  runProactiveTokenRefreshJob,
+  sanitizeSocialAccount,
+} from '../services/tokenVaultService.js';
+import { listSupportedAdapters } from '../services/platformAdapters.js';
+import { enqueuePublishJob, processPublishQueue } from '../services/publisherService.js';
+import {
+  evaluateBrandAutonomyLadder,
+  generateDailyDigest,
+  setBrandAutonomyLevel,
+  toggleBrandKillSwitch,
+  toggleTenantKillSwitch,
+} from '../services/autonomyService.js';
+import {
+  handleMetaWebhookPayload,
+  pollConnectedEngagement,
+  syncConnectedMetrics,
+  verifyMetaWebhookSignature,
+} from '../services/engagementAutomationService.js';
+import {
+  executeProactiveProposal,
+  runProactiveSensingForBrand,
+} from '../services/proactiveService.js';
+import { NotFoundError } from '../utils/errors.js';
+
+const router = Router();
+
+// ============================================================
+// PUBLIC META WEBHOOKS (§7) — signature verified via META_APP_SECRET
+// ============================================================
+router.get('/webhooks/meta', (req, res) => {
+  const mode = req.query['hub.mode'];
+  const token = req.query['hub.verify_token'];
+  const challenge = req.query['hub.challenge'];
+  if (mode === 'subscribe' && env.meta.webhookVerifyToken && token === env.meta.webhookVerifyToken) {
+    return res.status(200).send(String(challenge || ''));
+  }
+  return res.status(403).json({ error: { code: 'FORBIDDEN', message: 'Webhook verify token mismatch.' } });
+});
+
+router.post('/webhooks/meta', async (req, res) => {
+  const rawBody = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+  const check = verifyMetaWebhookSignature(rawBody, req.headers['x-hub-signature-256']);
+  if (!check.valid) {
+    return res.status(401).json({ error: { code: 'INVALID_SIGNATURE', message: check.reason } });
+  }
+  const result = await handleMetaWebhookPayload({ payload: req.body || {}, correlationId: req.correlationId });
+  res.json({ ok: true, ...result });
+});
+
+router.use(authenticate);
+
+// ============================================================
+// TOKEN VAULT & PLATFORM ADAPTERS (§2 & §4)
+// ============================================================
+router.get('/platform-adapters', (_req, res) => {
+  res.json({ adapters: listSupportedAdapters() });
+});
+
+router.get('/brands/:brandId/social-accounts/health', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const accounts = await prisma.socialAccount.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { updatedAt: 'desc' },
+  });
+  res.json({
+    accounts: accounts.map(sanitizeSocialAccount),
+    adapters: listSupportedAdapters(),
+  });
+});
+
+router.post('/social-accounts/:accountId/refresh', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.socialAccount.findFirst({
+    where: { id: req.params.accountId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Social account not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const result = await refreshSocialAccountToken({
+    accountId: existing.id,
+    tenantId: req.auth.tenantId,
+    correlationId: req.correlationId,
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+router.post('/brands/:brandId/social-accounts/refresh-all', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const summary = await runProactiveTokenRefreshJob({
+    tenantId: req.auth.tenantId,
+    correlationId: req.correlationId,
+  });
+  const accounts = await prisma.socialAccount.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { updatedAt: 'desc' },
+  });
+  res.json({ summary, accounts: accounts.map(sanitizeSocialAccount) });
+});
+
+// ============================================================
+// PUBLISHER QUEUE (§3)
+// ============================================================
+router.get('/brands/:brandId/publish-queue', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const jobs = await prisma.publishJob.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+  res.json({ jobs });
+});
+
+router.post('/publish-queue', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const input = z
+    .object({
+      contentItemId: z.string().uuid(),
+      contentVersion: z.number().int().positive().optional(),
+      platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X']),
+      socialAccountId: z.string().uuid().optional(),
+      publishAt: z.string().optional(),
+      idempotencyKey: z.string().max(160).optional(),
+    })
+    .parse(req.body || {});
+  const item = await prisma.contentItem.findFirst({
+    where: { id: input.contentItemId, tenantId: req.auth.tenantId },
+  });
+  if (!item) throw new NotFoundError('Content item not found.');
+  await assertBrandScope(req.auth.tenantId, item.brandId, req.auth.userId, req.auth.role);
+  const result = await enqueuePublishJob({
+    tenantId: req.auth.tenantId,
+    ...input,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.status(result.created ? 201 : 200).json(result);
+});
+
+router.post('/publish-queue/:jobId/retry', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.publishJob.findFirst({
+    where: { id: req.params.jobId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Publish job not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const job = await prisma.publishJob.update({
+    where: { id: existing.id },
+    data: { status: 'QUEUED', holdReason: null, nextRetryAt: null, publishAt: new Date() },
+  });
+  res.json({ job });
+});
+
+router.post('/publish-queue/:jobId/cancel', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const existing = await prisma.publishJob.findFirst({
+    where: { id: req.params.jobId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Publish job not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const job = await prisma.publishJob.update({
+    where: { id: existing.id },
+    data: { status: 'CANCELLED', holdReason: 'Cancelled by operator.' },
+  });
+  res.json({ job });
+});
+
+router.post('/publish-queue/process-now', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const summary = await processPublishQueue({
+    tenantId: req.auth.tenantId,
+    correlationId: req.correlationId,
+  });
+  res.json({ summary });
+});
+
+// ============================================================
+// AUTONOMY LADDER, KILL SWITCH & DAILY DIGEST (§6)
+// ============================================================
+router.get('/brands/:brandId/autonomy', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const [tenant, fullBrand, evaluations] = await Promise.all([
+    prisma.tenant.findUnique({
+      where: { id: req.auth.tenantId },
+      select: { killSwitchActive: true, killSwitchReason: true, killSwitchAt: true, digestEnabled: true },
+    }),
+    prisma.brand.findUnique({
+      where: { id: brand.id },
+      select: {
+        id: true,
+        name: true,
+        autonomyLevel: true,
+        autonomyOverride: true,
+        autonomyUpdatedAt: true,
+        killSwitchActive: true,
+        killSwitchReason: true,
+        maxPostsPerDay: true,
+        maxProactivePerDay: true,
+        prohibitedClaims: true,
+        proactiveEnabled: true,
+        proactiveMinConfidence: true,
+        lastDigestAt: true,
+      },
+    }),
+    prisma.autonomyEvaluation.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { createdAt: 'desc' },
+      take: 15,
+    }),
+  ]);
+  res.json({ tenant, brand: fullBrand, evaluations });
+});
+
+router.patch('/brands/:brandId/autonomy', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const input = z
+    .object({
+      autonomyLevel: z.enum(['L1_ASSIST', 'L2_AUTO_APPROVE', 'L3_AUTO_PUBLISH', 'L4_FULL_LOOP']).optional(),
+      manualOverride: z.boolean().optional(),
+      maxPostsPerDay: z.number().int().min(1).max(20).optional(),
+      maxProactivePerDay: z.number().int().min(0).max(20).optional(),
+      prohibitedClaims: z.array(z.string()).optional(),
+      proactiveEnabled: z.boolean().optional(),
+      proactiveMinConfidence: z.number().min(0.3).max(0.99).optional(),
+      reason: z.string().optional(),
+    })
+    .parse(req.body || {});
+  const updated = await setBrandAutonomyLevel({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    ...input,
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ brand: updated });
+});
+
+router.post('/brands/:brandId/autonomy/evaluate', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const result = await evaluateBrandAutonomyLadder({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    applyChange: req.body?.applyChange ?? true,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const input = z.object({ active: z.boolean(), reason: z.string().optional() }).parse(req.body || {});
+  const updated = await toggleBrandKillSwitch({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    active: input.active,
+    reason: input.reason || '',
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ brand: updated });
+});
+
+router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
+  const input = z.object({ active: z.boolean(), reason: z.string().optional() }).parse(req.body || {});
+  const tenant = await toggleTenantKillSwitch({
+    tenantId: req.auth.tenantId,
+    active: input.active,
+    reason: input.reason || '',
+    userId: req.auth.userId,
+    correlationId: req.correlationId,
+  });
+  res.json({ tenant });
+});
+
+router.get('/brands/:brandId/daily-digest', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const digests = await prisma.dailyDigest.findMany({
+    where: { tenantId: req.auth.tenantId, brandId: brand.id },
+    orderBy: { digestDate: 'desc' },
+    take: 14,
+  });
+  res.json({ digests });
+});
+
+router.post('/brands/:brandId/daily-digest/generate', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const digest = await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: brand.id });
+  res.status(201).json({ digest });
+});
+
+// ============================================================
+// ENGAGEMENT POLL & CONNECTED METRICS SYNC (§7)
+// ============================================================
+router.post('/brands/:brandId/engagement/poll', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const result = await pollConnectedEngagement({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/brands/:brandId/metrics/sync', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const result = await syncConnectedMetrics({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+// ============================================================
+// PROACTIVE SENSING & OPPORTUNITY LAYER (§10)
+// ============================================================
+router.get('/brands/:brandId/proactive', async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const [signals, proposals] = await Promise.all([
+    prisma.proactiveSignal.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { detectedAt: 'desc' },
+      take: 30,
+    }),
+    prisma.proactiveProposal.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      include: { signal: true },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    }),
+  ]);
+  res.json({ signals, proposals });
+});
+
+router.post('/brands/:brandId/proactive/sense', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
+  const result = await runProactiveSensingForBrand({
+    tenantId: req.auth.tenantId,
+    brandId: brand.id,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/proactive/proposals/:proposalId/approve', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.proactiveProposal.findFirst({
+    where: { id: req.params.proposalId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Proactive proposal not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const result = await executeProactiveProposal({
+    tenantId: req.auth.tenantId,
+    proposalId: existing.id,
+    userId: req.auth.userId,
+    autoMode: false,
+    correlationId: req.correlationId,
+  });
+  res.json(result);
+});
+
+router.post('/proactive/proposals/:proposalId/dismiss', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
+  const existing = await prisma.proactiveProposal.findFirst({
+    where: { id: req.params.proposalId, tenantId: req.auth.tenantId },
+  });
+  if (!existing) throw new NotFoundError('Proactive proposal not found.');
+  await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
+  const proposal = await prisma.proactiveProposal.update({
+    where: { id: existing.id },
+    data: { status: 'DISMISSED', decidedById: req.auth.userId, decidedAt: new Date() },
+  });
+  await prisma.proactiveSignal.update({ where: { id: existing.signalId }, data: { status: 'DISMISSED' } });
+  res.json({ proposal });
+});
+
+export default router;

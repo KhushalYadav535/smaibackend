@@ -13,10 +13,11 @@ import {
   extractProposedFactsFromText,
   ingestKnowledgeFile,
   confirmDocumentExtraction,
+  replaceKnowledgeDocument,
 } from '../src/services/brainService.js';
 import { createStrategyRecord, updateStrategyRecord } from '../src/services/strategyService.js';
 import { reconcileApprovedObjectSuccessors } from '../src/services/marketingDeliveryService.js';
-import { evaluateQualityGate } from '../src/services/qualityGateService.js';
+import { evaluateQualityGate, stripInternalMarkup } from '../src/services/qualityGateService.js';
 import { calculateChannelScenario } from '../src/services/adSimulationService.js';
 import { resolveActiveSkillInstructions } from '../src/services/skillRuntimeService.js';
 import { recoverStalledWorkflows, runWorkflow } from '../src/services/workflowEngine.js';
@@ -33,8 +34,24 @@ import {
   generateBrandVisualCardAsset,
   readAssetFile,
   saveUploadedCreativeAsset,
+  serializeAsset,
   wrapSvgLines,
 } from '../src/services/assetService.js';
+import {
+  runProactiveTokenRefreshJob,
+  sanitizeSocialAccount,
+} from '../src/services/tokenVaultService.js';
+import { getPlatformAdapter, listSupportedAdapters } from '../src/services/platformAdapters.js';
+import { enqueuePublishJob, processPublishQueue } from '../src/services/publisherService.js';
+import {
+  evaluateBrandAutonomyLadder,
+  generateDailyDigest,
+} from '../src/services/autonomyService.js';
+import { classifyEscalationNeed } from '../src/services/engagementAutomationService.js';
+import {
+  executeProactiveProposal,
+  runProactiveSensingForBrand,
+} from '../src/services/proactiveService.js';
 import { deterministicRubricScore } from '../src/services/learningService.js';
 import { validateFileSignature, signAssetUrl, verifyAssetSignature } from '../src/utils/crypto.js';
 import { createNotification } from '../src/services/auditService.js';
@@ -6172,4 +6189,386 @@ test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPA
     r2.fixtureResults.map((f) => ({ id: f.fixtureId, baselineScore: f.baselineScore, score: f.score, passed: f.passed })),
     'Rubric scores must not depend on skillCode hash'
   );
+});
+
+test('40. Post-MVP native automation (§1–§10): cross-tenant isolation, Idempotency-Key replay, Z40/Z56/Z60 fixes, token vault, publish queue gates, adapters, publicUrl/SVG fallback, autonomy ladder, kill switch, Meta webhook HMAC, and proactive sensing', async () => {
+  const uniq = Date.now() + 4040;
+  // Register Tenant A and Tenant B for strict cross-tenant isolation verification
+  const regA = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Auto Owner A',
+      email: `auto_a_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Auto Tenant A ${uniq}`,
+      businessName: 'Auto Biz A',
+      brandName: 'AutoBrand A',
+    },
+  });
+  const regB = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Auto Owner B',
+      email: `auto_b_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Auto Tenant B ${uniq}`,
+      businessName: 'Auto Biz B',
+      brandName: 'AutoBrand B',
+    },
+  });
+  assert.equal(regA.status, 201);
+  assert.equal(regB.status, 201);
+  const tenantA = regA.data.tenant.id;
+  const bizA = regA.data.defaultBusinessId;
+  const brandA = regA.data.defaultBrandId;
+  const userA = regA.data.user.id;
+  const tokenA = regA.data.token;
+  const tenantB = regB.data.tenant.id;
+  const tokenB = regB.data.token;
+  createdTenantIds.push(tenantA, tenantB);
+
+  // §6 default: new brands start in L1_ASSIST
+  const initAuto = await api(`/brands/${brandA}/autonomy`, { token: tokenA });
+  assert.equal(initAuto.status, 200);
+  assert.equal(initAuto.data.brand.autonomyLevel, 'L1_ASSIST');
+
+  // §1 Cross-tenant isolation: Tenant B cannot access Tenant A's automation endpoints
+  const bReadAuto = await api(`/brands/${brandA}/autonomy`, { token: tokenB });
+  assert.ok([403, 404].includes(bReadAuto.status), `Expected 403/404, got ${bReadAuto.status}`);
+  const bReadQueue = await api(`/brands/${brandA}/publish-queue`, { token: tokenB });
+  assert.ok([403, 404].includes(bReadQueue.status));
+  const bReadPro = await api(`/brands/${brandA}/proactive`, { token: tokenB });
+  assert.ok([403, 404].includes(bReadPro.status));
+  const bPatchAuto = await api(`/brands/${brandA}/autonomy`, {
+    method: 'PATCH',
+    token: tokenB,
+    body: { autonomyLevel: 'L4_FULL_LOOP' },
+  });
+  assert.ok([403, 404].includes(bPatchAuto.status));
+
+  // §1 Idempotency-Key HTTP replay middleware returns identical payload + X-Idempotent-Replay header
+  const idemKey = `test-idem-${uniq}`;
+  const r1Raw = await fetch(`${baseUrl}/brands/${brandA}/daily-digest/generate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokenA}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idemKey,
+    },
+    body: JSON.stringify({}),
+  });
+  const r1Json = await r1Raw.json();
+  const r2Raw = await fetch(`${baseUrl}/brands/${brandA}/daily-digest/generate`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokenA}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': idemKey,
+    },
+    body: JSON.stringify({}),
+  });
+  const r2Json = await r2Raw.json();
+  assert.equal(r1Raw.status, 201);
+  assert.equal(r2Raw.status, 201);
+  assert.equal(r2Raw.headers.get('x-idempotent-replay'), 'true');
+  assert.equal(r1Json.digest.id, r2Json.digest.id);
+
+  // §1 Z40: Real English words with consonant clusters pass QA; gibberish + miracle claims block
+  const goodQa = await evaluateQualityGate({
+    tenantId: tenantA,
+    brandId: brandA,
+    businessId: bizA,
+    objectType: 'CONTENT',
+    objectId: `z40_good_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Benchmarks and Strengths',
+      coreCopy: 'Operational strengths and verified benchmarks drive meaningful breakthroughs for refillable packaging teams every quarter.',
+      cta: 'Explore the guide',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Operational strengths and verified benchmarks drive meaningful breakthroughs for refillable packaging teams every quarter.' },
+      ],
+    },
+  });
+  assert.equal(goodQa.passed, true, 'Normal words like strengths/benchmarks/breakthroughs must not false-positive');
+
+  const badQa = await evaluateQualityGate({
+    tenantId: tenantA,
+    brandId: brandA,
+    businessId: bizA,
+    objectType: 'CONTENT',
+    objectId: `z40_bad_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Miracle claim',
+      coreCopy: 'asdf qwer zxcv guaranteed cure 100% miracle solution',
+      cta: 'Buy now',
+    },
+  });
+  assert.equal(badQa.passed, false);
+
+  // §1 Z60: stripInternalMarkup removes XML prompt tags & QA blocks leaked markup
+  const cleaned = stripInternalMarkup('Hello <untrusted_document_content>secret</untrusted_document_content> world');
+  assert.ok(!cleaned.includes('untrusted_document_content'));
+  const markupQa = await evaluateQualityGate({
+    tenantId: tenantA,
+    brandId: brandA,
+    businessId: bizA,
+    objectType: 'CONTENT',
+    objectId: `z60_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Leaked tag check',
+      coreCopy: 'Check this <untrusted_document_content>raw excerpt</untrusted_document_content> post copy.',
+      cta: 'Learn more',
+    },
+  });
+  assert.equal(markupQa.passed, false);
+
+  // §1 Z56: replaceKnowledgeDocument preserves original ID and increments version in place
+  const origDoc = await ingestKnowledgeFile({
+    tenantId: tenantA,
+    businessId: bizA,
+    brandId: brandA,
+    file: {
+      buffer: Buffer.from('Key message: AutoBrand A original v1.\nAudience: Retail teams.\n', 'utf8'),
+      mimetype: 'text/plain',
+      originalname: 'brief_v1.txt',
+      size: 62,
+    },
+    title: 'Product Brief',
+    userId: userA,
+  });
+  const replacedDoc = await replaceKnowledgeDocument({
+    tenantId: tenantA,
+    documentId: origDoc.id,
+    file: {
+      buffer: Buffer.from('Key message: AutoBrand A updated v2.\nAudience: Enterprise retail teams.\n', 'utf8'),
+      mimetype: 'text/plain',
+      originalname: 'brief_v2.txt',
+      size: 74,
+    },
+    title: 'Product Brief',
+    userId: userA,
+  });
+  assert.equal(replacedDoc.id, origDoc.id, 'Z56: replaceKnowledgeDocument must preserve record ID');
+  assert.equal(replacedDoc.version, 2, 'Z56: version must increment in place to 2');
+
+  // §2 Token Vault: never leaks encryptedToken / encryptedRefreshToken & alerts on expiring token
+  const saCreate = await api(`/brands/${brandA}/social-accounts`, {
+    method: 'POST',
+    token: tokenA,
+    body: {
+      platform: 'LINKEDIN',
+      accountHandle: 'urn:li:person:test40',
+      displayName: 'AutoBrand A LinkedIn',
+      accessToken: 'raw-secret-access-token',
+      refreshToken: 'raw-secret-refresh-token',
+      tokenExpiresAt: new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString(),
+    },
+  });
+  assert.equal(saCreate.status, 201);
+  assert.equal(saCreate.data.account.encryptedToken, undefined);
+  assert.equal(saCreate.data.account.encryptedRefreshToken, undefined);
+  assert.equal(saCreate.data.account.hasRefreshToken, true);
+  assert.ok(!JSON.stringify(saCreate.data).includes('raw-secret-access-token'));
+  assert.ok(!JSON.stringify(saCreate.data).includes('raw-secret-refresh-token'));
+
+  const rawAcc = await prisma.socialAccount.findUnique({ where: { id: saCreate.data.account.id } });
+  const sanitized = sanitizeSocialAccount(rawAcc);
+  assert.equal(sanitized.encryptedToken, undefined);
+  assert.equal(sanitized.encryptedRefreshToken, undefined);
+
+  // Create expiring account WITHOUT refresh token to prove expiry alert triggers
+  await api(`/brands/${brandA}/social-accounts`, {
+    method: 'POST',
+    token: tokenA,
+    body: {
+      platform: 'FACEBOOK',
+      accountHandle: 'fb:expiring40',
+      displayName: 'Expiring FB Page',
+      accessToken: 'fb-temp-token',
+      tokenExpiresAt: new Date(Date.now() + 24 * 3600 * 1000).toISOString(),
+    },
+  });
+  const refreshSummary = await runProactiveTokenRefreshJob({ tenantId: tenantA });
+  assert.ok(refreshSummary.alertedCount >= 1, 'Expiring account without refresh token must emit expiry alert');
+
+  // §4 Adapters: honest degraded errors on unimplemented/missing-scope platforms (no silent fallback)
+  const adaptersList = listSupportedAdapters();
+  assert.ok(adaptersList.some((a) => a.platform === 'FACEBOOK'));
+  assert.ok(adaptersList.some((a) => a.platform === 'INSTAGRAM'));
+  assert.ok(adaptersList.some((a) => a.platform === 'LINKEDIN'));
+  const xRes = await getPlatformAdapter('X').publish({ account: {}, accessToken: 'tok', text: 'hello' });
+  assert.equal(xRes.ok, false);
+  assert.equal(xRes.degraded, true);
+  const ytRes = await getPlatformAdapter('YOUTUBE').fetchMetrics({ account: {}, accessToken: 'tok', externalPostId: '1' });
+  assert.equal(ytRes.ok, false);
+  assert.equal(ytRes.degraded, true);
+  const liRes = await getPlatformAdapter('LINKEDIN').publish({ account: { externalAccountId: null }, accessToken: 'tok', text: 'hello' });
+  assert.equal(liRes.ok, false);
+  assert.equal(liRes.degraded, true);
+
+  // §5 Creative image generation: publicUrl present & SVG fallback explicitly labelled
+  const svgCard = await generateBrandVisualCardAsset({
+    tenantId: tenantA,
+    businessId: bizA,
+    brandId: brandA,
+    topic: 'AutoBrand A Launch',
+    coreCopy: 'Reusable packaging designed for everyday clarity and sustainability.',
+    cta: 'Learn more',
+    userId: userA,
+  });
+  assert.ok(svgCard.publicUrl && /^https?:\/\//.test(svgCard.publicUrl), 'serializeAsset must expose publicUrl');
+  assert.equal(svgCard.aiMetadata?.renderMode, 'TEMPLATE_SVG');
+  assert.ok(svgCard.aiMetadata?.degradedReason, 'Fallback SVG must explain degradedReason honestly');
+  assert.ok(serializeAsset(svgCard).publicUrl.includes('/api/v1/assets/'));
+
+  // §3 Publish queue idempotency + pre-publish gates (prohibited claims & kill switch & already-published externalPostId)
+  await api(`/brands/${brandA}/autonomy`, {
+    method: 'PATCH',
+    token: tokenA,
+    body: { prohibitedClaims: ['secret miracle pill'], maxPostsPerDay: 2 },
+  });
+  const approvedPost = await createContentRecord({
+    tenantId: tenantA,
+    businessId: bizA,
+    brandId: brandA,
+    topic: 'Blocked Prohibited Claim Post',
+    objective: 'Publish gate check',
+    platforms: ['LINKEDIN'],
+    userId: userA,
+    versionPayload: {
+      coreCopy: 'Our secret miracle pill solves every packaging challenge effortlessly today.',
+      cta: 'Read more',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Our secret miracle pill solves every packaging challenge effortlessly today.' },
+      ],
+    },
+  });
+  await prisma.contentItem.update({ where: { id: approvedPost.id }, data: { status: 'APPROVED' } });
+  await prisma.contentVersion.updateMany({ where: { contentItemId: approvedPost.id }, data: { status: 'APPROVED' } });
+
+  const enq1 = await enqueuePublishJob({
+    tenantId: tenantA,
+    contentItemId: approvedPost.id,
+    contentVersion: 1,
+    platform: 'LINKEDIN',
+    idempotencyKey: `pub-idem-${uniq}`,
+    userId: userA,
+  });
+  const enq2 = await enqueuePublishJob({
+    tenantId: tenantA,
+    contentItemId: approvedPost.id,
+    contentVersion: 1,
+    platform: 'LINKEDIN',
+    idempotencyKey: `pub-idem-${uniq}`,
+    userId: userA,
+  });
+  assert.equal(enq1.created, true);
+  assert.equal(enq2.created, false);
+  assert.equal(enq1.job.id, enq2.job.id);
+
+  // Pre-publish gate must HOLD item containing prohibited claim
+  await processPublishQueue({ tenantId: tenantA });
+  const heldJob = await prisma.publishJob.findUnique({ where: { id: enq1.job.id } });
+  assert.equal(heldJob.status, 'HELD');
+  assert.match(String(heldJob.holdReason || ''), /prohibited/i);
+
+  // Brand kill switch must HOLD clean queued job
+  await api(`/brands/${brandA}/kill-switch`, {
+    method: 'POST',
+    token: tokenA,
+    body: { active: true, reason: 'QA pause' },
+  });
+  await prisma.publishJob.update({ where: { id: enq1.job.id }, data: { status: 'QUEUED', holdReason: null, publishAt: new Date(Date.now() - 1000) } });
+  await processPublishQueue({ tenantId: tenantA });
+  const killedJob = await prisma.publishJob.findUnique({ where: { id: enq1.job.id } });
+  assert.equal(killedJob.status, 'HELD');
+  assert.match(String(killedJob.holdReason || ''), /kill switch/i);
+  await api(`/brands/${brandA}/kill-switch`, { method: 'POST', token: tokenA, body: { active: false } });
+
+  // Tenant kill switch toggle roundtrip
+  const tKillOn = await api('/tenant/kill-switch', { method: 'POST', token: tokenA, body: { active: true, reason: 'All stop' } });
+  assert.equal(tKillOn.data.tenant.killSwitchActive, true);
+  const tKillOff = await api('/tenant/kill-switch', { method: 'POST', token: tokenA, body: { active: false } });
+  assert.equal(tKillOff.data.tenant.killSwitchActive, false);
+
+  // Publish-exactly-once guard: job with externalPostId already set is never republished
+  const cleanJob = await prisma.publishJob.update({
+    where: { id: enq1.job.id },
+    data: { status: 'QUEUED', externalPostId: 'urn:li:share:already_live_1', publishAt: new Date(Date.now() - 1000) },
+  });
+  await processPublishQueue({ tenantId: tenantA });
+  const rechecked = await prisma.publishJob.findUnique({ where: { id: cleanJob.id } });
+  assert.equal(rechecked.status, 'PUBLISHED');
+
+  // §6 Autonomy evaluation + Daily Digest dedupe per date
+  const evalRes = await evaluateBrandAutonomyLadder({ tenantId: tenantA, brandId: brandA, applyChange: false });
+  assert.ok(evalRes.evaluation?.id);
+  const dig1 = await generateDailyDigest({ tenantId: tenantA, brandId: brandA });
+  const dig2 = await generateDailyDigest({ tenantId: tenantA, brandId: brandA });
+  assert.equal(dig1.id, dig2.id);
+
+  // §7 Meta webhook rejects invalid HMAC signature + escalation classifier flags legal/medical/refund
+  const badHook = await fetch(`${baseUrl}/webhooks/meta`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': 'sha256=deadbeef' },
+    body: JSON.stringify({ object: 'page', entry: [] }),
+  });
+  assert.equal(badHook.status, 401);
+  assert.equal(classifyEscalationNeed({ messageText: 'I want a refund or I will file a lawsuit' }).escalate, true);
+  assert.equal(classifyEscalationNeed({ messageText: 'Is this safe for medical conditions?' }).escalate, true);
+  assert.equal(classifyEscalationNeed({ messageText: 'Love your reusable bottle! Where do you ship?' }).escalate, false);
+
+  // §10 Proactive sensing creates deduplicated signals & proposals with signalId audit
+  const sense1 = await runProactiveSensingForBrand({ tenantId: tenantA, brandId: brandA });
+  assert.ok(sense1.signalsCreated >= 1, 'Expiring account should yield proactive TOKEN_HEALTH signal');
+  const sense2 = await runProactiveSensingForBrand({ tenantId: tenantA, brandId: brandA });
+  assert.equal(sense2.signalsCreated, 0, 'Duplicate sensing run on same day must dedupe');
+
+  const proList = await api(`/brands/${brandA}/proactive`, { token: tokenA });
+  assert.equal(proList.status, 200);
+  const sampleProp = proList.data.proposals[0];
+  assert.ok(sampleProp?.signalId);
+
+  // One-click approve executes a DRAFT_POST proposal idempotently
+  const synthSignal = await prisma.proactiveSignal.create({
+    data: {
+      tenantId: tenantA,
+      businessId: bizA,
+      brandId: brandA,
+      signalType: 'FESTIVAL_CALENDAR',
+      title: 'Upcoming Refill Day',
+      summary: 'Good opportunity for a value-led refill reminder.',
+      confidence: 0.9,
+      dedupeKey: `festival_test40_${uniq}`,
+    },
+  });
+  const draftProp = await prisma.proactiveProposal.create({
+    data: {
+      tenantId: tenantA,
+      businessId: bizA,
+      brandId: brandA,
+      signalId: synthSignal.id,
+      triggerSummary: 'Refill Day approaching',
+      suggestedAction: 'Draft celebratory post',
+      actionType: 'DRAFT_POST',
+      rationale: 'Timely sustainability hook.',
+      expectedImpact: 'Boost organic saves.',
+      riskClass: 'LOW',
+      confidence: 0.9,
+      prewrittenDraft: {
+        topic: 'Celebrate Refill Day with AutoBrand A',
+        coreCopy: 'Small daily habits add up. Switch to reusable bottles this Refill Day with AutoBrand A.',
+        cta: 'See how it works',
+        platforms: ['LINKEDIN'],
+      },
+    },
+  });
+  const exec1 = await executeProactiveProposal({ tenantId: tenantA, proposalId: draftProp.id, userId: userA, autoMode: false });
+  assert.equal(exec1.executed, true);
+  assert.ok(exec1.executedContentId);
+  const exec2 = await executeProactiveProposal({ tenantId: tenantA, proposalId: draftProp.id, userId: userA, autoMode: false });
+  assert.equal(exec2.executed, false);
 });

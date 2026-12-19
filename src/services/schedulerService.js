@@ -1,5 +1,10 @@
 import { prisma } from '../config/db.js';
 import { reconcileApprovedObjectSuccessors } from './marketingDeliveryService.js';
+import { runProactiveTokenRefreshJob } from './tokenVaultService.js';
+import { processPublishQueue } from './publisherService.js';
+import { pollConnectedEngagement, syncConnectedMetrics } from './engagementAutomationService.js';
+import { runProactiveSensingAllBrands } from './proactiveService.js';
+import { evaluateBrandAutonomyLadder, generateDailyDigest } from './autonomyService.js';
 
 let schedulerHandle = null;
 let schedulerRunning = false;
@@ -516,6 +521,38 @@ export async function runAllScheduledChecks({
       tenantId: t.id,
       runs: [approvalRun, gapRun, metricsRun, weeklyRun, monthlyRun].filter(Boolean),
     });
+
+    // Post-MVP automated loops (idempotent & audited; skipped during quiet-hours check tests unless explicitly requested)
+    if (triggerSource === 'CRON' && respectQuietHours) {
+      const tenantRec = await prisma.tenant.findUnique({ where: { id: t.id } });
+      if (
+        tenantRec &&
+        isWithinQuietHours({
+          quietHoursStart: tenantRec.quietHoursStart,
+          quietHoursEnd: tenantRec.quietHoursEnd,
+          timezone: tenantRec.schedulerTimezone,
+          now,
+        })
+      ) {
+        continue;
+      }
+    }
+    if (triggerSource !== 'TEST_ONLY') {
+      await Promise.allSettled([
+        runProactiveTokenRefreshJob({ tenantId: t.id, now }),
+        processPublishQueue({ tenantId: t.id, now }),
+        pollConnectedEngagement({ tenantId: t.id }),
+        syncConnectedMetrics({ tenantId: t.id, now }),
+        runProactiveSensingAllBrands({ tenantId: t.id, now }),
+      ]);
+      const tBrands = await prisma.brand.findMany({ where: { tenantId: t.id }, select: { id: true, autonomyLevel: true } });
+      for (const tb of tBrands) {
+        await evaluateBrandAutonomyLadder({ tenantId: t.id, brandId: tb.id, applyChange: true }).catch(() => {});
+        if (['L3_AUTO_PUBLISH', 'L4_FULL_LOOP'].includes(tb.autonomyLevel)) {
+          await generateDailyDigest({ tenantId: t.id, brandId: tb.id, now }).catch(() => {});
+        }
+      }
+    }
   }
 
   return {
