@@ -18,6 +18,18 @@ export async function createStrategyRecord({
   submitForApproval = false,
   correlationId = null,
 }) {
+  if (submitForApproval) {
+    await enforceQualityGateBeforeApproval({
+      tenantId,
+      brandId,
+      businessId,
+      objectType: 'STRATEGY',
+      objectId: `draft_${Date.now()}`,
+      objectVersion: 1,
+      payload: { title, ...versionPayload },
+    });
+  }
+
   const qaRes = await evaluateQualityGate({
     tenantId,
     brandId,

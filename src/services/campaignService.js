@@ -40,6 +40,18 @@ export async function createCampaignRecord({
     resolvedStrategyVersion = linkedStrat?.currentVersion ?? null;
   }
 
+  if (submitForApproval) {
+    await enforceQualityGateBeforeApproval({
+      tenantId,
+      brandId,
+      businessId,
+      objectType: 'CAMPAIGN',
+      objectId: `draft_camp_${Date.now()}`,
+      objectVersion: 1,
+      payload: { name, ...versionPayload },
+    });
+  }
+
   const qa = await evaluateQualityGate({
     tenantId,
     brandId,
@@ -108,6 +120,7 @@ export async function createCampaignRecord({
     });
   });
 
+  const safeCampTitle = `Campaign: ${String(campaign.name || '').replace(/\bundefined\b/gi, '').replace(/^\s*[-—:]+\s*/, '').trim() || 'Brand Campaign'}`;
   if (submitForApproval) {
     await createApprovalRequest({
       tenantId,
@@ -116,7 +129,7 @@ export async function createCampaignRecord({
       objectType: 'CAMPAIGN',
       objectId: campaign.id,
       objectVersion: 1,
-      title: `Campaign: ${campaign.name}`,
+      title: safeCampTitle,
       summary: versionPayload.objective || 'Review generated campaign brief.',
       workflowId: sourceWorkflowId,
       requestedById: userId,
@@ -332,6 +345,7 @@ export async function submitCampaignForApproval({ tenantId, campaignId, userId, 
     }),
   ]);
 
+  const safeSubmitCampTitle = `Campaign: ${String(campaign.name || '').replace(/\bundefined\b/gi, '').replace(/^\s*[-—:]+\s*/, '').trim() || 'Brand Campaign'}`;
   const approval = await createApprovalRequest({
     tenantId,
     businessId: campaign.businessId,
@@ -339,7 +353,7 @@ export async function submitCampaignForApproval({ tenantId, campaignId, userId, 
     objectType: 'CAMPAIGN',
     objectId: campaign.id,
     objectVersion: campaign.currentVersion,
-    title: `Campaign: ${campaign.name}`,
+    title: safeSubmitCampTitle,
     summary: campaign.versions[0]?.objective || 'Campaign brief ready for human review.',
     workflowId: campaign.sourceWorkflowId,
     requestedById: userId,

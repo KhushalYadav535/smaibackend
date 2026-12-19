@@ -144,6 +144,7 @@ router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADM
       skip_clarification: z.boolean().optional(),
       allow_duplicate: z.boolean().optional(),
       regenerate_reply: z.boolean().optional(),
+      original_intent: z.string().max(64).optional(),
     })
     .parse(req.body);
 
@@ -179,6 +180,7 @@ router.post('/conversations/:conversationId/messages', requireRole('OWNER', 'ADM
     skipClarification: Boolean(input.skip_clarification),
     allowDuplicate: Boolean(input.allow_duplicate),
     regenerateReply: Boolean(input.regenerate_reply),
+    originalIntent: input.original_intent || null,
     idempotencyKey,
     correlationId: req.correlationId,
   });

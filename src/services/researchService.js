@@ -173,6 +173,46 @@ async function fetchDuckDuckGoPublicFallback(query, allowedDomains = [], specifi
   }
 }
 
+const RESEARCH_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'about', 'that', 'this', 'from', 'what', 'which', 'when', 'where',
+  'how', 'why', 'into', 'over', 'under', 'your', 'our', 'their', 'latest', 'recent', 'today',
+  'give', 'find', 'show', 'sources', 'links', 'source', 'link', 'live', 'news', 'headlines',
+  'research', 'brand', 'brands', 'company', 'companies', 'market', 'industry', 'trends', 'trend',
+  'competitor', 'competitors', 'analysis', 'report', 'insights', 'data',
+  'jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+  'january', 'february', 'march', 'april', 'june', 'july', 'august', 'september', 'october', 'november', 'december',
+]);
+
+function extractDistinctiveQueryTokens(query) {
+  return Array.from(
+    new Set(
+      String(query || '')
+        .replace(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s*\d{1,2}\b/gi, ' ')
+        .replace(/[^a-zA-Z0-9-]+/g, ' ')
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 3 && !RESEARCH_STOPWORDS.has(t.toLowerCase()))
+    )
+  );
+}
+
+function isOpaqueBareTokenQuery(query) {
+  const raw = String(query || '').trim();
+  if (!raw) return false;
+  const hasMarketWords = /\b(market|industry|trend|trends|headline|headlines|news|competitor|competitors|packaging|software|consumer|audience|marketing|social|pricing|report|analysis|strategy|launch|growth|eco|sustainable|saas|ecommerce|b2b|b2c)\b/i.test(raw);
+  if (hasMarketWords) return false;
+  const tokens = extractDistinctiveQueryTokens(raw);
+  if (tokens.length === 0 || tokens.length > 3) return false;
+  return tokens.some((t) => /token/i.test(t) || /[A-Z]{2,}\d+|\d+[A-Z]{2,}/.test(t));
+}
+
+function sourceMatchesTokens(source, tokens) {
+  if (!tokens || tokens.length === 0) return true;
+  const hay = `${source?.title || ''} ${source?.excerpt || ''} ${source?.url || ''} ${source?.claim || ''} ${source?.summary || ''}`.toLowerCase();
+  const hits = tokens.filter((t) => hay.includes(t.toLowerCase()));
+  return hits.length >= 1;
+}
+
 export async function searchPermittedWeb({
   query,
   brandContext = '',
@@ -181,6 +221,21 @@ export async function searchPermittedWeb({
 }) {
   if (process.env.LLM_OFFLINE_MODE === 'true') return [];
   const rawQuery = String(query || '').trim();
+  const opaqueQuery = isOpaqueBareTokenQuery(rawQuery);
+  const queryTokens = extractDistinctiveQueryTokens(rawQuery);
+
+  // Z28: Never pad opaque bare-token queries with unrelated brandContext keywords
+  if (opaqueQuery) {
+    const exactSources = await searchWebWithOpenRouter({
+      query: rawQuery.slice(0, 160),
+      brandContext: '',
+      allowedDomains,
+      specifiedWebsitesOnly,
+      maxResults: 4,
+    });
+    return exactSources.filter((s) => sourceMatchesTokens(s, queryTokens));
+  }
+
   const strippedQuery = rawQuery
     .replace(/\bTEST\d*\b/gi, '')
     .replace(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b/gi, '')
@@ -437,10 +492,59 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     }),
   });
 
+  const isOpaqueToken = isOpaqueBareTokenQuery(question);
+  const distinctiveTokens = extractDistinctiveQueryTokens(question);
+
+  // Z28: Honest no-results state for opaque bare-token queries with zero verified matching sources
+  if (isOpaqueToken && fetchedSources.length === 0) {
+    const noMatchGap = `No verified external sources matched "${question}". Try a broader topic or add reference URLs in Business & Brands.`;
+    const completedEmpty = await prisma.researchJob.update({
+      where: { id: job.id },
+      data: {
+        status: 'COMPLETED',
+        gaps: [noMatchGap],
+        recommendations: [
+          'Refine the research query with industry, product, or audience keywords.',
+          'Supply specific public reference URLs if investigating a niche code or proprietary term.',
+        ],
+        completedAt: new Date(),
+      },
+      include: { findings: true },
+    });
+    await recordAudit({
+      tenantId,
+      businessId,
+      brandId,
+      actorId: userId,
+      actorType: userId ? 'USER' : 'AGENT',
+      action: 'RESEARCH_JOB_EXECUTED',
+      objectType: 'RESEARCH_JOB',
+      objectId: completedEmpty.id,
+      details: { category, findingsCount: 0, reason: 'NO_VERIFIED_MATCH' },
+      correlationId,
+    });
+    return { allowed: true, job: completedEmpty, findings: [] };
+  }
+
   const fetchedUrlSet = new Set(fetchedSources.map((s) => s.url));
+  const fetchedByUrl = new Map(fetchedSources.map((s) => [s.url, s]));
   const createdFindings = [];
   for (const f of result.data.findings) {
     const isVerified = fetchedUrlSet.has(f.source_url);
+    const matchedSrc = fetchedByUrl.get(f.source_url);
+    const isRelevant =
+      !distinctiveTokens.length ||
+      sourceMatchesTokens(matchedSrc || {}, distinctiveTokens) ||
+      sourceMatchesTokens(f, distinctiveTokens);
+    if (isOpaqueToken && !isRelevant) {
+      continue;
+    }
+    const effectiveConfidence = !isVerified ? 'LOW' : !isRelevant ? 'LOW' : f.confidence;
+    const extraLimitations = !isVerified
+      ? ['AI-synthesized observation; verify with primary external source before publishing claims.']
+      : !isRelevant
+      ? ['Low topical overlap with the exact query terms; verify relevance before citing.']
+      : [];
     const created = await prisma.researchFinding.create({
       data: {
         tenantId,
@@ -452,11 +556,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         sourceTitle: f.source_title,
         publisher: f.publisher,
         accessedAt: new Date(),
-        confidence: isVerified ? f.confidence : 'LOW',
-        limitations: isVerified
-          ? f.limitations
-          : Array.from(new Set([...(f.limitations || []), 'AI-synthesized observation; verify with primary external source before publishing claims.'])),
-        isVerified,
+        confidence: effectiveConfidence,
+        limitations: Array.from(new Set([...(f.limitations || []), ...extraLimitations])),
+        isVerified: isVerified && isRelevant,
       },
     });
     createdFindings.push(created);

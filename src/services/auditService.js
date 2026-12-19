@@ -50,13 +50,23 @@ export async function createNotification({
   linkPath = null,
   metadata = {},
 }) {
-  const lockKey = `${tenantId}:${brandId || ''}:${type}:${title}`;
+  const safeTitle = String(title || '')
+    .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+    .replace(/\bundefined\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim() || 'Agency Update';
+  const safeMessage = String(message || '')
+    .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+    .replace(/\bundefined\b/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  const lockKey = `${tenantId}:${brandId || ''}:${type}:${safeTitle}`;
   const previous = pendingNotificationWrites.get(lockKey) || Promise.resolve();
   const run = previous.then(async () => {
     try {
       const wfId = metadata && typeof metadata === 'object' ? metadata.workflowId : null;
       const candidates = await prisma.notification.findMany({
-        where: { tenantId, type, title },
+        where: { tenantId, type, title: safeTitle },
         orderBy: { createdAt: 'desc' },
         take: 25,
       });
@@ -68,7 +78,7 @@ export async function createNotification({
       if (existing) {
         return await prisma.notification.update({
           where: { id: existing.id },
-          data: { message, linkPath, metadata },
+          data: { message: safeMessage, linkPath, metadata },
         });
       }
 
@@ -79,8 +89,8 @@ export async function createNotification({
           businessId,
           brandId,
           type,
-          title,
-          message,
+          title: safeTitle,
+          message: safeMessage,
           linkPath,
           metadata,
         },
@@ -88,7 +98,7 @@ export async function createNotification({
 
       // Cross-process post-insert dedupe: keep earliest winner when concurrent workers race
       const afterInsert = await prisma.notification.findMany({
-        where: { tenantId, type, title },
+        where: { tenantId, type, title: safeTitle },
         orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
         take: 25,
       });
@@ -162,7 +172,13 @@ export async function syncAndCleanupNotifications(tenantId) {
       }
 
       const wfId = n.metadata && typeof n.metadata === 'object' ? n.metadata.workflowId : null;
-      const dedupeKey = wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${n.title}`;
+      const approvalKey = isApprovalPrompt && approvalId ? `app::${approvalId}` : null;
+      const normTitle = String(n.title || '')
+        .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+        .toLowerCase();
+      const dedupeKey = approvalKey || (wfId ? `wf::${n.type}::${wfId}` : `${n.type}::${n.brandId || ''}::${normTitle}`);
       if (seenKeys.has(dedupeKey)) {
         deleteIds.push(n.id);
       } else {

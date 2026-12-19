@@ -83,6 +83,13 @@ export async function createApprovalRequest({
   });
   if (existing) return existing;
 
+  const safeTitle =
+    String(title || '')
+      .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+      .replace(/\bundefined\b/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim() || `${objectType.replace(/_/g, ' ')} Review`;
+
   const approval = await prisma.approval.create({
     data: {
       tenantId,
@@ -91,7 +98,7 @@ export async function createApprovalRequest({
       objectType,
       objectId,
       objectVersion,
-      title,
+      title: safeTitle,
       summary,
       workflowId,
       requestedById,
@@ -105,7 +112,7 @@ export async function createApprovalRequest({
     businessId,
     brandId,
     type: 'APPROVAL_REQUIRED',
-    title: `Approval needed: ${title}`,
+    title: `Approval needed: ${safeTitle}`,
     message: `${objectType} v${objectVersion} is awaiting your review and decision.`,
     linkPath: '/activities?tab=approvals',
     metadata: { approvalId: approval.id, objectType, objectId, objectVersion },

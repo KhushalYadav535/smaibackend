@@ -324,7 +324,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
     versionPayload: {
       objective: input.objective,
       audience: input.audience || (brand.targetAudience || ['Core audience']).join(', '),
-      coreMessage: input.coreMessage || brand.positioning || '',
+      coreMessage: input.coreMessage || brand.keyMessages?.[0] || brand.positioning || input.objective || '',
       offerCta: input.offerCta || 'Learn more',
       channels: input.channels && input.channels.length > 0 ? input.channels : brand.preferredChannels || [],
       optionalBudget: input.optionalBudget ?? null,

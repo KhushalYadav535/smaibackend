@@ -188,6 +188,16 @@ export async function generateStructured({
 
   if (offlineFallback) {
     const data = await offlineFallback();
+    let readableError = 'Provider unavailable';
+    if (Array.isArray(lastError?.issues) && lastError.issues.length > 0) {
+      readableError = `AI output format mismatch (${lastError.issues
+        .slice(0, 3)
+        .map((i) => `${(i.path || []).join('.') || 'field'}: ${i.message}`)
+        .join('; ')})`;
+    } else if (lastError?.message) {
+      const msg = String(lastError.message).trim();
+      readableError = msg.startsWith('[') ? 'AI response failed output schema validation' : msg.slice(0, 140);
+    }
     return {
       data,
       meta: {
@@ -195,7 +205,7 @@ export async function generateStructured({
         modelUsed: 'offline-heuristic',
         latencyMs: 0,
         usedFallback: true,
-        providerErrorSummary: lastError?.message?.slice(0, 120) || 'Provider unavailable',
+        providerErrorSummary: readableError,
       },
     };
   }

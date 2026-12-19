@@ -77,14 +77,36 @@ async function recordJobRunAndNotify({
 
   if (!quietHoursSkipped && notificationsToCreate.length > 0) {
     for (const n of notificationsToCreate) {
+      const cleanTitle =
+        String(n.title || '')
+          .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+          .replace(/\bundefined\b/gi, '')
+          .replace(/\s{2,}/g, ' ')
+          .trim() || 'Agency Notification';
+      const cleanMessage = String(n.message || '')
+        .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, 'Campaign: ')
+        .replace(/\bundefined\b/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      const existingUnread = await prisma.notification.findFirst({
+        where: {
+          tenantId,
+          brandId: n.brandId ?? brandId,
+          type: n.type,
+          title: cleanTitle,
+          isRead: false,
+        },
+        select: { id: true },
+      });
+      if (existingUnread) continue;
       await prisma.notification.create({
         data: {
           tenantId,
           businessId: n.businessId ?? businessId,
           brandId: n.brandId ?? brandId,
           type: n.type,
-          title: n.title,
-          message: n.message,
+          title: cleanTitle,
+          message: cleanMessage,
           reasonWhySent: n.reasonWhySent,
           linkPath: n.linkPath || '/activities',
           metadata: {
@@ -146,12 +168,18 @@ export async function checkStalePendingApprovals({
   for (const app of pending) {
     if (recentlyRemindedIds.has(app.id)) continue;
     const ageHours = Math.max(1, Math.round((now.getTime() - app.createdAt.getTime()) / 3600000));
+    const cleanAppTitle =
+      String(app.title || '')
+        .replace(/\bCampaign:\s*undefined\s*(?:[-—:]\s*)?/gi, `Campaign: ${app.brand?.name || 'Brand'} `)
+        .replace(/\bundefined\b/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim() || `${app.brand?.name || 'Brand'} Approval`;
     notifications.push({
       businessId: app.businessId,
       brandId: app.brandId,
       type: 'PROACTIVE_REMINDER',
-      title: `Approval reminder (${app.brand?.name || 'Brand'}): ${app.title}`,
-      message: `${app.title} has been waiting for your approval decision for ${ageHours} hour(s). Approve or request changes so your agency workflow can proceed.`,
+      title: `Approval reminder (${app.brand?.name || 'Brand'}): ${cleanAppTitle}`,
+      message: `${cleanAppTitle} has been waiting for your approval decision for ${ageHours} hour(s). Approve or request changes so your agency workflow can proceed.`,
       reasonWhySent: `Sent by scheduled approval reminder check because approval ${app.id} remained PENDING past your ${hours}h threshold.`,
       linkPath: '/activities',
       metadata: { approvalId: app.id, ageHours },

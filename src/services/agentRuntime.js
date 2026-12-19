@@ -19,27 +19,56 @@ import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { resolveDeliveryChannels } from './marketingDeliveryService.js';
 import { getBrandContextPackage } from './brainService.js';
 
-const StrategyOutputSchema = z.object({
-  title: z.string(),
-  executiveSummary: z.string(),
-  objectives: z.array(z.string()).default([]),
-  audienceSegments: z
-    .array(z.object({ segment: z.string(), painPoints: z.array(z.string()).default([]), channels: z.array(z.string()).default([]) }))
-    .optional()
-    .default([]),
-  painPoints: z.array(z.string()).optional().default([]),
-  positioning: z.string(),
-  valueProposition: z.string(),
-  messagingPillars: z.array(z.object({ pillar: z.string(), proofPoint: z.string() })).optional().default([]),
-  channelRecommendations: z.array(z.object({ channel: z.string(), role: z.string(), rationale: z.string() })).default([]),
-  contentPillars: z.array(z.string()).default([]),
-  campaignOpportunities: z.array(z.string()).optional().default([]),
-  measurementFramework: z.array(z.object({ kpi: z.string(), targetGuidance: z.string() })).optional().default([]),
-  rationale: z.string().optional().default(''),
-  assumptions: z.array(z.string()).optional().default([]),
-  risks: z.array(z.string()).optional().default([]),
-  priorities: z.array(z.string()).optional().default([]),
-});
+function normalizeStrategyRawKeys(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const o = { ...raw };
+  const pick = (...keys) => {
+    for (const k of keys) {
+      if (o[k] !== undefined && o[k] !== null && String(o[k]).trim() !== '') return o[k];
+    }
+    return undefined;
+  };
+  return {
+    ...o,
+    title: pick('title', 'strategyTitle', 'strategy_title', 'name', 'headline') || '',
+    executiveSummary: pick('executiveSummary', 'executive_summary', 'summary', 'overview') || '',
+    positioning: pick('positioning', 'positioningStatement', 'positioning_statement') || '',
+    valueProposition: pick('valueProposition', 'value_proposition', 'valueProp') || '',
+    objectives: o.objectives ?? o.strategic_objectives ?? o.goals ?? [],
+    audienceSegments: o.audienceSegments ?? o.audience_segments ?? o.targetAudiences ?? [],
+    painPoints: o.painPoints ?? o.pain_points ?? [],
+    messagingPillars: o.messagingPillars ?? o.messaging_pillars ?? [],
+    channelRecommendations: o.channelRecommendations ?? o.channel_recommendations ?? o.channels ?? [],
+    contentPillars: o.contentPillars ?? o.content_pillars ?? [],
+    campaignOpportunities: o.campaignOpportunities ?? o.campaign_opportunities ?? [],
+    measurementFramework: o.measurementFramework ?? o.measurement_framework ?? o.kpis ?? [],
+  };
+}
+
+const StrategyOutputSchema = z.preprocess(
+  normalizeStrategyRawKeys,
+  z.object({
+    title: z.string().optional().default(''),
+    executiveSummary: z.string().optional().default(''),
+    objectives: z.array(z.string()).default([]),
+    audienceSegments: z
+      .array(z.object({ segment: z.string(), painPoints: z.array(z.string()).default([]), channels: z.array(z.string()).default([]) }))
+      .optional()
+      .default([]),
+    painPoints: z.array(z.string()).optional().default([]),
+    positioning: z.string().optional().default(''),
+    valueProposition: z.string().optional().default(''),
+    messagingPillars: z.array(z.object({ pillar: z.string(), proofPoint: z.string() })).optional().default([]),
+    channelRecommendations: z.array(z.object({ channel: z.string(), role: z.string(), rationale: z.string() })).default([]),
+    contentPillars: z.array(z.string()).default([]),
+    campaignOpportunities: z.array(z.string()).optional().default([]),
+    measurementFramework: z.array(z.object({ kpi: z.string(), targetGuidance: z.string() })).optional().default([]),
+    rationale: z.string().optional().default(''),
+    assumptions: z.array(z.string()).optional().default([]),
+    risks: z.array(z.string()).optional().default([]),
+    priorities: z.array(z.string()).optional().default([]),
+  })
+);
 
 const CampaignOutputSchema = z.object({
   name: z.string(),
@@ -309,7 +338,26 @@ Develop a research-backed, actionable marketing strategy for "${brand.name}" gro
 Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
-Do not invent guaranteed ROI numbers or unverified company claims. Return valid JSON matching the schema.
+Do not invent guaranteed ROI numbers or unverified company claims.
+Return a JSON object matching EXACTLY these camelCase keys:
+{
+  "title": string (40-100 chars, specific, complete words),
+  "executiveSummary": string,
+  "objectives": string[] (include any numeric target from brand goal or prompt, e.g. "25%" or lead count),
+  "audienceSegments": [{ "segment": string, "painPoints": string[], "channels": string[] }],
+  "painPoints": string[],
+  "positioning": string,
+  "valueProposition": string,
+  "messagingPillars": [{ "pillar": string, "proofPoint": string }],
+  "channelRecommendations": [{ "channel": string, "role": string, "rationale": string }],
+  "contentPillars": string[],
+  "campaignOpportunities": string[],
+  "measurementFramework": [{ "kpi": string, "targetGuidance": string }],
+  "rationale": string,
+  "assumptions": string[],
+  "risks": string[],
+  "priorities": string[]
+}
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
     const objectiveTitleHint = trimAtWordBoundary(cleanObjectiveText, 105);
@@ -400,6 +448,23 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     });
 
     const rawStratData = aiRes.data;
+    const resolvedTitle =
+      String(rawStratData.title || '').trim() ||
+      strategyTitleFallback ||
+      objectiveTitleHint ||
+      `${safeBrandName} Growth & Positioning Strategy`;
+    const resolvedExecSummary =
+      String(rawStratData.executiveSummary || '').trim() ||
+      `Focused digital marketing strategy for ${safeBrandName} to advance "${formattedObjective}" across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(', ')}.`;
+    const resolvedPositioning =
+      String(rawStratData.positioning || '').trim() ||
+      brand.positioning ||
+      `${safeBrandName} delivers clear, verified value for its target audience.`;
+    const resolvedValueProp =
+      String(rawStratData.valueProposition || '').trim() ||
+      brand.description ||
+      `Practical, transparent solutions tailored for ${safeBrandName}'s core buyers.`;
+
     const rawTaskObjNorm = String(task.objective || '').trim().toLowerCase();
     const rawPromptTokens = new Set(
       rawTaskObjNorm
@@ -456,15 +521,32 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         return str;
       })
       .filter(Boolean);
+    const numericGoalMatch =
+      String(brand.marketingGoal || '').match(/\b\d+(?:\.\d+)?%|\b\d+\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
+      String(task.objective || '').match(/\b\d+(?:\.\d+)?%|\b\d+\s+(?:leads?|signups?|customers?|demos?|trials?|orders?|bookings?|subscribers?)\b/i)?.[0] ||
+      null;
+    const finalObjectives = cleanedObjectives.length
+      ? cleanedObjectives.map((obj, idx) =>
+          idx === 1 && /^Increase qualified audience engagement and pipeline conversion$/i.test(obj)
+            ? `Grow measurable channel engagement and qualified inquiries for ${safeBrandName} across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(' & ')}`
+            : obj
+        )
+      : [formattedObjective];
+    if (
+      numericGoalMatch &&
+      !finalObjectives.some((o) => String(o).toLowerCase().includes(numericGoalMatch.toLowerCase()))
+    ) {
+      finalObjectives.push(
+        `Achieve target goal of ${numericGoalMatch}${brand.goalTimeframe ? ` (${brand.goalTimeframe})` : ''} for ${safeBrandName}.`
+      );
+    }
     const polishedStratData = {
       ...rawStratData,
-      objectives: cleanedObjectives.length
-        ? cleanedObjectives.map((obj, idx) =>
-            idx === 1 && /^Increase qualified audience engagement and pipeline conversion$/i.test(obj)
-              ? `Grow measurable channel engagement and qualified inquiries for ${brand.name} across ${(brand.preferredChannels || ['LINKEDIN', 'INSTAGRAM']).join(' & ')}`
-              : obj
-          )
-        : [formattedObjective],
+      title: resolvedTitle,
+      executiveSummary: resolvedExecSummary,
+      positioning: resolvedPositioning,
+      valueProposition: resolvedValueProp,
+      objectives: finalObjectives,
     };
 
     const isOfflineOrDegraded =

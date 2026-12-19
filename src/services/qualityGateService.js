@@ -143,6 +143,10 @@ export async function evaluateQualityGate({
     } else if (pos.length < 10) {
       criticalIssues.push(`Strategy positioning is too short (${pos.length} chars; minimum 10 characters).`);
     }
+    const execSum = String(payload.executiveSummary || '').trim();
+    if (payload.executiveSummary !== undefined && execSum.length < 10) {
+      criticalIssues.push(`Strategy executive summary is too short (${execSum.length} chars; minimum 10 characters).`);
+    }
     if (!Array.isArray(payload.objectives) || payload.objectives.length === 0) {
       criticalIssues.push('Strategy version must include at least one marketing objective.');
     }
@@ -152,6 +156,10 @@ export async function evaluateQualityGate({
       criticalIssues.push('Campaign brief is missing coreMessage.');
     } else if (msg.length < 10) {
       criticalIssues.push(`Campaign core message is too short (${msg.length} chars; minimum 10 characters).`);
+    }
+    const obj = String(payload.objective || '').trim();
+    if (payload.objective !== undefined && obj.length < 10) {
+      criticalIssues.push(`Campaign objective is too short (${obj.length} chars; minimum 10 characters).`);
     }
     if (!Array.isArray(payload.channels) || payload.channels.length === 0) {
       criticalIssues.push('Campaign brief must specify at least one target channel.');
@@ -229,6 +237,16 @@ export async function evaluateQualityGate({
   const approvedClaimsList = Array.isArray(brand?.approvedClaims) ? brand.approvedClaims : [];
   if (objectType === 'CONTENT' && !approvedClaimsList.length && !confirmedFacts.some((f) => f.category === 'PROOF')) {
     warnings.push('No formal proof points or approved claims recorded in Brand Brain; verify factual assertions before publishing.');
+  }
+  if (objectType === 'CONTENT' && Array.isArray(brand?.keyMessages) && brand.keyMessages.length > 0) {
+    const coreLower = String(payload.coreCopy || '').toLowerCase();
+    const hasKeyMessage = brand.keyMessages.some((km) => {
+      const k = String(km || '').trim().toLowerCase();
+      return k.length >= 6 && coreLower.includes(k);
+    });
+    if (!hasKeyMessage) {
+      warnings.push('Core copy does not include a confirmed brand key message verbatim; verify messaging alignment before publishing.');
+    }
   }
 
   const passed = criticalIssues.length === 0;

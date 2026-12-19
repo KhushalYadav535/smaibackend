@@ -631,6 +631,7 @@ async function executeHandleAgencyConversationMessage({
   skipClarification = false,
   allowDuplicate = false,
   regenerateReply = false,
+  originalIntent = null,
   idempotencyKey = null,
   correlationId = null,
 }) {
@@ -811,27 +812,36 @@ async function executeHandleAgencyConversationMessage({
     });
   }
 
-  // 1. Persist incoming user message
-  const userMessage = await prisma.conversationMessage.create({
-    data: {
-      tenantId,
-      conversationId: conversation.id,
-      role: 'USER',
-      content: messageText,
-      attachmentIds: [
-        ...hydratedAssets.map((a) => a.id),
-        ...hydratedDocs.map((d) => d.id),
-      ],
-      structuredPayload:
-        hydratedAssets.length || hydratedDocs.length
-          ? {
-              attachedAssets: hydratedAssets,
-              attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title })),
-            }
-          : undefined,
-      correlationId,
-    },
-  });
+  // 1. Persist incoming user message (skip duplicate USER row on Retry / regenerateReply)
+  const existingUserForRetry = regenerateReply
+    ? [...(conversation.messages || [])]
+        .find((m) => m.role === 'USER' && String(m.content || '').trim() === messageText.trim()) ||
+      (conversation.messages || []).find((m) => m.role === 'USER') ||
+      null
+    : null;
+
+  const userMessage =
+    existingUserForRetry ||
+    (await prisma.conversationMessage.create({
+      data: {
+        tenantId,
+        conversationId: conversation.id,
+        role: 'USER',
+        content: messageText,
+        attachmentIds: [
+          ...hydratedAssets.map((a) => a.id),
+          ...hydratedDocs.map((d) => d.id),
+        ],
+        structuredPayload:
+          hydratedAssets.length || hydratedDocs.length
+            ? {
+                attachedAssets: hydratedAssets,
+                attachedDocuments: hydratedDocs.map((d) => ({ id: d.id, title: d.title })),
+              }
+            : undefined,
+        correlationId,
+      },
+    }));
 
   // 2. Classify intent, risk, and whether material clarification is needed
   const pivotSignals = isConsultativePivotMessage(messageText);
@@ -871,11 +881,21 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
     recentHistory: conversation.messages.slice(0, 4).reverse().map((m) => ({ role: m.role, content: m.content.slice(0, 200) })),
   });
 
+  const priorAssistantIntent = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER')?.intent || null;
+  const preservedRetryIntent =
+    originalIntent && String(originalIntent).trim()
+      ? String(originalIntent).trim().toUpperCase()
+      : priorAssistantIntent || 'GENERAL_QUESTION';
   const analysisRes = regenerateReply
     ? {
         data: {
-          intent: 'GENERAL_QUESTION',
-          riskClass: 'INFORMATIONAL',
+          intent: preservedRetryIntent,
+          riskClass:
+            preservedRetryIntent === 'PUBLISH_PREP'
+              ? 'EXTERNAL_ACTION'
+              : preservedRetryIntent === 'RESEARCH'
+              ? 'RECOMMENDATION'
+              : 'INFORMATIONAL',
           needsClarification: false,
           clarificationQuestion: null,
           extractedParams: {},
@@ -994,7 +1014,6 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
   let retryResearchFindings = [];
   let retryLinkedResearchWorkflowId = null;
   if (regenerateReply) {
-    const priorAssistantIntent = conversation.messages.find((m) => m.role === 'AGENCY_MANAGER')?.intent || null;
     const isRetryingResearch =
       asksLiveWebResearch ||
       analysis.intent === 'RESEARCH' ||
@@ -1182,7 +1201,45 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
     return { userMessage, assistantMessage: assistantMsg, workflow: null };
   }
 
-  if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE' || (regenerateReply && effectiveIntent === 'RESEARCH')) {
+  if (effectiveIntent === 'GENERAL_QUESTION' || effectiveIntent === 'PROFILE_UPDATE' || regenerateReply) {
+    if (regenerateReply && effectiveIntent === 'PUBLISH_PREP') {
+      const readyCount = await prisma.contentItem.count({
+        where: {
+          tenantId,
+          brandId: conversation.brandId,
+          status: { in: ['APPROVED', 'READY'] },
+        },
+      });
+      const existingPubWf = await prisma.workflow.findFirst({
+        where: { tenantId, conversationId: conversation.id, intent: 'PUBLISH_PREP' },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true },
+      });
+      const pubReplyText =
+        readyCount > 0
+          ? `Publishing readiness re-checked for **${ctx.brand.name}**: **${readyCount} approved/READY content item(s)** are available for manual export. Automated social publishing is disabled in MVP Assist Mode — open Publishing Readiness to download the JSON package and publish manually.`
+          : `Publishing readiness re-checked for **${ctx.brand.name}**: no APPROVED or READY content items are eligible yet. Approve a draft in Content Studio first, then export the manual publishing package (automated publishing is disabled in MVP Assist Mode).`;
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: pubReplyText,
+          intent: 'PUBLISH_PREP',
+          riskClass: 'EXTERNAL_ACTION',
+          structuredPayload: {
+            type: existingPubWf ? 'WORKFLOW_LAUNCHED' : 'CONSULTATIVE_REPLY',
+            ...(existingPubWf ? { workflowId: existingPubWf.id } : {}),
+            links: [
+              { label: 'Open Publishing Readiness', path: '/content?readiness=1' },
+              { label: 'Open Content Studio', path: '/content' },
+            ],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
     const assetImageParts = await loadImagePartsForAssets(threadContextAssets);
     const attachedAssetsSummary = threadContextAssets.map((a) => ({
       filename: a.originalFilename,
@@ -1419,7 +1476,12 @@ Remember:
         role: 'AGENCY_MANAGER',
         content: finalReplyText,
         intent: effectiveIntent,
-        riskClass: effectiveIntent === 'RESEARCH' ? 'RECOMMENDATION' : 'INFORMATIONAL',
+        riskClass:
+          effectiveIntent === 'PUBLISH_PREP'
+            ? 'EXTERNAL_ACTION'
+            : effectiveIntent === 'RESEARCH'
+            ? 'RECOMMENDATION'
+            : 'INFORMATIONAL',
         structuredPayload: retryLinkedResearchWorkflowId
           ? {
               type: 'WORKFLOW_LAUNCHED',

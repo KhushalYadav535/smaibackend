@@ -1474,7 +1474,12 @@ test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notifi
     brandId: brandAId,
     title: 'Run4 Brand A Strategy v1',
     userId,
-    versionPayload: { executiveSummary: 'Initial A v1', positioning: 'A pos v1', valueProposition: 'A vp v1' },
+    versionPayload: {
+      executiveSummary: 'Initial Brand A marketing strategy v1.',
+      positioning: 'Brand A positioning statement v1',
+      valueProposition: 'Brand A value proposition v1',
+      objectives: ['Grow qualified Brand A pipeline'],
+    },
     submitForApproval: true,
   });
   const stratB1 = await createStrategyRecord({
@@ -1483,7 +1488,12 @@ test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notifi
     brandId: brandBId,
     title: 'Run4 Brand B Strategy 1',
     userId,
-    versionPayload: { executiveSummary: 'Initial B1', positioning: 'B pos', valueProposition: 'B vp' },
+    versionPayload: {
+      executiveSummary: 'Initial Brand B strategy 1 summary.',
+      positioning: 'Brand B positioning statement 1',
+      valueProposition: 'Brand B value proposition 1',
+      objectives: ['Grow qualified Brand B pipeline'],
+    },
     submitForApproval: true,
   });
   const stratB2 = await createStrategyRecord({
@@ -1492,7 +1502,12 @@ test('16. Run 4 QA regressions: per-brand approval counts (S8), asset/doc/notifi
     brandId: brandBId,
     title: 'Run4 Brand B Strategy 2',
     userId,
-    versionPayload: { executiveSummary: 'Initial B2', positioning: 'B2 pos', valueProposition: 'B2 vp' },
+    versionPayload: {
+      executiveSummary: 'Initial Brand B strategy 2 summary.',
+      positioning: 'Brand B positioning statement 2',
+      valueProposition: 'Brand B value proposition 2',
+      objectives: ['Expand Brand B audience reach'],
+    },
     submitForApproval: true,
   });
   assert.ok(stratB1.id && stratB2.id);
@@ -5218,4 +5233,253 @@ test('36. Run 16 QA regressions: Z13 no-undefined hydration, Z14 QA gate min-len
   assert.equal(d2.status, 200);
   assert.equal(d2.data.deduplicated, true);
   assert.equal(d2.data.document.id, d1.data.document.id);
+});
+
+test('37. Run 17 QA regressions: Z25 QA gates on all 3 create/submit paths, Z26 notification undefined sanitization & dedupe, Z28 opaque bare-token honest 0 findings, Z29 numeric goal preservation & tolerant schema, Z30 Retry preserves intent without duplicating USER message', async () => {
+  const { createApprovalRequest } = await import('../src/services/approvalService.js');
+  const { checkStalePendingApprovals } = await import('../src/services/schedulerService.js');
+  const { executePermittedResearch } = await import('../src/services/researchService.js');
+  const { createCampaignRecord } = await import('../src/services/campaignService.js');
+
+  const uniq = Date.now() + 3700;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run17 Tester',
+      email: `run17_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run17 Co ${uniq}`,
+      businessName: 'Run17 Biz',
+      brandName: 'TEST19 Quality Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Reusable steel home care bottles built for daily refills.',
+      targetAudience: ['Zero-waste households'],
+      marketingGoal: 'Increase qualified leads by 25%',
+      goalTimeframe: 'Q2 2027',
+      preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
+      keyMessages: ['Refill once, save plastic all year.'],
+    },
+  });
+
+  // Z25: Strategy with executiveSummary='x' blocked when submitForApproval=true
+  await assert.rejects(
+    () =>
+      createStrategyRecord({
+        tenantId,
+        businessId,
+        brandId,
+        title: 'Z25 Short Summary Strategy',
+        userId,
+        versionPayload: {
+          executiveSummary: 'x',
+          positioning: 'Valid long positioning statement for brand',
+          objectives: ['Increase awareness'],
+        },
+        submitForApproval: true,
+      }),
+    /executive summary is too short|minimum 10/i
+  );
+
+  // Z25: Campaign with objective='x' blocked when submitForApproval=true
+  await assert.rejects(
+    () =>
+      createCampaignRecord({
+        tenantId,
+        businessId,
+        brandId,
+        name: 'Z25 Short Objective Campaign',
+        userId,
+        versionPayload: {
+          objective: 'x',
+          coreMessage: 'Valid long core message for campaign review',
+          channels: ['LINKEDIN'],
+        },
+        submitForApproval: true,
+      }),
+    /objective is too short|minimum 10/i
+  );
+
+  // Z25: Valid content missing brand key message passes with explicit alignment warning
+  const missingKmContent = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z25 Key Message Warning Check',
+    objective: 'Verify missing key message warning on submit',
+    platforms: ['LINKEDIN'],
+    versionPayload: {
+      coreCopy: 'Discover durable bottles engineered for everyday kitchen convenience.',
+      platformVariants: [
+        {
+          platform: 'LINKEDIN',
+          copy: 'Discover durable bottles engineered for everyday kitchen convenience.',
+          cta: 'Explore now',
+          hashtags: ['#refill'],
+        },
+      ],
+      cta: 'Explore now',
+    },
+    submitForApproval: false,
+    userId,
+  });
+  const missingKmSubmit = await api(`/content/${missingKmContent.id}/submit`, { method: 'POST', token });
+  assert.equal(missingKmSubmit.status, 200);
+  assert.ok(
+    (missingKmSubmit.data.qualityGate?.warnings || []).some((w) => /key message/i.test(w)),
+    `Expected key message alignment warning, got: ${JSON.stringify(missingKmSubmit.data.qualityGate?.warnings)}`
+  );
+
+  // Z26: Approval & scheduled reminder notifications sanitize "undefined" and avoid duplicates
+  const fakeAppObj = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Z26 Sanitize Strategy',
+    userId,
+    versionPayload: {
+      executiveSummary: 'Comprehensive marketing plan for durable refill bottles.',
+      positioning: 'Built to outlast single-use containers every day.',
+      objectives: ['Grow qualified inquiries'],
+    },
+    submitForApproval: false,
+  });
+  const reqApp = await createApprovalRequest({
+    tenantId,
+    businessId,
+    brandId,
+    objectType: 'STRATEGY',
+    objectId: fakeAppObj.id,
+    objectVersion: 1,
+    title: 'Campaign: undefined - Develop campaign brief',
+    summary: 'Sanitize test',
+    requestedById: userId,
+  });
+  assert.equal(/undefined/i.test(reqApp.title), false, `Approval title leaked undefined: ${reqApp.title}`);
+  await createNotification({
+    tenantId,
+    businessId,
+    brandId,
+    type: 'APPROVAL_REQUIRED',
+    title: 'Approval needed: Campaign: undefined - Develop campaign brief',
+    message: 'Duplicate check test',
+    metadata: { approvalId: reqApp.id },
+  });
+  const appNotifs = await prisma.notification.findMany({
+    where: { tenantId, brandId, type: 'APPROVAL_REQUIRED' },
+  });
+  const forReqApp = appNotifs.filter((n) => n.metadata?.approvalId === reqApp.id);
+  assert.equal(forReqApp.length, 1, `Expected 1 deduplicated approval notification for reqApp, got ${forReqApp.length}`);
+  assert.equal(appNotifs.some((n) => /undefined/i.test(n.title)), false, `Notification leaked undefined: ${appNotifs.map((n) => n.title).join(' | ')}`);
+
+  await checkStalePendingApprovals({ tenantId, overrideReminderHours: 0, respectQuietHours: false });
+  await checkStalePendingApprovals({ tenantId, overrideReminderHours: 0, respectQuietHours: false });
+  const reminders = await prisma.notification.findMany({
+    where: { tenantId, brandId, type: 'PROACTIVE_REMINDER' },
+  });
+  const reqAppReminders = reminders.filter((n) => n.metadata?.approvalId === reqApp.id);
+  assert.equal(reqAppReminders.length, 1, `Expected 1 deduplicated reminder for reqApp, got ${reqAppReminders.length}`);
+  assert.equal(reminders.some((n) => /undefined/i.test(n.title)), false);
+
+  // Z28: Opaque bare-token research returns honest 0 findings with explicit gap (never fabricated HIGH confidence)
+  const opaqueRes = await executePermittedResearch({
+    tenantId,
+    businessId,
+    brandId,
+    category: 'MARKET_INDUSTRY',
+    question: 'TEST19TOKEN Dec19',
+    brandContextSummary: 'Reusable steel home care bottles',
+    userId,
+  });
+  assert.equal(opaqueRes.allowed, true);
+  assert.equal(opaqueRes.findings.length, 0, `Expected 0 findings for opaque bare token, got ${opaqueRes.findings.length}`);
+  assert.ok(
+    (opaqueRes.job.gaps || []).some((g) => /No verified external sources matched/i.test(g)),
+    `Expected explicit no-results gap, got: ${JSON.stringify(opaqueRes.job.gaps)}`
+  );
+
+  // Z29: Numeric goal (25%) preserved in StrategyVersion.objectives & readable fallback message (no raw JSON)
+  const z29Wf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z29 Strategy Goal Preservation',
+      objective: 'Build awareness and grow customer engagement across LinkedIn and Instagram',
+      intent: 'STRATEGY',
+      status: 'READY',
+    },
+  });
+  const z29Task = await prisma.workflowTask.create({
+    data: {
+      tenantId,
+      workflowId: z29Wf.id,
+      stepOrder: 1,
+      expectedOutputSchema: 'MARKETING_STRATEGY',
+      assignedCapability: 'marketing_strategist',
+      skillCode: 'positioning_and_messaging',
+      objective: 'Build awareness and grow customer engagement across LinkedIn and Instagram',
+      status: 'PENDING',
+      contextPackage: await getBrandContextPackage({ tenantId, businessId, brandId }),
+    },
+  });
+  const z29Out = await executeSpecialistTask({ workflow: z29Wf, task: z29Task });
+  const z29Strat = await prisma.marketingStrategy.findUnique({
+    where: { id: z29Out.deliverable.strategyId },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+  });
+  assert.ok(
+    (z29Strat?.versions?.[0]?.objectives || []).some((o) => String(o).includes('25%')),
+    `Expected numeric goal "25%" in strategy objectives, got: ${JSON.stringify(z29Strat?.versions?.[0]?.objectives)}`
+  );
+  const z29GenCheck = (z29Out.quality_checks || []).find((q) => q.check === 'generation_mode');
+  assert.equal(/^\[\{code:/i.test(String(z29GenCheck?.detail || '')), false);
+
+  // Z30: Retry preserves PUBLISH_PREP intent and does NOT duplicate USER message row
+  const convRes = await api('/conversations', { method: 'POST', token, body: { brandId } });
+  assert.equal(convRes.status, 201);
+  const convId = convRes.data.conversation.id;
+  const pubPrompt = 'Please publish the approved post right now';
+  const firstPub = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: { message: pubPrompt },
+  });
+  assert.equal(firstPub.status, 201);
+  const userCountBefore = await prisma.conversationMessage.count({
+    where: { tenantId, conversationId: convId, role: 'USER' },
+  });
+  const wfCountBefore = await prisma.workflow.count({ where: { tenantId, conversationId: convId } });
+
+  const retryPub = await api(`/conversations/${convId}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: pubPrompt,
+      skip_clarification: true,
+      allow_duplicate: true,
+      regenerate_reply: true,
+      original_intent: 'PUBLISH_PREP',
+    },
+  });
+  assert.equal(retryPub.status, 201);
+  assert.equal(retryPub.data.assistantMessage?.intent, 'PUBLISH_PREP', `Expected PUBLISH_PREP preserved on Retry, got ${retryPub.data.assistantMessage?.intent}`);
+
+  const userCountAfter = await prisma.conversationMessage.count({
+    where: { tenantId, conversationId: convId, role: 'USER' },
+  });
+  const wfCountAfter = await prisma.workflow.count({ where: { tenantId, conversationId: convId } });
+  assert.equal(userCountAfter, userCountBefore, `Retry duplicated USER message (${userCountBefore} -> ${userCountAfter})`);
+  assert.equal(wfCountAfter, wfCountBefore, `Retry created duplicate workflow (${wfCountBefore} -> ${wfCountAfter})`);
 });
