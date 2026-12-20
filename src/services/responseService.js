@@ -188,7 +188,9 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
         confidence: sentiment === 'URGENT' || asksCostOrTeam ? 'MEDIUM' : 'HIGH',
         uncertaintyNotes: asksCostOrTeam
           ? `Exact bulk/team pricing${requestedQty ? ` (quantity: ${requestedQty})` : ''} is not confirmed in Brand Brain published offers and pricing; disclose this gap and verify before sending.`
-          : 'Review draft against current brand offers before posting.',
+          : isUrgent
+          ? 'Urgent issue requires human verification before responding.'
+          : '',
       };
     },
   });
@@ -236,6 +238,12 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
       finalDraftReply = `Following up on your question, ${interaction.authorName}: ${finalDraftReply}`;
     }
   }
+
+  // Z113: Normalize missing space after sentence-ending punctuation (e.g. "TEST29!We" -> "TEST29! We")
+  // without altering abbreviations ("U.S."), decimals ("3.5"), version strings ("v2.0"), or URLs.
+  finalDraftReply = String(finalDraftReply || '')
+    .replace(/([!?])([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z0-9])\.([A-Z][a-z])/g, '$1. $2');
 
   const verbatimDashTargets = [
     ...(Array.isArray(ctx.brand.keyMessages) ? ctx.brand.keyMessages : []),
@@ -292,13 +300,10 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   const unverifiedTopics = SPECIFIC_TOPICS.filter(
     (t) => t.re.test(interaction.messageText) && !t.re.test(groundedCorpus)
   ).map((t) => t.label);
-  const msgAsksSpecifics =
-    unverifiedTopics.length > 0 ||
-    /\?|\b(?:price|pricing|cost|bulk|discount|team|delivery|shipping|refill\s+station|station|trial|testing|available|availability|area|region|location|sla|refund|guarantee|warranty|timeline|\d+)\b/i.test(
-      interaction.messageText
-    );
+  const asksUnverifiedSpecifics = unverifiedTopics.length > 0;
 
   // Z104: HIGH confidence is reserved strictly for fully grounded replies with zero uncertainty noted.
+  // Fully grounded inquiries with zero ungrounded hits, zero unverified topics, and no uncertainty keep HIGH cleanly.
   if (ungroundedHits.length > 0) {
     const uniqueHits = Array.from(new Set(ungroundedHits));
     for (const hit of uniqueHits) {
@@ -313,12 +318,12 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
     if (resolvedConfidence === 'HIGH') {
       resolvedConfidence = 'MEDIUM';
     }
-  } else if (msgAsksSpecifics) {
+  } else if (asksUnverifiedSpecifics) {
     resolvedConfidence = resolvedConfidence === 'HIGH' ? 'MEDIUM' : resolvedConfidence;
-    resolvedUncertainty =
-      unverifiedTopics.length > 0
-        ? `Confirm exact ${unverifiedTopics.join(', ')} details against Brand Brain and published offers before sending.`
-        : 'Confirm exact availability, logistics, pricing, and regional/testing details against Brand Brain and published offers before sending.';
+    resolvedUncertainty = `Confirm exact ${unverifiedTopics.join(', ')} details against Brand Brain and published offers before sending.`;
+  } else if (resolvedConfidence === 'HIGH' && isDismissiveUncertainty) {
+    // Strip boilerplate "No uncertainty noted." so fully grounded HIGH replies stay clean.
+    resolvedUncertainty = '';
   }
 
   // Z50: Keep classification (intent, topic, sentiment) stable across redrafts of the same interaction

@@ -174,7 +174,7 @@ router.get('/approvals', async (req, res) => {
   res.json({ approvals });
 });
 
-router.post('/approvals/batch-decision', async (req, res) => {
+router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER', 'OPERATOR'), async (req, res) => {
   const input = z
     .object({
       approvalIds: z.array(z.string().uuid()).min(1).max(50),
@@ -237,7 +237,7 @@ router.post('/approvals/batch-decision', async (req, res) => {
   res.json({ results, succeededCount, failedCount });
 });
 
-router.post('/approvals/:approvalId/decision', async (req, res) => {
+router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'APPROVER'), async (req, res) => {
   const existingApproval = await prisma.approval.findFirst({
     where: { id: req.params.approvalId, tenantId: req.auth.tenantId },
   });
@@ -299,7 +299,7 @@ router.get('/notifications', async (req, res) => {
         ...(requestedBrandId && !scopeAll ? { brandId: requestedBrandId } : {}),
       },
       orderBy: { createdAt: 'desc' },
-      take: 250,
+      take: 500,
     }),
     prisma.brand.findMany({
       where: { tenantId: req.auth.tenantId },
@@ -347,10 +347,15 @@ router.get('/notifications', async (req, res) => {
     notifications.push({ ...n, title: cleanTitle, message: cleanMessage });
   }
 
-  res.json({ notifications, unreadCount, scope: requestedBrandId && !scopeAll ? 'brand' : 'all' });
+  res.json({
+    notifications,
+    unreadCount,
+    totalCount: notifications.length,
+    scope: requestedBrandId && !scopeAll ? 'brand' : 'all',
+  });
 });
 
-router.post('/notifications/:id/read', async (req, res) => {
+router.post('/notifications/:id/read', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
   const updated = await prisma.notification.updateMany({
     where: { id: req.params.id, tenantId: req.auth.tenantId },
     data: { isRead: true },
@@ -358,7 +363,7 @@ router.post('/notifications/:id/read', async (req, res) => {
   res.json({ updated: updated.count });
 });
 
-router.post('/notifications/read-all', async (req, res) => {
+router.post('/notifications/read-all', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
   const brandId = (req.body?.brandId || req.query?.brandId || '').toString().trim() || null;
   if (brandId) {
     await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId, req.auth.role);

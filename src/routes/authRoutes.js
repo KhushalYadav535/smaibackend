@@ -253,7 +253,7 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       where: { tenantId },
       orderBy: { createdAt: 'desc' },
       select: { id: true, brandId: true, type: true, title: true, isRead: true, metadata: true },
-      take: 250,
+      take: 500,
     }),
   ]);
 

@@ -389,28 +389,31 @@ router.delete('/brands/:brandId', requireRole('OWNER', 'ADMIN'), async (req, res
     throw new ValidationError('Cannot delete the only active brand in your workspace.');
   }
 
-  await prisma.$transaction([
-    prisma.approval.updateMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'PENDING' },
-      data: { status: 'WITHDRAWN' },
-    }),
-    prisma.notification.deleteMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    }),
-    prisma.improvementProposal.deleteMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    }),
-    prisma.skillDefinition.deleteMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    }),
-    prisma.feedback.deleteMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    }),
-    prisma.learningSignal.deleteMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    }),
-    prisma.brand.delete({ where: { id: brand.id } }),
-  ]);
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.approval.updateMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'PENDING' },
+        data: { status: 'WITHDRAWN' },
+      });
+      await tx.notification.deleteMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      });
+      await tx.improvementProposal.deleteMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      });
+      await tx.skillDefinition.deleteMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      });
+      await tx.feedback.deleteMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      });
+      await tx.learningSignal.deleteMany({
+        where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      });
+      await tx.brand.delete({ where: { id: brand.id } });
+    },
+    { maxWait: 10000, timeout: 30000 }
+  );
 
   await recordAudit({
     tenantId: req.auth.tenantId,

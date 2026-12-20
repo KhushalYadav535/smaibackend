@@ -300,6 +300,10 @@ export async function searchWebWithOpenRouter({
     ? ` Focus strictly on this business/product domain: ${cleanContext}. Ignore unrelated companies that happen to share generic words or test identifiers.`
     : '';
 
+  const now = new Date();
+  const todayReadable = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+  const todayIso = now.toISOString().slice(0, 10);
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(env.openrouter.timeoutMs || 30000, 35000));
 
@@ -318,8 +322,8 @@ export async function searchWebWithOpenRouter({
         messages: [
           {
             role: 'user',
-            content: `Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
-Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points.`,
+            content: `Current date: ${todayReadable} (${todayIso}). Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
+Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points. Never cite obsolete 2020–2024 knowledge cutoffs.`,
           },
         ],
         max_tokens: 900,

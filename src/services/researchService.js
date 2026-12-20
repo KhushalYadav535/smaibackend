@@ -435,15 +435,23 @@ export async function executePermittedResearch({
         })
       : [];
 
-  const systemPrompt = `You are the Research Agent. Analyze the research question for the brand using ONLY the supplied brand context, confirmedBrandFacts, and fetchedWebExcerpts.
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const todayReadable = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+  const currentMonthYear = now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+  const systemPrompt = `You are the Research Agent. Current date: ${todayReadable} (${todayIso}). Analyze the research question for the brand using ONLY the supplied brand context, confirmedBrandFacts, and fetchedWebExcerpts.
 STRICT INTEGRITY RULE:
 - NEVER invent URLs, publishers, or statistics.
+- NEVER cite outdated training-cutoff dates (e.g. 2020–2024); when noting recency or gaps, reference the current date (${currentMonthYear}).
 - When fetchedWebExcerpts is non-empty, cite the EXACT "url" string from fetchedWebExcerpts as source_url, its title as source_title, its hostname/site as publisher, and confidence "HIGH" or "MEDIUM".
 - Only if fetchedWebExcerpts is completely empty, cite "internal://brand-brain" (when grounded in confirmedBrandFacts) or "internal://brain-and-domain-synthesis" as source_url with confidence "LOW", and clearly report the live search gap.
 - Return JSON matching EXACTLY: { "findings": [{ "claim": string, "summary": string, "source_url": string, "source_title": string, "publisher": string, "confidence": "HIGH" | "MEDIUM" | "LOW", "limitations": string[] }], "gaps": string[], "recommendations": string[] }.
 ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkill.version} - ${activeSkill.scope}):\n${activeSkill.instructions}` : ''}`;
 
   const userPrompt = JSON.stringify({
+    currentDate: todayIso,
+    currentMonthYear,
     category,
     question,
     brandContextSummary,
@@ -526,6 +534,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     return { allowed: true, job: completedEmpty, findings: [] };
   }
 
+  // Z112: Replace stale training-cutoff recency references (e.g. "as of December 2020" / "up to October 2023") with the current month/year.
+  const sanitizeCutoffDates = (text) =>
+    String(text || '').replace(
+      /\b(as\s+of|up\s+to|through|beyond|past|after|cutoff\s*(?:of|is|:)?|data\s+available\s+(?:until|through|up\s+to)|information\s+available\s+(?:until|through|up\s+to))\s+(?:(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+)?20(?:1\d|2[0-4])\b/gi,
+      `$1 ${currentMonthYear}`
+    );
+
   const fetchedUrlSet = new Set(fetchedSources.map((s) => s.url));
   const fetchedByUrl = new Map(fetchedSources.map((s) => [s.url, s]));
   const createdFindings = [];
@@ -557,7 +572,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         publisher: f.publisher,
         accessedAt: new Date(),
         confidence: effectiveConfidence,
-        limitations: Array.from(new Set([...(f.limitations || []), ...extraLimitations])),
+        limitations: Array.from(new Set([...(f.limitations || []).map(sanitizeCutoffDates), ...extraLimitations])),
         isVerified: isVerified && isRelevant,
       },
     });
@@ -568,8 +583,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     where: { id: job.id },
     data: {
       status: 'COMPLETED',
-      gaps: result.data.gaps,
-      recommendations: result.data.recommendations,
+      gaps: (result.data.gaps || []).map(sanitizeCutoffDates),
+      recommendations: (result.data.recommendations || []).map(sanitizeCutoffDates),
       completedAt: new Date(),
     },
     include: { findings: true },

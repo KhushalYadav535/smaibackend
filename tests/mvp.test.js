@@ -8195,3 +8195,204 @@ test('47. Run 27 QA fixes (TEST28): Z104 response draft confidence downgrades fr
   assert.ok(tenantActions.includes('Z106_R27_BRAND_B_1'));
   assert.ok(tenantActions.includes('Z106_R27_NULL_1'));
 });
+
+test('48. Run 28 QA fixes (TEST29): Z114 VIEWER strictly read-only & APPROVER scoped to approvals/chat, Z110 purge returns counts, Z112 no stale cutoff date in research gaps, Z113 punctuation spacing, Z115 notifications totalCount===length', async () => {
+  const uniq = `r28_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run28 ${uniq}`,
+      businessName: `Run28 Biz ${uniq}`,
+      brandName: `Run28 Brand ${uniq}`,
+      name: 'Run28 Owner',
+      email: `r28_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const ownerToken = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const ownerId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Invite VIEWER and APPROVER
+  const viewerEmail = `r28_viewer_${uniq}@example.com`;
+  const approverEmail = `r28_approver_${uniq}@example.com`;
+  const invViewer = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run28 Viewer', email: viewerEmail, password: 'Password123!', role: 'VIEWER' },
+  });
+  assert.equal(invViewer.status, 201);
+  const invApprover = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run28 Approver', email: approverEmail, password: 'Password123!', role: 'APPROVER' },
+  });
+  assert.equal(invApprover.status, 201);
+
+  const viewerLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: viewerEmail, password: 'Password123!' },
+  });
+  assert.equal(viewerLogin.status, 200);
+  const viewerToken = viewerLogin.data.token;
+
+  const approverLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: approverEmail, password: 'Password123!' },
+  });
+  assert.equal(approverLogin.status, 200);
+  const approverToken = approverLogin.data.token;
+
+  // Owner creates a conversation + pending content approval to test VIEWER/APPROVER permissions
+  const ownerConv = await api('/conversations', {
+    method: 'POST',
+    token: ownerToken,
+    body: { brandId, title: 'Z114 Role Check Thread' },
+  });
+  assert.equal(ownerConv.status, 201);
+  const convId = ownerConv.data.conversation.id;
+
+  const cItem = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z114 Approver Content Check',
+    objective: 'Verify VIEWER blocked and APPROVER can approve',
+    platforms: ['LINKEDIN'],
+    userId: ownerId,
+    versionPayload: {
+      coreCopy: 'Reusable bottles reduce waste for growing teams every day.',
+      cta: 'Explore lineup',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Reusable bottles reduce waste for growing teams every day.' }],
+    },
+  });
+  await prisma.contentItem.update({ where: { id: cItem.id }, data: { status: 'IN_REVIEW' } });
+  const pendingApproval = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CONTENT',
+      objectId: cItem.id,
+      objectVersion: 1,
+      title: 'Z114 Approval',
+      summary: 'Pending approval for role tests',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+
+  // VIEWER: reads succeed (200)
+  assert.equal((await api(`/conversations?brandId=${brandId}`, { token: viewerToken })).status, 200);
+  assert.equal((await api(`/approvals?brandId=${brandId}`, { token: viewerToken })).status, 200);
+  assert.equal((await api('/notifications?scope=all', { token: viewerToken })).status, 200);
+
+  // VIEWER: all mutating calls blocked (403)
+  assert.equal((await api('/conversations', { method: 'POST', token: viewerToken, body: { brandId } })).status, 403);
+  assert.equal((await api(`/conversations/${convId}/messages`, { method: 'POST', token: viewerToken, body: { message: 'hi' } })).status, 403);
+  assert.equal((await api(`/conversations/${convId}`, { method: 'PATCH', token: viewerToken, body: { title: 'x' } })).status, 403);
+  assert.equal((await api(`/conversations/${convId}`, { method: 'DELETE', token: viewerToken })).status, 403);
+  assert.equal(
+    (await api(`/brands/${brandId}/content`, { method: 'POST', token: viewerToken, body: { topic: 'Blocked', objective: 'Read-only test', platforms: ['LINKEDIN'] } })).status,
+    403
+  );
+  assert.equal(
+    (await api(`/approvals/${pendingApproval.id}/decision`, { method: 'POST', token: viewerToken, body: { decision: 'APPROVED' } })).status,
+    403
+  );
+  assert.equal(
+    (await api('/approvals/batch-decision', { method: 'POST', token: viewerToken, body: { approvalIds: [pendingApproval.id], decision: 'APPROVED' } })).status,
+    403
+  );
+  assert.equal((await api('/notifications/read-all', { method: 'POST', token: viewerToken, body: {} })).status, 403);
+  assert.equal((await api('/tenant/retention/purge', { method: 'POST', token: viewerToken })).status, 403);
+
+  // APPROVER: can create conversation and decide approval; blocked from authoring content, deleting threads, and purging
+  const apprConv = await api('/conversations', { method: 'POST', token: approverToken, body: { brandId, title: 'Approver Thread' } });
+  assert.equal(apprConv.status, 201);
+  assert.equal(
+    (await api(`/brands/${brandId}/content`, { method: 'POST', token: approverToken, body: { topic: 'Blocked', objective: 'Approver cannot author', platforms: ['LINKEDIN'] } })).status,
+    403
+  );
+  assert.equal((await api(`/conversations/${apprConv.data.conversation.id}`, { method: 'DELETE', token: approverToken })).status, 403);
+  assert.equal((await api('/tenant/retention/purge', { method: 'POST', token: approverToken })).status, 403);
+  const apprDec = await api(`/approvals/${pendingApproval.id}/decision`, {
+    method: 'POST',
+    token: approverToken,
+    body: { decision: 'APPROVED', comments: 'Approved by APPROVER role test' },
+  });
+  assert.equal(apprDec.status, 200);
+  assert.equal(apprDec.data.approval.status, 'APPROVED');
+
+  // Z110: Purge returns explicit numeric counts
+  const purgeRes = await api('/tenant/retention/purge', { method: 'POST', token: ownerToken });
+  assert.equal(purgeRes.status, 200);
+  assert.equal(typeof purgeRes.data.purgedArchivedConversations, 'number');
+  assert.equal(typeof purgeRes.data.erasedDocuments, 'number');
+  assert.equal(typeof purgeRes.data.erasedAssets, 'number');
+
+  // Z115: GET /notifications?scope=all returns totalCount === list length & accurate unreadCount
+  const notifRes = await api('/notifications?scope=all', { token: ownerToken });
+  assert.equal(notifRes.status, 200);
+  assert.equal(notifRes.data.totalCount, notifRes.data.notifications.length);
+  assert.equal(notifRes.data.unreadCount, notifRes.data.notifications.filter((n) => !n.isRead).length);
+
+  // Z104 sub-check + Z113: Grounded compliment + redraft spacing check
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'bottle_material',
+      title: 'Bottle Material',
+      value: 'BPA-free stainless steel reusable bottles.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 0.95,
+    },
+  });
+  const groundedResp = await api(`/brands/${brandId}/interactions`, {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      platform: 'INSTAGRAM',
+      interactionType: 'COMMENT',
+      authorName: 'Sam',
+      messageText: 'Love your BPA-free stainless steel bottles!',
+      autoDraft: true,
+    },
+  });
+  assert.equal(groundedResp.status, 201);
+  assert.ok(groundedResp.data.interaction.draftConfidence === 'HIGH' || groundedResp.data.interaction.draftConfidence === 'MEDIUM');
+  if (groundedResp.data.interaction.draftConfidence === 'HIGH') {
+    assert.ok(!/no\s+uncertainty\s+noted/i.test(groundedResp.data.interaction.uncertaintyNotes || ''));
+  }
+  const redraftRes = await api(`/interactions/${groundedResp.data.interaction.id}/draft`, {
+    method: 'POST',
+    token: ownerToken,
+  });
+  assert.equal(redraftRes.status, 200);
+  assert.ok(
+    !/[!?][A-Z][a-z]/.test(redraftRes.data.interaction.draftReply || ''),
+    `Z113: Missing space after punctuation in redraft: "${redraftRes.data.interaction.draftReply}"`
+  );
+
+  // Z112: Research gaps must not reference obsolete 2020-2024 cutoff dates
+  const researchRes = await api(`/brands/${brandId}/research-jobs`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { category: 'MARKET_INDUSTRY', question: 'Latest reusable bottle trends this year' },
+  });
+  assert.equal(researchRes.status, 201);
+  const gapText = JSON.stringify(researchRes.data.job?.gaps || []);
+  assert.ok(
+    !/\b(?:as of|up to|through|cutoff)\s+(?:[A-Za-z]+\s+)?20(?:1\d|2[0-4])\b/i.test(gapText),
+    `Z112: Stale cutoff date found in research gaps: ${gapText}`
+  );
+});
