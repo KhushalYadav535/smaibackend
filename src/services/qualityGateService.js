@@ -12,6 +12,10 @@ const CRITICAL_GUARANTEE_RE =
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
+// Z85: Flag fabricated testimonials, UGC quotes, reviews, or survey stats not grounded in Brain facts
+const UNVERIFIED_TESTIMONIAL_RE =
+  /\b(?:(?:verified|real)\s+customer\s+(?:testimonial|review|quote)s?|thousands\s+of\s+(?:happy|satisfied)\s+customers|\d+\s*(?:out\s+of|\/)\s*10\s+(?:customers?|buyers?|users?)|rated\s+\d(?:\.\d)?\s*(?:\/|out\s+of)\s*5\s+by\s+customers|customers\s+rave|ugc\s+testimonial|survey\s+shows\s+\d+%)\b/i;
+
 const KEYBOARD_MASH_RE =
   /(?:asdf(?:gh|jkl)?|qwer(?:ty|uiop)?|zxcv(?:bnm)?|hjkl|sdfg|dfgh|fghj|jklm|xcvb|cvbn|vbnm|poiu|lkjh|mnbv|qazwsx)/i;
 
@@ -402,6 +406,14 @@ export async function evaluateQualityGate({
   if (superlativeMatch && !confirmedCorpus.includes(superlativeMatch[0].toLowerCase())) {
     warnings.push(
       `Superlative "${superlativeMatch[0]}" is unverified in confirmed Brand Brain claims; consider softening or attaching proof.`
+    );
+  }
+
+  // Z85: Warn when testimonial / UGC / survey proof language is absent from confirmed Brand Brain facts
+  const testimonialMatch = combinedText.match(UNVERIFIED_TESTIMONIAL_RE);
+  if (testimonialMatch && !confirmedCorpus.includes(testimonialMatch[0].toLowerCase())) {
+    warnings.push(
+      `Unverified social-proof / testimonial wording ("${testimonialMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or label as an assumption.`
     );
   }
 

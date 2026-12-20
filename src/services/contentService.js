@@ -40,6 +40,40 @@ function escapeRegExp(str) {
   return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function normalizeCtaCompare(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[.!?,;:]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function dedupeCtaInCopy(copy, activeCta) {
+  const cleanCta = String(activeCta || '').trim();
+  const normCta = normalizeCtaCompare(cleanCta);
+  if (!normCta) return String(copy || '');
+  const lines = String(copy || '').split(/\n{2,}/);
+  let seenCta = false;
+  const deduped = [];
+  for (const block of lines) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    if (normalizeCtaCompare(trimmed) === normCta) {
+      if (seenCta) continue;
+      seenCta = true;
+    }
+    deduped.push(block.trimEnd());
+  }
+  let out = deduped.join('\n\n').trim();
+  // Also collapse immediate inline duplicate like "Explore now! Explore now!"
+  const escaped = escapeRegExp(cleanCta.replace(/[.!?]+$/g, ''));
+  if (escaped.length >= 3) {
+    const dupRe = new RegExp(`(${escaped}[.!?]?)\\s+\\1`, 'gi');
+    out = out.replace(dupRe, '$1');
+  }
+  return out;
+}
+
 export function normalizeTextDashesAgainstTargets(text, targets = []) {
   let out = String(text || '');
   for (const target of targets) {
@@ -170,19 +204,27 @@ function reconcilePlatformVariants({
     if (activeCta) {
       const prevCtaStr = String(previousCta || '').trim();
       const variantCtaStr = String(found?.cta || '').trim();
-      if (prevCtaStr && prevCtaStr !== activeCta && copy.includes(prevCtaStr)) {
+      const normActiveCta = normalizeCtaCompare(activeCta);
+      const copyHasCta = (txt) => {
+        if (!normActiveCta) return false;
+        const normTxt = normalizeCtaCompare(txt);
+        return normTxt.includes(normActiveCta);
+      };
+      if (prevCtaStr && normalizeCtaCompare(prevCtaStr) !== normActiveCta && copy.includes(prevCtaStr)) {
         copy = copy.split(prevCtaStr).join(activeCta);
-      } else if (variantCtaStr && variantCtaStr !== activeCta && copy.includes(variantCtaStr)) {
+      } else if (variantCtaStr && normalizeCtaCompare(variantCtaStr) !== normActiveCta && copy.includes(variantCtaStr)) {
         copy = copy.split(variantCtaStr).join(activeCta);
       } else if (
         ctaOverride !== null &&
         ctaOverride !== undefined &&
         String(ctaOverride).trim() &&
-        !copy.includes(activeCta) &&
+        !copyHasCta(copy) &&
         copy.length + activeCta.length + 2 <= maxLen
       ) {
         copy = `${copy.trimEnd()}\n\n${activeCta}`;
       }
+      // Z93: Never emit duplicate CTA blocks or back-to-back repeated CTAs
+      copy = dedupeCtaInCopy(copy, activeCta);
     }
 
     // On explicit "Regenerate Variants", compare AFTER CTA injection so regenerated copy never matches prev copy byte-for-byte
@@ -335,7 +377,7 @@ STRICT RULES:
 ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rewrite EACH platformVariant with a noticeably fresh opening hook, structure, and call to action so the body copy reads clearly different from previousVariants while keeping EVERY coreCopyDraft phrase, marker, and verbatim key message intact.\n' : ''}- Whenever verbatimKeyMessages are supplied (from confirmed Brand Brain Key Messages or attached docs), quote the exact Key Message string CHARACTER-FOR-CHARACTER (keep exact ASCII hyphens '-', colons, and punctuation; NEVER replace '-' with en-dash '–' or paraphrase it).
 - If attachedAssets (and attached image pixels) are provided, directly weave their real visual details and scene context (from the attached image pixels and visualDescription) into coreCopy, creativeBrief, and platformVariants (do NOT just say generic "Include the attached image").
 - Respect character limits: X <= 280 chars, LinkedIn <= 3000 chars, Instagram <= 2200 chars.
-- Never fabricate statistics, guarantees, or unapproved product claims.
+- Never fabricate statistics, guarantees, customer testimonials, UGC quotes, reviews, case studies, or unapproved product claims. Only reference facts/claims present in confirmedBrainFacts, approvedClaims, brand description/positioning, or attachedDocuments; clearly frame anything illustrative as an assumption or suggestion.
 - Return JSON with keys: topicTitle, coreCopy, cta, hashtags (string[] — derive hashtags strictly from the brand name, topic keywords, confirmedBrainFacts, or attachedDocuments; NEVER invent unrelated date tags like #Dec19Launch or generic unrelated buzzwords), creativeBrief, rationale, platformVariants ([{ platform, copy, cta, hashtags, formatTip }]).`;
 
   const userPrompt = JSON.stringify({
@@ -422,7 +464,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
             platform: p,
             copy:
               coreCopyDraft ||
-              `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway for our audience:\n• Built around real results\n• ${cta}`,
+              `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway:\n• Grounded in confirmed ${brand.name} brand messaging\n• ${cta}`,
             cta,
             hashtags: groundedFallbackTags,
             formatTip: p === 'LINKEDIN' ? 'Lead with a 2-line hook before the fold.' : 'Use clear visual + concise link CTA.',
@@ -585,7 +627,7 @@ export async function createContentRecord({
       brand,
     });
 
-  const item = await prisma.$transaction(async (tx) => {
+  const createdId = await prisma.$transaction(async (tx) => {
     const created = await tx.contentItem.create({
       data: {
         tenantId,
@@ -611,6 +653,7 @@ export async function createContentRecord({
         idempotencyKey: resolvedIdemKey,
         createdById: userId,
       },
+      select: { id: true },
     });
 
     await tx.contentVersion.create({
@@ -638,17 +681,20 @@ export async function createContentRecord({
       });
     }
 
-    return tx.contentItem.findUnique({
-      where: { id: created.id },
-      include: {
-        versions: { orderBy: { version: 'desc' } },
-        assets: true,
-        campaign: { select: { id: true, name: true } },
-        contentPlan: { select: { id: true, title: true } },
-        slot: true,
-        postRecords: { orderBy: { postedAt: 'desc' } },
-      },
-    });
+    return created.id;
+  });
+
+  // Z90: Keep heavy nested includes OUTSIDE $transaction so remote DB writes finish fast without P2028 timeouts
+  const item = await prisma.contentItem.findUnique({
+    where: { id: createdId },
+    include: {
+      versions: { orderBy: { version: 'desc' } },
+      assets: true,
+      campaign: { select: { id: true, name: true } },
+      contentPlan: { select: { id: true, title: true } },
+      slot: true,
+      postRecords: { orderBy: { postedAt: 'desc' } },
+    },
   });
 
   let autonomyResult = { autoApproved: false };
@@ -723,6 +769,7 @@ export async function updateContentRecord({
   contentId,
   updates = {},
   versionPayload = {},
+  forceNewVersion = false,
   userId,
   expectedVersion = null,
   correlationId = null,
@@ -737,8 +784,13 @@ export async function updateContentRecord({
   }
 
   const latest = item.versions[0];
-  const needsNewVersion = !['IDEA', 'DRAFT', 'CHANGES_REQUESTED'].includes(item.status);
-  const targetVersion = needsNewVersion ? item.currentVersion + 1 : item.currentVersion;
+  const maxVer = Math.max(
+    item.currentVersion || 0,
+    ...(item.versions || []).map((v) => v.version || 0)
+  );
+  // Z91: forceNewVersion guarantees Regenerate Variants always increments monotonically (maxVer + 1), never overwriting in place
+  const needsNewVersion = forceNewVersion || !['IDEA', 'DRAFT', 'CHANGES_REQUESTED'].includes(item.status);
+  const targetVersion = needsNewVersion ? maxVer + 1 : item.currentVersion;
 
   const coreCopy = versionPayload.coreCopy ?? latest?.coreCopy ?? '';
   const cta = versionPayload.cta !== undefined ? versionPayload.cta : latest?.cta ?? null;

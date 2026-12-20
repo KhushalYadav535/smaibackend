@@ -333,31 +333,46 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
     correlationId: req.correlationId,
   });
 
+  let visualCardError = null;
   if (input.generateVisualCard) {
-    await generateBrandVisualCardAsset({
-      tenantId: req.auth.tenantId,
-      businessId: brand.businessId,
-      brandId: brand.id,
-      contentItemId: item.id,
-      headline: input.topic,
-      subtext: versionPayload.cta || brand.positioning || '',
-      userId: req.auth.userId,
-      correlationId: req.correlationId,
-    });
+    try {
+      await generateBrandVisualCardAsset({
+        tenantId: req.auth.tenantId,
+        businessId: brand.businessId,
+        brandId: brand.id,
+        contentItemId: item.id,
+        headline: input.topic,
+        subtext: versionPayload.cta || brand.positioning || '',
+        userId: req.auth.userId,
+        correlationId: req.correlationId,
+      });
+    } catch (err) {
+      // Z90: Do not crash a committed ContentItem creation with 500 if visual-card generation fails/times out
+      visualCardError = err?.message || 'Visual concept card generation failed.';
+      console.error('generateBrandVisualCardAsset failed after content create:', visualCardError);
+    }
   }
 
-  const fresh = await prisma.contentItem.findUnique({
-    where: { id: item.id },
-    include: {
-      versions: { orderBy: { version: 'desc' } },
-      assets: { include: { variants: true } },
-      campaign: { select: { id: true, name: true } },
-    },
-  });
+  let fresh = null;
+  try {
+    fresh = await prisma.contentItem.findUnique({
+      where: { id: item.id },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        assets: { include: { variants: true } },
+        campaign: { select: { id: true, name: true } },
+      },
+    });
+  } catch (err) {
+    console.error('Content post-create refresh failed:', err?.message);
+    fresh = item;
+  }
 
+  const safeAssets = Array.isArray(fresh?.assets) ? fresh.assets.map(serializeAsset) : [];
   res.status(201).json({
-    contentItem: { ...fresh, assets: fresh.assets.map(serializeAsset) },
+    contentItem: { ...(fresh || item), assets: safeAssets },
     autonomy: item._autonomy || { autoApproved: false },
+    ...(visualCardError ? { visualCardError } : {}),
   });
 });
 
@@ -468,6 +483,7 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
       ...generated,
       coreCopy: existingCoreCopy,
     },
+    forceNewVersion: true, // Z91: Regenerate Variants always creates a new version, never overwrites in place
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });

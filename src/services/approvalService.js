@@ -161,7 +161,7 @@ export async function decideApproval({
     throw new ValidationError('Comments are required when rejecting or requesting changes.');
   }
 
-  const { nextApproval, dispatched } = await prisma.$transaction(async (tx) => {
+  const { nextApproval, dispatched, supersededApprovalIds } = await prisma.$transaction(async (tx) => {
     const claimed = await tx.approval.updateMany({
       where: { id: approval.id, tenantId, status: 'PENDING' },
       data: { status: decision },
@@ -184,6 +184,29 @@ export async function decideApproval({
       where: { id: approval.id },
       include: { decisions: true },
     });
+
+    // Z93: When a newer version is APPROVED, supersede any stale PENDING approvals for older versions of the same object
+    let supersededApprovalIds = [];
+    if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN', 'CONTENT_PLAN', 'CONTENT'].includes(approval.objectType)) {
+      const stale = await tx.approval.findMany({
+        where: {
+          tenantId,
+          objectType: approval.objectType,
+          objectId: approval.objectId,
+          id: { not: approval.id },
+          status: 'PENDING',
+          objectVersion: { lt: approval.objectVersion },
+        },
+        select: { id: true },
+      });
+      supersededApprovalIds = stale.map((s) => s.id);
+      if (supersededApprovalIds.length > 0) {
+        await tx.approval.updateMany({
+          where: { id: { in: supersededApprovalIds }, tenantId },
+          data: { status: 'WITHDRAWN', policy: `SUPERSEDED_BY_V${approval.objectVersion}` },
+        });
+      }
+    }
 
     let sourceObjectForNextStage = null;
 
@@ -404,7 +427,7 @@ export async function decideApproval({
       });
     }
 
-    return { nextApproval, dispatched };
+    return { nextApproval, dispatched, supersededApprovalIds };
   });
 
   const updatedApproval = nextApproval;
@@ -422,7 +445,7 @@ export async function decideApproval({
     resolveApprovalNotifications({
       tenantId,
       brandId: approval.brandId,
-      approvalIds: [approval.id],
+      approvalIds: [approval.id, ...(supersededApprovalIds || [])],
       title: approval.title,
     }),
     recordAudit({

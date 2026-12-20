@@ -54,6 +54,29 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
     .parse(req.body);
 
   if (input.generateWithAi) {
+    // Z88: Validate strategy objective/title/summary synchronously BEFORE starting any agent workflow
+    const objStr = String(input.objective || '').trim();
+    if (objStr) {
+      const objCheck = detectGibberish(objStr);
+      if (objCheck.isGibberish) {
+        throw new ValidationError(`Strategy objective failed quality check: ${objCheck.reason}`, [objCheck.reason]);
+      }
+      if (/\b(?:guaranteed\s+(?:cure|results|returns?)|100%\s+miracle|miracle\s+cure)\b/i.test(objStr)) {
+        throw new ValidationError('Strategy objective contains unsupported/prohibited guarantee or miracle claims.');
+      }
+    }
+    if (input.title) {
+      const titleCheck = detectGibberish(String(input.title).trim());
+      if (titleCheck.isGibberish) {
+        throw new ValidationError(`Strategy title failed quality check: ${titleCheck.reason}`, [titleCheck.reason]);
+      }
+    }
+    if (input.executiveSummary) {
+      const sumCheck = detectGibberish(stripInternalMarkup(String(input.executiveSummary)));
+      if (sumCheck.isGibberish) {
+        throw new ValidationError(`Strategy summary failed quality check: ${sumCheck.reason}`, [sumCheck.reason]);
+      }
+    }
     const ctx = await getBrandContextPackage({
       tenantId: req.auth.tenantId,
       businessId: brand.businessId,

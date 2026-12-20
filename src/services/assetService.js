@@ -322,12 +322,15 @@ export async function saveUploadedCreativeAsset({
           checksum: existingAsset.checksum,
           source: existingAsset.source,
           rightsNotes: existingAsset.rightsNotes,
-          aiMetadata: existingAsset.aiMetadata,
+          aiMetadata: { ...(existingAsset.aiMetadata || {}), linkedFromAssetId: existingAsset.id },
           uploadedById: userId,
         },
         include: { variants: true },
       });
-      return serializeAsset(linkedCopy);
+      // Z76: Flag cross-post reuse as deduplicated so UI shows explicit dedupe/reuse feedback
+      const out = serializeAsset(linkedCopy);
+      Object.defineProperty(out, '_deduplicated', { value: true, enumerable: false });
+      return out;
     }
 
     const patchData = {};
@@ -1046,6 +1049,10 @@ export async function readAssetFile({ assetId, tenantId }) {
       await fs.mkdir(path.dirname(fullPath), { recursive: true }).catch(() => {});
       await fs.writeFile(fullPath, buffer).catch(() => {});
       return { asset, buffer };
+    }
+    // Z93: Return honest 404 on ephemeral storage loss for raster assets instead of crashing 500
+    if (err?.code === 'ENOENT') {
+      throw new NotFoundError('Asset file is no longer available on ephemeral storage — regenerate or re-upload the image.');
     }
     throw err;
   }

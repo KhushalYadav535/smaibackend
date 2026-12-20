@@ -87,6 +87,22 @@ export async function setBrandAutonomyLevel({
         triggeredById: userId,
       },
     });
+    // Z80: Emit visible notification on manual autonomy promotion/demotion too
+    const manualDir =
+      LADDER.indexOf(autonomyLevel) < LADDER.indexOf(brand.autonomyLevel) ? 'demoted' : 'promoted';
+    await createNotification({
+      tenantId,
+      businessId: brand.businessId,
+      brandId: brand.id,
+      type: 'PROACTIVE_REMINDER',
+      title: `Autonomy manually ${manualDir}: ${brand.name}`,
+      message: `${brand.autonomyLevel} → ${autonomyLevel}${updated.autonomyOverride ? ' (pinned)' : ''}. ${reason}`,
+      linkPath: '/automation',
+      dedupeKey: `autonomy_manual::${brand.id}::${autonomyLevel}::${new Date().toISOString().slice(0, 16)}`,
+      metadata: { fromLevel: brand.autonomyLevel, toLevel: autonomyLevel, action: 'MANUAL_OVERRIDE', pinned: updated.autonomyOverride },
+    }).catch((err) => {
+      console.error('Failed to emit manual autonomy notification:', err?.message);
+    });
   }
 
   await recordAudit({
@@ -265,7 +281,9 @@ export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDay
       linkPath: '/automation',
       dedupeKey: `autonomy_change::${brand.id}::${action}::${toLevel}::${new Date().toISOString().slice(0, 10)}`,
       metadata: { fromLevel: brand.autonomyLevel, toLevel, action },
-    }).catch(() => {});
+    }).catch((err) => {
+      console.error('Failed to emit auto autonomy notification:', err?.message);
+    });
     await recordAudit({
       tenantId,
       businessId: brand.businessId,
@@ -396,6 +414,17 @@ export async function maybeAutoApproveContentAtAutonomy({
   await prisma.$transaction([
     prisma.contentItem.update({ where: { id: item.id }, data: { status: 'APPROVED' } }),
     prisma.contentVersion.update({ where: { id: ver.id }, data: { status: 'APPROVED', qualityGateStatus: 'PASSED' } }),
+    // Z93: Withdraw/supersede any stale PENDING approvals for older versions of this content item
+    prisma.approval.updateMany({
+      where: {
+        tenantId,
+        objectType: 'CONTENT',
+        objectId: item.id,
+        status: 'PENDING',
+        objectVersion: { lt: ver.version },
+      },
+      data: { status: 'WITHDRAWN', policy: `SUPERSEDED_BY_V${ver.version}` },
+    }),
     ...(approvalId
       ? [
           prisma.approval.updateMany({

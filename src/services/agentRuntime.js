@@ -338,7 +338,7 @@ Develop a research-backed, actionable marketing strategy for "${brand.name}" gro
 Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
-Do not invent guaranteed ROI numbers or unverified company claims.
+Do not invent guaranteed ROI numbers, customer testimonials, UGC quotes, fake reviews, survey statistics, case studies, or unverified company claims. Every factual claim or proof point must trace directly to confirmed Brand Brain facts, approvedClaims, attachedDocuments, or cited researchFindings; if no formal proof exists yet, state clearly that it is an assumption or planned proof-gathering action rather than an existing fact.
 Return a JSON object matching EXACTLY these camelCase keys:
 {
   "title": string (40-100 chars, specific, complete words),
@@ -422,18 +422,24 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         positioning: brand.positioning || `${brand.name} delivers clear, verified value for its target audience.`,
         valueProposition: brand.description || `Practical, transparent solutions tailored for ${brand.name}'s core buyers.`,
         messagingPillars: [
-          { pillar: 'Proof & Outcomes', proofPoint: (brand.approvedClaims || ['Verified customer outcomes'])[0] || 'Confirmed product benefits' },
-          { pillar: 'Audience Education', proofPoint: 'Actionable insights addressing day-to-day pain points' },
+          {
+            pillar: 'Confirmed Value & Positioning',
+            proofPoint:
+              (brand.approvedClaims || [])[0] ||
+              confirmedFacts[0]?.value ||
+              'Assumption: collect and confirm formal proof points before external campaign claims.',
+          },
+          { pillar: 'Audience Education', proofPoint: 'Actionable insights addressing day-to-day pain points grounded in Brand Brain.' },
         ],
         channelRecommendations: (brand.preferredChannels?.length ? brand.preferredChannels : ['LINKEDIN', 'INSTAGRAM']).map((ch) => ({
           channel: ch,
           role: 'Primary organic & demand-capture channel',
           rationale: `Matches ${brand.name}'s confirmed audience profile and content format strengths.${attachedAssetLabels.length ? ` Feature attached visual(s): ${attachedAssetLabels.join(', ')}.` : ''}`,
         })),
-        contentPillars: ['Educational Deep-Dives', 'Customer Proof & Use Cases', 'Product & Offer Spotlights'],
+        contentPillars: ['Educational Deep-Dives', 'Product Walkthroughs & Use Cases', 'Product & Offer Spotlights'],
         campaignOpportunities: [
           'Flagship Launch & Lead Magnet Sprint (4 weeks)',
-          'Customer Proof Spotlight Series',
+          'Educational Problem-Solution Series',
           ...(attachedAssetLabels.length ? [`Visual Spotlight featuring ${attachedAssetLabels.join(', ')}`] : []),
         ],
         measurementFramework: [

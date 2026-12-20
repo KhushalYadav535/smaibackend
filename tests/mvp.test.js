@@ -7375,3 +7375,291 @@ test('43. Run 23 QA fixes (TEST24): Z80 manual demotion auto-pins & 24h cooldown
   const digAfter = await api(`/brands/${brandId}/daily-digest`, { token });
   assert.equal(digAfter.data.digests[0].stats.pendingProposals, 0, 'Z86: Digest pendingProposals must sync to 0 immediately after dismiss');
 });
+
+test('44. Run 24 QA fixes (TEST25): Z90 slot draft / manual 3-variant / AI create, Z88 strategy junk objective sync block, Z91 Regenerate Variants creates monotonic new versions, Z93 stale v1 approval superseded & duplicate CTA deduped, Z80 manual autonomy notification emitted, Z85 unverified testimonial flagged, Z76 cross-post PNG dedupe flag', async () => {
+  const uniq = Date.now() + 4444;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run24 Owner',
+      email: `run24_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run24 Tenant ${uniq}`,
+      businessName: 'Run24 Biz',
+      brandName: 'TEST25 Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Z88: Strategy junk objective "asdf qwer zxcv" blocks synchronously with 0 workflows
+  const stratWfBefore = await prisma.workflow.count({ where: { tenantId, brandId } });
+  const junkStrat = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: { generateWithAi: true, objective: 'asdf qwer zxcv' },
+  });
+  assert.equal(junkStrat.status, 400, 'Z88: Junk strategy objective must return 400 synchronously');
+  const stratWfAfter = await prisma.workflow.count({ where: { tenantId, brandId } });
+  assert.equal(stratWfAfter, stratWfBefore, 'Z88: Zero workflows may start for junk strategy objective');
+
+  // Z90 (1/3): Manual 3-variant post create
+  const manualRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'TEST25 Manual Three Variant Post',
+      objective: 'Introduce reusable steel bottles to busy workplace teams',
+      coreCopy: 'Durable insulated steel bottles built for busy office teams every single day.',
+      cta: 'Explore bottles',
+      hashtags: ['#TEST25', '#Refill'],
+      contentType: 'SINGLE_IMAGE',
+      platforms: ['LINKEDIN', 'INSTAGRAM', 'FACEBOOK'],
+      generateWithAi: false,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(manualRes.status, 201, `Z90 manual create failed: ${JSON.stringify(manualRes.data)}`);
+  assert.equal(manualRes.data.contentItem.versions[0].platformVariants.length, 3);
+  const manualItemId = manualRes.data.contentItem.id;
+
+  // Z90 (2/3): Slot Draft Post create linked to ContentPlan + ContentPlanSlot
+  const plan = await prisma.contentPlan.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z90 Test Plan',
+      rationale: 'Verify slot draft path',
+      status: 'APPROVED',
+      version: 1,
+      calendarItems: [{ dayLabel: 'Week 1', platform: 'LINKEDIN', pillar: 'Education', topic: 'Refill economics for teams', contentType: 'TEXT_POST' }],
+    },
+  });
+  const slot = await prisma.contentPlanSlot.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      contentPlanId: plan.id,
+      slotIndex: 1,
+      dayLabel: 'Week 1',
+      platform: 'LINKEDIN',
+      contentType: 'TEXT_POST',
+      pillar: 'Education',
+      topic: 'Refill economics for teams',
+      status: 'PLANNED',
+    },
+  });
+  const slotRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: slot.topic,
+      objective: 'Execute Education slot for Week 1',
+      coreCopy: 'Refill stations help workplace teams cut single-use packaging waste every week.',
+      cta: 'Request details',
+      contentType: 'TEXT_POST',
+      contentPlanId: plan.id,
+      slotId: slot.id,
+      platforms: ['LINKEDIN'],
+      generateWithAi: false,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(slotRes.status, 201, `Z90 slot draft failed: ${JSON.stringify(slotRes.data)}`);
+  assert.equal(slotRes.data.contentItem.slotId, slot.id);
+
+  // Z90 (3/3): AI post create
+  const aiRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'TEST25 AI Created Post',
+      objective: 'Highlight practical refill habits for growing office teams',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      contentType: 'SINGLE_IMAGE',
+      generateWithAi: true,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(aiRes.status, 201, `Z90 AI create failed: ${JSON.stringify(aiRes.data)}`);
+  assert.equal(aiRes.data.contentItem.versions[0].platformVariants.length, 2);
+
+  // Z91: Regenerate Variants creates monotonic new versions (v1 -> v2 -> v3) even while DRAFT
+  const regen1 = await api(`/content/${manualItemId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: {
+      coreCopy: 'Durable insulated steel bottles built for busy office teams every single day.',
+      cta: 'Explore bottles',
+    },
+  });
+  assert.equal(regen1.status, 200);
+  assert.equal(regen1.data.contentItem.currentVersion, 2, 'Z91: First Regenerate Variants must create v2');
+
+  const regen2 = await api(`/content/${manualItemId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: {
+      coreCopy: 'Durable insulated steel bottles built for busy office teams every single day.',
+      cta: 'Explore bottles',
+    },
+  });
+  assert.equal(regen2.status, 200);
+  assert.equal(regen2.data.contentItem.currentVersion, 3, 'Z91: Second Regenerate Variants must create v3, never overwrite back to v2');
+
+  // Z93 (duplicate CTA): variants must contain CTA at most once as a standalone block
+  for (const pv of regen2.data.contentItem.versions[0].platformVariants) {
+    const matches = String(pv.copy || '').match(/explore bottles/gi) || [];
+    assert.ok(matches.length <= 1, `Z93: Duplicate CTA detected in ${pv.platform}: ${pv.copy}`);
+  }
+
+  // Z93 (stale v1 approval): PENDING v1 approval is SUPERSEDED when v2 is APPROVED
+  const staleItem = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId,
+    topic: 'Z93 Stale Approval Check',
+    objective: 'Ensure v1 approval is superseded on v2 approve',
+    platforms: ['LINKEDIN'],
+    userId,
+    versionPayload: {
+      coreCopy: 'Initial version copy for stale approval verification test case.',
+      cta: 'Learn more',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Initial version copy for stale approval verification test case.' }],
+    },
+  });
+  const v1App = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CONTENT',
+      objectId: staleItem.id,
+      objectVersion: 1,
+      title: 'Content: Z93 v1',
+      summary: 'Old v1 approval',
+      status: 'PENDING',
+      requestedById: userId,
+    },
+  });
+  await prisma.contentVersion.create({
+    data: {
+      tenantId,
+      contentItemId: staleItem.id,
+      version: 2,
+      coreCopy: 'Updated version two copy ready for final human review and export.',
+      cta: 'Get started',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Updated version two copy ready for final human review and export.' }],
+      qualityGateStatus: 'PASSED',
+      status: 'IN_REVIEW',
+      createdById: userId,
+    },
+  });
+  await prisma.contentItem.update({
+    where: { id: staleItem.id },
+    data: { currentVersion: 2, status: 'IN_REVIEW' },
+  });
+  const v2App = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CONTENT',
+      objectId: staleItem.id,
+      objectVersion: 2,
+      title: 'Content: Z93 v2',
+      summary: 'New v2 approval',
+      status: 'PENDING',
+      requestedById: userId,
+    },
+  });
+  const { decideApproval } = await import('../src/services/approvalService.js');
+  await decideApproval({
+    tenantId,
+    approvalId: v2App.id,
+    decision: 'APPROVED',
+    comments: 'Approve v2',
+    userId,
+    userRole: 'OWNER',
+  });
+  const v1After = await prisma.approval.findUnique({ where: { id: v1App.id } });
+  assert.equal(v1After.status, 'WITHDRAWN', 'Z93: Stale v1 PENDING approval must be WITHDRAWN (superseded) when v2 is APPROVED');
+  assert.equal(v1After.policy, 'SUPERSEDED_BY_V2');
+
+  // Z80 notification: manual level change emits visible PROACTIVE_REMINDER notification
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L2_AUTO_APPROVE', reason: 'Manual test promotion' },
+  });
+  const autoNotifs = await prisma.notification.findMany({
+    where: { tenantId, brandId, type: 'PROACTIVE_REMINDER' },
+  });
+  assert.ok(
+    autoNotifs.some((n) => /autonomy manually promoted/i.test(n.title)),
+    'Z80: Manual autonomy change must emit PROACTIVE_REMINDER notification'
+  );
+
+  // Z85 grounding: unverified testimonial phrasing triggers QA warning
+  const testimonialQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z85_test_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Proof Check',
+      coreCopy: 'Trusted by thousands of happy customers switching to reusable office bottles every day.',
+      cta: 'Learn more',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Trusted by thousands of happy customers switching to reusable office bottles every day.' }],
+    },
+  });
+  assert.ok(
+    testimonialQa.warnings.some((w) => /testimonial|social-proof/i.test(w)),
+    'Z85: Unverified testimonial wording must trigger a grounding warning'
+  );
+
+  // Z76: Cross-post duplicate PNG upload marks deduplicated=true and sets linkedFromAssetId
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const fd1 = new FormData();
+  fd1.append('brandId', brandId);
+  fd1.append('contentItemId', manualItemId);
+  fd1.append('runAiAnalysis', 'false');
+  fd1.append('file', new Blob([pngBytes], { type: 'image/png' }), 'z76-test.png');
+  const up1 = await fetch(`${baseUrl}/assets/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: fd1,
+  });
+  assert.equal(up1.status, 201);
+  const up1Body = await up1.json();
+
+  const fd2 = new FormData();
+  fd2.append('brandId', brandId);
+  fd2.append('contentItemId', slotRes.data.contentItem.id);
+  fd2.append('runAiAnalysis', 'false');
+  fd2.append('file', new Blob([pngBytes], { type: 'image/png' }), 'z76-test.png');
+  const up2 = await fetch(`${baseUrl}/assets/upload`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: fd2,
+  });
+  assert.equal(up2.status, 200, 'Z76: Re-uploading identical PNG to a second post must return 200 deduplicated');
+  const up2Body = await up2.json();
+  assert.equal(up2Body.deduplicated, true);
+  assert.equal(up2Body.asset.aiMetadata?.linkedFromAssetId, up1Body.asset.id);
+});
