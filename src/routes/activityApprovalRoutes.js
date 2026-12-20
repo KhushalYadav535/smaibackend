@@ -375,15 +375,28 @@ router.post('/notifications/read-all', async (req, res) => {
 });
 
 router.get('/audit-logs', async (req, res) => {
-  const { brandId, scope } = req.query;
-  let whereClause = { tenantId: req.auth.tenantId };
+  const { brandId, scope, limit } = req.query;
+  const isTenantScope = scope === 'tenant' || !brandId;
+  const isWorkspaceAdmin = ['OWNER', 'ADMIN'].includes(req.auth.role);
+  const parsedLimit = Number.parseInt(String(limit ?? ''), 10);
+  const defaultLimit = 200;
+  const effectiveLimit =
+    Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : defaultLimit;
 
-  if (scope === 'tenant' || !brandId) {
-    if (!['OWNER', 'ADMIN'].includes(req.auth.role)) {
+  let whereClause = { tenantId: req.auth.tenantId };
+  let activeBrandId = null;
+
+  if (isTenantScope) {
+    if (!isWorkspaceAdmin) {
       throw new ForbiddenError('Only Workspace Owners or Admins can view full tenant-wide audit logs.');
+    }
+    if (brandId) {
+      const brand = await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+      activeBrandId = brand.id;
     }
   } else {
     const brand = await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+    activeBrandId = brand.id;
     // Z106: Strictly filter to the active brand's own audit records so other brands' or workspace-wide historical events never leak
     whereClause = {
       tenantId: req.auth.tenantId,
@@ -391,12 +404,32 @@ router.get('/audit-logs', async (req, res) => {
     };
   }
 
-  const logs = await prisma.auditLog.findMany({
-    where: whereClause,
-    orderBy: { createdAt: 'desc' },
-    take: scope === 'tenant' || !brandId ? 200 : 100,
+  const [logs, totalInScope, activeBrandCount, workspaceCount] = await Promise.all([
+    prisma.auditLog.findMany({
+      where: whereClause,
+      orderBy: { createdAt: 'desc' },
+      take: effectiveLimit,
+    }),
+    prisma.auditLog.count({ where: whereClause }),
+    activeBrandId
+      ? prisma.auditLog.count({ where: { tenantId: req.auth.tenantId, brandId: activeBrandId } })
+      : Promise.resolve(null),
+    isWorkspaceAdmin
+      ? prisma.auditLog.count({ where: { tenantId: req.auth.tenantId } })
+      : Promise.resolve(null),
+  ]);
+
+  res.json({
+    auditLogs: logs,
+    meta: {
+      scope: isTenantScope ? 'tenant' : 'brand',
+      limit: effectiveLimit,
+      returnedCount: logs.length,
+      totalInScope,
+      activeBrandCount,
+      workspaceCount,
+    },
   });
-  res.json({ auditLogs: logs });
 });
 
 router.get('/tenant/scheduler/runs', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER', 'VIEWER'), async (req, res) => {

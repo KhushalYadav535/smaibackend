@@ -8107,3 +8107,91 @@ test('46. Run 26 QA fixes (TEST27): Z101 content v2 regen withdraws v1 approval,
   assert.ok(!actionsA.includes('Z106_BRAND_B_ONLY'), 'Z106: Must not include Brand B audit events');
   assert.ok(!actionsA.includes('Z106_WORKSPACE_NULL'), 'Z106: Must not include workspace-wide null-brand events in Active Brand scope');
 });
+
+test('47. Run 27 QA fixes (TEST28): Z104 response draft confidence downgrades from HIGH on refill-station/shipping/discount inquiry, Z106 audit meta counts & limit parameterization preserve strict active-brand filter', async () => {
+  const uniq = `r27_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run27 ${uniq}`,
+      businessName: `Run27 Biz ${uniq}`,
+      brandName: `Run27 Brand A ${uniq}`,
+      name: 'Run27 Owner',
+      email: `r27_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandA = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: {
+      name: `Run27 Brand B ${uniq}`,
+      description: 'Second brand for Z106 audit scope counts.',
+    },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandB = brandBRes.data.brand.id;
+
+  // Z104: Refill-station / shipping / discount inquiry must NOT return HIGH confidence when specifics are ungrounded or uncertainty is noted
+  const interactionRes = await api(`/brands/${brandA}/interactions`, {
+    method: 'POST',
+    token,
+    body: {
+      platform: 'LINKEDIN',
+      interactionType: 'COMMENT',
+      authorName: 'Jordan',
+      messageText: 'Do you include a free refill station in our office area, free shipping, and a 20% bulk discount for 30 bottles?',
+      autoDraft: true,
+    },
+  });
+  assert.equal(interactionRes.status, 201);
+  const draft = interactionRes.data.interaction;
+  assert.ok(
+    draft.draftConfidence === 'MEDIUM' || draft.draftConfidence === 'LOW',
+    `Z104: Expected MEDIUM or LOW confidence on ungrounded refill-station/shipping/discount inquiry, got ${draft.draftConfidence}`
+  );
+  assert.ok(
+    String(draft.uncertaintyNotes || '').trim().length > 10 &&
+      !/^no\s+uncertainty/i.test(String(draft.uncertaintyNotes || '').trim()),
+    `Z104: Expected honest non-dismissive uncertaintyNotes, got "${draft.uncertaintyNotes}"`
+  );
+
+  // Z106: Audit scope counts + limit parameterization while preserving strict active-brand filter
+  await prisma.auditLog.createMany({
+    data: [
+      { tenantId, businessId, brandId: brandA, actorType: 'USER', action: 'Z106_R27_BRAND_A_1', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId, brandId: brandA, actorType: 'USER', action: 'Z106_R27_BRAND_A_2', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId, brandId: brandA, actorType: 'USER', action: 'Z106_R27_BRAND_A_3', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId, brandId: brandB, actorType: 'USER', action: 'Z106_R27_BRAND_B_1', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId: null, brandId: null, actorType: 'SYSTEM', action: 'Z106_R27_NULL_1', objectType: 'TENANT', outcome: 'SUCCESS' },
+    ],
+  });
+
+  const scopedLimit = await api(`/audit-logs?brandId=${brandA}&limit=2`, { token });
+  assert.equal(scopedLimit.status, 200);
+  assert.equal(scopedLimit.data.auditLogs.length, 2, 'Z106: limit=2 must cap returned rows to 2');
+  assert.equal(scopedLimit.data.meta.scope, 'brand');
+  assert.equal(scopedLimit.data.meta.limit, 2);
+  assert.equal(scopedLimit.data.meta.returnedCount, 2);
+  assert.ok(scopedLimit.data.meta.activeBrandCount >= 3);
+  assert.ok(scopedLimit.data.meta.workspaceCount > scopedLimit.data.meta.activeBrandCount, 'Z106: workspaceCount must exceed activeBrandCount');
+  assert.equal(scopedLimit.data.meta.totalInScope, scopedLimit.data.meta.activeBrandCount);
+  assert.ok(scopedLimit.data.auditLogs.every((l) => l.brandId === brandA), 'Z106: active brand scope must strictly contain only Brand A events');
+
+  const tenantCapped = await api(`/audit-logs?scope=tenant&brandId=${brandA}&limit=9999`, { token });
+  assert.equal(tenantCapped.status, 200);
+  assert.equal(tenantCapped.data.meta.scope, 'tenant');
+  assert.equal(tenantCapped.data.meta.limit, 500, 'Z106: limit must clamp cleanly to 500');
+  assert.equal(tenantCapped.data.meta.totalInScope, tenantCapped.data.meta.workspaceCount);
+  const tenantActions = tenantCapped.data.auditLogs.map((l) => l.action);
+  assert.ok(tenantActions.includes('Z106_R27_BRAND_A_1'));
+  assert.ok(tenantActions.includes('Z106_R27_BRAND_B_1'));
+  assert.ok(tenantActions.includes('Z106_R27_NULL_1'));
+});

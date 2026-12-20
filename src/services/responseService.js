@@ -157,7 +157,21 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
       const isNegative = isUrgent || lower.includes('bad') || lower.includes('issue') || lower.includes('disappointed');
       const isPositive = lower.includes('love') || lower.includes('great') || lower.includes('awesome') || lower.includes('thanks');
       const sentiment = isUrgent ? 'URGENT' : isNegative ? 'NEGATIVE' : isPositive ? 'POSITIVE' : 'NEUTRAL';
-      const asksCostOrTeam = lower.includes('cost') || lower.includes('price') || lower.includes('team') || lower.includes('bulk') || /\b\d+\b/.test(lower);
+      const asksCostOrTeam =
+        lower.includes('cost') ||
+        lower.includes('price') ||
+        lower.includes('pricing') ||
+        lower.includes('team') ||
+        lower.includes('bulk') ||
+        lower.includes('discount') ||
+        lower.includes('refill station') ||
+        lower.includes('shipping') ||
+        lower.includes('delivery') ||
+        lower.includes('trial') ||
+        lower.includes('testing') ||
+        lower.includes('guarantee') ||
+        lower.includes('warranty') ||
+        /\b\d+\b/.test(lower);
       const qtyMatch = interaction.messageText.match(/\b(?:team|group|order)\s+of\s+(\d+)\b|\b(\d+)\s*(?:people|users|bottles|units|seats|members|team)\b/i);
       const requestedQty = qtyMatch ? (qtyMatch[1] || qtyMatch[2]) : null;
       const confirmedProductSnippet =
@@ -251,7 +265,7 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
     .toLowerCase();
 
   const UNGROUNDED_COMMITMENT_RE =
-    /\b(?:refill\s+station\s+(?:provided|installed|available|included)|in\s+your\s+(?:testing|office|local)\s+area|provided\s+in\s+your|on[- ]site\s+(?:setup|installation|refill|demo|trial)|free\s+(?:shipping|delivery|trial|setup|refill\s+station)|same[- ]day\s+delivery|money[- ]back\s+guarantee|guaranteed\s+refund|complimentary\s+(?:setup|shipping|station|trial|unit)|bulk\s+discount|discount\s+code\s+\w+|within\s+\d+\s+hours?\s+guaranteed)\b/i;
+    /\b(?:refill\s+stations?\s+(?:is|are|will\s+be|can\s+be)?\s*(?:provided|installed|available|included|offered|free)|in\s+your\s+(?:testing|office|local)\s+area|provided\s+in\s+your|on[- ]site\s+(?:setup|installation|refill|demo|trial)|free\s+(?:shipping|delivery|trial|setup|refill\s+station)|(?:express|international|free|waived|included)\s+shipping|same[- ]day\s+delivery|money[- ]back\s+guarantee|guaranteed\s+refund|complimentary\s+(?:setup|shipping|station|trial|unit)|(?:bulk|volume|tier(?:ed)?|custom|special|promo|partner|team)\s+discounts?|discount\s+code\s+\w+|\d+%\s*(?:off|discount)|within\s+\d+\s+hours?\s+guaranteed)\b/i;
 
   const ungroundedHits = [];
   const rawMatch = finalDraftReply.match(new RegExp(UNGROUNDED_COMMITMENT_RE.source, 'gi')) || [];
@@ -265,7 +279,26 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   const isDismissiveUncertainty =
     !resolvedUncertainty ||
     /^(?:none|n\/a|no\s+uncertainty(?:\s+noted)?|nothing\s+uncertain|no\s+gaps?)\.?$/i.test(resolvedUncertainty);
+  const hasMeaningfulUncertainty = !isDismissiveUncertainty;
 
+  const SPECIFIC_TOPICS = [
+    { label: 'refill station', re: /\brefill\s+stations?\b/i },
+    { label: 'shipping / delivery', re: /\b(?:shipping|delivery|freight)\b/i },
+    { label: 'discount / promo', re: /\b(?:discounts?|promo(?:\s+code)?|coupon)\b/i },
+    { label: 'pricing / bulk quotes', re: /\b(?:price|pricing|cost|bulk|volume\s+order|quote)\b/i },
+    { label: 'trial / testing area', re: /\b(?:trial|testing(?:\s+area)?)\b/i },
+    { label: 'refund / guarantee / warranty', re: /\b(?:refund|guarantee|warranty|sla)\b/i },
+  ];
+  const unverifiedTopics = SPECIFIC_TOPICS.filter(
+    (t) => t.re.test(interaction.messageText) && !t.re.test(groundedCorpus)
+  ).map((t) => t.label);
+  const msgAsksSpecifics =
+    unverifiedTopics.length > 0 ||
+    /\?|\b(?:price|pricing|cost|bulk|discount|team|delivery|shipping|refill\s+station|station|trial|testing|available|availability|area|region|location|sla|refund|guarantee|warranty|timeline|\d+)\b/i.test(
+      interaction.messageText
+    );
+
+  // Z104: HIGH confidence is reserved strictly for fully grounded replies with zero uncertainty noted.
   if (ungroundedHits.length > 0) {
     const uniqueHits = Array.from(new Set(ungroundedHits));
     for (const hit of uniqueHits) {
@@ -276,15 +309,16 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
     }
     resolvedConfidence = 'LOW';
     resolvedUncertainty = `Ungrounded detail(s) flagged and marked for team confirmation (${uniqueHits.join(', ')}) — not present in confirmed Brand Brain facts or uploaded documents.`;
-  } else if (isDismissiveUncertainty) {
-    const msgAsksSpecifics = /\?|\b(?:price|pricing|cost|bulk|discount|team|delivery|shipping|station|trial|testing|available|area|location|sla|refund|guarantee|\d+)\b/i.test(
-      interaction.messageText
-    );
-    if (msgAsksSpecifics) {
-      resolvedConfidence = resolvedConfidence === 'HIGH' ? 'MEDIUM' : resolvedConfidence;
-      resolvedUncertainty =
-        'Confirm exact availability, logistics, pricing, and regional/testing details against Brand Brain and published offers before sending.';
+  } else if (hasMeaningfulUncertainty) {
+    if (resolvedConfidence === 'HIGH') {
+      resolvedConfidence = 'MEDIUM';
     }
+  } else if (msgAsksSpecifics) {
+    resolvedConfidence = resolvedConfidence === 'HIGH' ? 'MEDIUM' : resolvedConfidence;
+    resolvedUncertainty =
+      unverifiedTopics.length > 0
+        ? `Confirm exact ${unverifiedTopics.join(', ')} details against Brand Brain and published offers before sending.`
+        : 'Confirm exact availability, logistics, pricing, and regional/testing details against Brand Brain and published offers before sending.';
   }
 
   // Z50: Keep classification (intent, topic, sentiment) stable across redrafts of the same interaction
