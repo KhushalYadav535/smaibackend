@@ -927,9 +927,9 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
     analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
   }
 
-  // Z53: Deterministic backstop when user explicitly asks only to confirm attachments / quote text / create nothing
+  // Z53 / Z102: Deterministic backstop when user explicitly asks only to confirm attachments / quote text / create nothing
   const asksReadOnlyConfirmNoCreate =
-    /\b(?:create\s+nothing|do\s+not\s+create|don'?t\s+create|no\s+new\s+(?:workflow|strategy|campaign|post|records?)|only\s+(?:confirm|quote|read|review|list|summarize)|just\s+(?:confirm|quote|read|review|list))\b/i.test(
+    /\b(?:create\s+nothing|do\s+not\s+create|don'?t\s+create|nothing\s+(?:should\s+be\s+)?created|no\s+(?:new\s+)?(?:workflow|workflows|strategy|campaign|post|records?)|only\s+(?:confirm|quote|read|review|list|summarize)|just\s+(?:confirm|quote|read|review|list)|confirm\s+(?:the\s+|both\s+)?(?:attach(?:ed|ments?)|files?|filenames?).{0,80}(?:quote|verbatim|nothing))\b/i.test(
       messageText
     );
   if (!regenerateReply && asksReadOnlyConfirmNoCreate) {
@@ -1163,6 +1163,18 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
         }
       }
     }
+  }
+
+  // Z102: Re-enforce read-only confirm/quote/create-nothing AFTER all routing backstops so PUBLISH_PREP or strategy rules never spawn workflows
+  if (!regenerateReply && asksReadOnlyConfirmNoCreate) {
+    analysis = {
+      ...analysis,
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { ...(analysis.extractedParams || {}), objective: messageText },
+    };
   }
 
   // Deterministic parameter backstop for explicit ad budgets/channels & plan durations

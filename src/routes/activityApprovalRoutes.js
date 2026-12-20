@@ -384,13 +384,10 @@ router.get('/audit-logs', async (req, res) => {
     }
   } else {
     const brand = await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+    // Z106: Strictly filter to the active brand's own audit records so other brands' or workspace-wide historical events never leak
     whereClause = {
       tenantId: req.auth.tenantId,
-      OR: [
-        { brandId: brand.id },
-        { businessId: brand.businessId, brandId: null },
-        { businessId: null, brandId: null },
-      ],
+      brandId: brand.id,
     };
   }
 

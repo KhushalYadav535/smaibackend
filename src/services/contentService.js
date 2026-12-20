@@ -4,7 +4,7 @@ import { generateStructured } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
-import { createApprovalRequest } from './approvalService.js';
+import { createApprovalRequest, resolveApprovalNotifications } from './approvalService.js';
 import { maybeAutoApproveContentAtAutonomy } from './autonomyService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
@@ -515,6 +515,27 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     finalCoreCopy = `${stripInternalMarkup(verbatimKeyMessages[0])}\n\n${finalCoreCopy}`;
   }
 
+  // Z103: Deterministically guarantee 3 distinct labeled options when contentType === 'CAPTION_VARIANTS'
+  // even if the live LLM returned a single paragraph without Option 1/2/3 labels.
+  if (contentType === 'CAPTION_VARIANTS' && !coreCopyDraft) {
+    const hasThreeOptions =
+      /option\s*1/i.test(finalCoreCopy) &&
+      /option\s*2/i.test(finalCoreCopy) &&
+      /option\s*3/i.test(finalCoreCopy);
+    if (!hasThreeOptions) {
+      const baseText = stripInternalMarkup(finalCoreCopy || brand.positioning || brand.description || topic).trim();
+      const firstSentence = baseText.split(/(?<=[.!?])\s+/)[0] || `${brand.name}: ${topic}`;
+      const valueLine =
+        brand.positioning || brand.description || `Practical ${topic} guidance grounded in confirmed ${brand.name} brand details.`;
+      const keyLine = verbatimKeyMessages[0] ? `${verbatimKeyMessages[0]} ` : '';
+      finalCoreCopy = [
+        `Option 1 — Hook: ${keyLine}${firstSentence}`.trim(),
+        `Option 2 — Value: ${valueLine}`,
+        `Option 3 — Direct: Clear look at ${topic} from ${brand.name}.`,
+      ].join('\n\n');
+    }
+  }
+
   const effectiveCoreHashtags =
     Array.isArray(coreHashtagsOverride) && coreHashtagsOverride.length > 0
       ? Array.from(new Set(coreHashtagsOverride.map((h) => String(h || '').trim()).filter(Boolean)))
@@ -526,7 +547,12 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     platforms: targetPlatforms,
     variants: (result.data.platformVariants || []).map((v) => ({
       ...v,
-      copy: stripInternalMarkup(v.copy),
+      copy:
+        contentType === 'CAPTION_VARIANTS' &&
+        !coreCopyDraft &&
+        !(/option\s*1/i.test(String(v.copy || '')) && /option\s*2/i.test(String(v.copy || '')) && /option\s*3/i.test(String(v.copy || '')))
+          ? stripInternalMarkup(finalCoreCopy)
+          : stripInternalMarkup(v.copy),
       cta: stripInternalMarkup(v.cta),
     })),
     coreCopyDraft: coreCopyDraft ? stripInternalMarkup(coreCopyDraft) : '',
@@ -907,6 +933,7 @@ export async function updateContentRecord({
     qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
   }
 
+  let withdrawnApprovalIds = [];
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
       await tx.contentVersion.create({
@@ -926,6 +953,24 @@ export async function updateContentRecord({
           createdById: userId,
         },
       });
+      // Z101: Withdraw stale PENDING CONTENT approvals for older versions when creating a newer version (matches Z99 campaign fix)
+      const staleApprovals = await tx.approval.findMany({
+        where: {
+          tenantId,
+          objectType: 'CONTENT',
+          objectId: item.id,
+          status: 'PENDING',
+          objectVersion: { lt: targetVersion },
+        },
+        select: { id: true },
+      });
+      withdrawnApprovalIds = staleApprovals.map((a) => a.id);
+      if (withdrawnApprovalIds.length > 0) {
+        await tx.approval.updateMany({
+          where: { id: { in: withdrawnApprovalIds }, tenantId },
+          data: { status: 'WITHDRAWN', policy: `SUPERSEDED_BY_V${targetVersion}` },
+        });
+      }
     } else if (latest) {
       await tx.contentVersion.update({
         where: { id: latest.id },
@@ -965,6 +1010,15 @@ export async function updateContentRecord({
       },
     });
   });
+
+  if (withdrawnApprovalIds.length > 0) {
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId: item.brandId,
+      approvalIds: withdrawnApprovalIds,
+      title: `Content: ${updated.topic}`,
+    }).catch(() => {});
+  }
 
   await recordAudit({
     tenantId,

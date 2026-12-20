@@ -232,6 +232,61 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   ];
   finalDraftReply = normalizeTextDashesAgainstTargets(finalDraftReply, verbatimDashTargets);
 
+  // Z104: Post-LLM grounding check — flag ungrounded logistics/commitment specifics & enforce honest uncertaintyNotes
+  const groundedCorpus = [
+    ctx.brand.name || '',
+    ctx.brand.description || '',
+    ctx.brand.positioning || '',
+    ...(Array.isArray(ctx.brand.approvedClaims) ? ctx.brand.approvedClaims : []),
+    ...(Array.isArray(ctx.brand.offersPricing) ? ctx.brand.offersPricing : []),
+    ...(Array.isArray(ctx.brand.keyMessages) ? ctx.brand.keyMessages : []),
+    ...ctx.confirmedFacts.map((f) => `${f.title || ''} ${f.value || ''}`),
+    ...knowledgeDocs.flatMap((d) => [
+      d.title || '',
+      d.extractedText || '',
+      ...(Array.isArray(d.proposedFacts) ? d.proposedFacts.map((f) => `${f.title || ''} ${f.value || ''}`) : []),
+    ]),
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const UNGROUNDED_COMMITMENT_RE =
+    /\b(?:refill\s+station\s+(?:provided|installed|available|included)|in\s+your\s+(?:testing|office|local)\s+area|provided\s+in\s+your|on[- ]site\s+(?:setup|installation|refill|demo|trial)|free\s+(?:shipping|delivery|trial|setup|refill\s+station)|same[- ]day\s+delivery|money[- ]back\s+guarantee|guaranteed\s+refund|complimentary\s+(?:setup|shipping|station|trial|unit)|bulk\s+discount|discount\s+code\s+\w+|within\s+\d+\s+hours?\s+guaranteed)\b/i;
+
+  const ungroundedHits = [];
+  const rawMatch = finalDraftReply.match(new RegExp(UNGROUNDED_COMMITMENT_RE.source, 'gi')) || [];
+  for (const hit of rawMatch) {
+    if (!groundedCorpus.includes(hit.toLowerCase())) {
+      ungroundedHits.push(hit);
+    }
+  }
+  let resolvedConfidence = result.data.confidence;
+  let resolvedUncertainty = String(result.data.uncertaintyNotes || '').trim();
+  const isDismissiveUncertainty =
+    !resolvedUncertainty ||
+    /^(?:none|n\/a|no\s+uncertainty(?:\s+noted)?|nothing\s+uncertain|no\s+gaps?)\.?$/i.test(resolvedUncertainty);
+
+  if (ungroundedHits.length > 0) {
+    const uniqueHits = Array.from(new Set(ungroundedHits));
+    for (const hit of uniqueHits) {
+      const rx = new RegExp(`([^.!?]*\\b${hit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[^.!?]*[.!?]?)`, 'gi');
+      finalDraftReply = finalDraftReply.replace(rx, (sent) =>
+        `${sent.trim()} [Needs team confirmation — not verified in Brand Brain]`
+      );
+    }
+    resolvedConfidence = 'LOW';
+    resolvedUncertainty = `Ungrounded detail(s) flagged and marked for team confirmation (${uniqueHits.join(', ')}) — not present in confirmed Brand Brain facts or uploaded documents.`;
+  } else if (isDismissiveUncertainty) {
+    const msgAsksSpecifics = /\?|\b(?:price|pricing|cost|bulk|discount|team|delivery|shipping|station|trial|testing|available|area|location|sla|refund|guarantee|\d+)\b/i.test(
+      interaction.messageText
+    );
+    if (msgAsksSpecifics) {
+      resolvedConfidence = resolvedConfidence === 'HIGH' ? 'MEDIUM' : resolvedConfidence;
+      resolvedUncertainty =
+        'Confirm exact availability, logistics, pricing, and regional/testing details against Brand Brain and published offers before sending.';
+    }
+  }
+
   // Z50: Keep classification (intent, topic, sentiment) stable across redrafts of the same interaction
   const preserveClassification = Boolean(priorReply && interaction.intent && interaction.sentiment);
   const updated = await prisma.socialInteraction.update({
@@ -241,8 +296,8 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
       topic: preserveClassification ? (interaction.topic || result.data.topic) : result.data.topic,
       sentiment: preserveClassification ? interaction.sentiment : result.data.sentiment,
       draftReply: finalDraftReply,
-      draftConfidence: result.data.confidence,
-      uncertaintyNotes: result.data.uncertaintyNotes,
+      draftConfidence: resolvedConfidence,
+      uncertaintyNotes: resolvedUncertainty,
       status: 'DRAFTED',
     },
   });

@@ -309,12 +309,27 @@ router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, re
 
 router.get('/brands/:brandId/daily-digest', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
-  const digests = await prisma.dailyDigest.findMany({
-    where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    orderBy: { digestDate: 'desc' },
-    take: 14,
+  const [digests, livePendingProposals] = await Promise.all([
+    prisma.dailyDigest.findMany({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      orderBy: { digestDate: 'desc' },
+      take: 14,
+    }),
+    prisma.proactiveProposal.count({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'PROPOSED' },
+    }),
+  ]);
+  // Z105: Overlay live pendingProposals count onto the latest digest so digest counts never lag behind active proposals
+  const syncedDigests = digests.map((d, idx) => {
+    if (idx !== 0) return d;
+    const stats = { ...(d.stats && typeof d.stats === 'object' ? d.stats : {}), pendingProposals: livePendingProposals };
+    const updatedSummary =
+      typeof d.summary === 'string'
+        ? d.summary.replace(/\d+\s+proactive\s+proposal\(s\)\s+awaiting\s+review/i, `${livePendingProposals} proactive proposal(s) awaiting review`)
+        : d.summary;
+    return { ...d, stats, summary: updatedSummary };
   });
-  res.json({ digests });
+  res.json({ digests: syncedDigests, livePendingProposals });
 });
 
 router.post('/brands/:brandId/daily-digest/generate', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {

@@ -7921,3 +7921,189 @@ test('45. Run 25 QA fixes (TEST26): Z96 Brain guideline blocks testimonials & L2
   assert.equal(campV1After.status, 'WITHDRAWN', 'Z99: Saving campaign v2 must withdraw stale v1 PENDING approval');
   assert.equal(campV1After.policy, 'SUPERSEDED_BY_V2');
 });
+
+test('46. Run 26 QA fixes (TEST27): Z101 content v2 regen withdraws v1 approval, Z102 confirm-attachments/create-nothing spawns 0 workflows (not PUBLISH_PREP), Z103 CAPTION_VARIANTS emits 3 distinct labeled options in core & variants, Z104 response grounding honesty, Z105 digest overlays live pendingProposals count, Z106 audit brand scope strictly excludes other brands & null-brand workspace rows', async () => {
+  const uniq = Date.now() + 4646;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run26 Owner',
+      email: `run26_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run26 Tenant ${uniq}`,
+      businessName: 'Run26 Biz',
+      brandName: 'TEST27 Brand A',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandA = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Create Brand B for Z106 isolation test
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token,
+    body: { name: 'TEST27 Brand B' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandB = brandBRes.data.brand.id;
+
+  // Z101: Content v1 IN_REVIEW with PENDING approval -> Regenerate Variants to v2 withdraws v1 approval
+  const cItem = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    topic: 'Z101 Content Supersede',
+    objective: 'Verify v1 content approval is withdrawn on v2 regen',
+    platforms: ['LINKEDIN'],
+    userId,
+    versionPayload: {
+      coreCopy: 'Reusable bottles help growing office teams reduce plastic waste every week.',
+      cta: 'Explore lineup',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Reusable bottles help growing office teams reduce plastic waste every week.' }],
+    },
+  });
+  await prisma.contentItem.update({ where: { id: cItem.id }, data: { status: 'IN_REVIEW' } });
+  const cV1App = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandA,
+      objectType: 'CONTENT',
+      objectId: cItem.id,
+      objectVersion: 1,
+      title: 'Content: Z101 v1',
+      summary: 'Old content v1 pending approval',
+      status: 'PENDING',
+      requestedById: userId,
+    },
+  });
+  const regen = await api(`/content/${cItem.id}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: {
+      coreCopy: 'Reusable bottles help growing office teams reduce plastic waste every week.',
+      cta: 'Explore lineup',
+    },
+  });
+  assert.equal(regen.status, 200);
+  assert.equal(regen.data.contentItem.currentVersion, 2);
+  const cV1After = await prisma.approval.findUnique({ where: { id: cV1App.id } });
+  assert.equal(cV1After.status, 'WITHDRAWN', 'Z101: Stale CONTENT v1 approval must be WITHDRAWN after regen to v2');
+  assert.equal(cV1After.policy, 'SUPERSEDED_BY_V2');
+
+  // Z102: "Confirm attachments, quote key message verbatim, create nothing" must NOT route PUBLISH_PREP or create any workflow
+  const wfBefore = await prisma.workflow.count({ where: { tenantId, brandId: brandA } });
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId: brandA, title: 'Z102 ReadOnly Attach Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const msgRes = await api(`/conversations/${convRes.data.conversation.id}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'Confirm attachments, quote key message verbatim, create nothing. Do not publish or export.',
+    },
+  });
+  assert.ok([200, 201].includes(msgRes.status));
+  assert.equal(msgRes.data?.workflow, null, 'Z102: Explicit create-nothing must spawn ZERO workflows');
+  assert.equal(msgRes.data?.assistantMessage?.intent, 'GENERAL_QUESTION', 'Z102: Must route to GENERAL_QUESTION, never PUBLISH_PREP');
+  assert.equal(await prisma.workflow.count({ where: { tenantId, brandId: brandA } }), wfBefore);
+
+  // Z103: CAPTION_VARIANTS emits 3 distinct labeled options in both coreCopy and platformVariants[0].copy
+  const capRes = await api(`/brands/${brandA}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'Workplace Hydration Habits',
+      objective: 'Give teams 3 distinct social caption options',
+      contentType: 'CAPTION_VARIANTS',
+      platforms: ['LINKEDIN'],
+      generateWithAi: true,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(capRes.status, 201);
+  const capVer = capRes.data.contentItem.versions[0];
+  for (const fieldVal of [capVer.coreCopy, capVer.platformVariants[0].copy]) {
+    assert.ok(
+      /option\s*1/i.test(fieldVal) && /option\s*2/i.test(fieldVal) && /option\s*3/i.test(fieldVal),
+      `Z103: Expected Option 1/2/3 in copy, got: ${fieldVal}`
+    );
+  }
+
+  // Z104: Response draft flags missing bulk/testing-area specifics with honest uncertaintyNotes
+  const { createInteractionAndDraft } = await import('../src/services/responseService.js');
+  const drafted = await createInteractionAndDraft({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    platform: 'LINKEDIN',
+    authorName: 'Alex Tester',
+    messageText: 'Can you confirm if a refill station is provided in our testing area and what bulk pricing is for a team of 25?',
+    autoDraft: true,
+    userId,
+  });
+  assert.ok(drafted.draftReply && drafted.draftReply.length > 20);
+  assert.ok(
+    drafted.uncertaintyNotes && !/no\s+uncertainty(?:\s+noted)?/i.test(drafted.uncertaintyNotes),
+    `Z104: uncertaintyNotes must be honest, got: ${drafted.uncertaintyNotes}`
+  );
+
+  // Z105: Digest GET overlays live pendingProposals even when stored DailyDigest is stale (0)
+  await api(`/brands/${brandA}/daily-digest/generate`, { method: 'POST', token });
+  const sig = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandA,
+      signalType: 'FESTIVAL_CALENDAR',
+      title: 'Z105 Live Sync Signal',
+      summary: 'Created after digest snapshot',
+      confidence: 0.85,
+      dedupeKey: `z105_sig_${uniq}`,
+    },
+  });
+  await prisma.proactiveProposal.createMany({
+    data: [1, 2].map((n) => ({
+      tenantId,
+      businessId,
+      brandId: brandA,
+      signalId: sig.id,
+      triggerSummary: `Z105 Proposal ${n}`,
+      suggestedAction: 'Review',
+      actionType: 'DRAFT_POST',
+      rationale: 'Verify live count overlay',
+      expectedImpact: 'Counts match',
+      riskClass: 'LOW',
+      confidence: 0.85,
+      status: 'PROPOSED',
+    })),
+  });
+  const digRes = await api(`/brands/${brandA}/daily-digest`, { token });
+  assert.equal(digRes.status, 200);
+  assert.equal(digRes.data.livePendingProposals, 2);
+  assert.equal(digRes.data.digests[0].stats.pendingProposals, 2, 'Z105: Digest pendingProposals must match live PROPOSED count');
+
+  // Z106: Audit Active Brand scope strictly excludes Brand B rows and brandId=null workspace rows
+  await prisma.auditLog.createMany({
+    data: [
+      { tenantId, businessId, brandId: brandA, actorType: 'USER', action: 'Z106_BRAND_A_ONLY', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId, brandId: brandB, actorType: 'USER', action: 'Z106_BRAND_B_ONLY', objectType: 'BRAND', outcome: 'SUCCESS' },
+      { tenantId, businessId: null, brandId: null, actorType: 'SYSTEM', action: 'Z106_WORKSPACE_NULL', objectType: 'TENANT', outcome: 'SUCCESS' },
+    ],
+  });
+  const auditBrandA = await api(`/audit-logs?brandId=${brandA}`, { token });
+  assert.equal(auditBrandA.status, 200);
+  const actionsA = auditBrandA.data.auditLogs.map((l) => l.action);
+  assert.ok(actionsA.includes('Z106_BRAND_A_ONLY'));
+  assert.ok(!actionsA.includes('Z106_BRAND_B_ONLY'), 'Z106: Must not include Brand B audit events');
+  assert.ok(!actionsA.includes('Z106_WORKSPACE_NULL'), 'Z106: Must not include workspace-wide null-brand events in Active Brand scope');
+});
