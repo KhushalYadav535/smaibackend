@@ -534,12 +534,22 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     return { allowed: true, job: completedEmpty, findings: [] };
   }
 
-  // Z112: Replace stale training-cutoff recency references (e.g. "as of December 2020" / "up to October 2023") with the current month/year.
+  // Z112: Replace stale training-cutoff recency references (e.g. "as of December 2020" / "since December 2020" / "up to October 2023") with the current month/year.
   const sanitizeCutoffDates = (text) =>
-    String(text || '').replace(
-      /\b(as\s+of|up\s+to|through|beyond|past|after|cutoff\s*(?:of|is|:)?|data\s+available\s+(?:until|through|up\s+to)|information\s+available\s+(?:until|through|up\s+to))\s+(?:(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+)?20(?:1\d|2[0-4])\b/gi,
-      `$1 ${currentMonthYear}`
-    );
+    String(text || '')
+      .replace(
+        /\b(as\s+of|up\s+to|through|beyond|past|after|since|from|circa|reflecting|limited\s+to|only\s+covers?|cutoff\s*(?:of|is|:)?|data\s+available\s+(?:until|through|up\s+to)|information\s+available\s+(?:until|through|up\s+to))\s+(?:(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+)?20(?:1\d|2[0-4])\b/gi,
+        `$1 ${currentMonthYear}`
+      )
+      .replace(
+        /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+20(?:1\d|2[0-4])\b/gi,
+        (match, offset, str) => {
+          const ctxWindow = str.slice(Math.max(0, offset - 40), offset + match.length + 40);
+          return /\b(?:cutoff|outdated|recency|recent|latest|gap|current|training|available|coverage|knowledge)\b/i.test(ctxWindow)
+            ? currentMonthYear
+            : match;
+        }
+      );
 
   const fetchedUrlSet = new Set(fetchedSources.map((s) => s.url));
   const fetchedByUrl = new Map(fetchedSources.map((s) => [s.url, s]));

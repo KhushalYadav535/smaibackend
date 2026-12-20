@@ -233,14 +233,16 @@ router.post('/auth/register', async (req, res) => {
   });
 });
 
-async function loadWorkspacePayload(tenantId, knownTenant = null) {
-  const [tenantRow, businesses, pendingApprovalsList, rawNotifications] = await Promise.all([
+async function loadWorkspacePayload(tenantId, knownTenant = null, userId = null, userRole = null) {
+  const isRestrictedRole = Boolean(userId && userRole && !['OWNER', 'ADMIN'].includes(userRole));
+  const [tenantRow, rawBusinesses, pendingApprovalsList, rawNotifications] = await Promise.all([
     knownTenant ? Promise.resolve(knownTenant) : prisma.tenant.findUnique({ where: { id: tenantId } }),
     prisma.business.findMany({
       where: { tenantId },
       include: {
         brands: {
           orderBy: { createdAt: 'asc' },
+          ...(isRestrictedRole ? { include: { brandMemberships: { select: { userId: true } } } } : {}),
         },
       },
       orderBy: { createdAt: 'asc' },
@@ -256,6 +258,23 @@ async function loadWorkspacePayload(tenantId, knownTenant = null) {
       take: 500,
     }),
   ]);
+
+  // Z117: Restrict visible businesses/brands to assigned brands only for non-admin members
+  const businesses = isRestrictedRole
+    ? rawBusinesses
+        .map((biz) => ({
+          ...biz,
+          brands: (biz.brands || [])
+            .filter(
+              (br) =>
+                !Array.isArray(br.brandMemberships) ||
+                br.brandMemberships.length === 0 ||
+                br.brandMemberships.some((m) => m.userId === userId)
+            )
+            .map(({ brandMemberships: _bm, ...rest }) => rest),
+        }))
+        .filter((biz) => biz.brands.length > 0)
+    : rawBusinesses;
 
   const validBrandIds = new Set(businesses.flatMap((b) => b.brands.map((br) => br.id)));
   const pendingApprovalIds = new Set(pendingApprovalsList.map((a) => a.id));
@@ -353,7 +372,7 @@ router.post('/auth/login', async (req, res) => {
 
   const membership = user.memberships[0];
   const token = signAuthToken({ userId: user.id, tenantId: membership.tenantId });
-  const workspace = await loadWorkspacePayload(membership.tenantId, membership.tenant);
+  const workspace = await loadWorkspacePayload(membership.tenantId, membership.tenant, user.id, membership.role);
 
   res.json({
     token,
@@ -365,7 +384,7 @@ router.post('/auth/login', async (req, res) => {
 });
 
 router.get('/me', authenticate, async (req, res) => {
-  const workspace = await loadWorkspacePayload(req.auth.tenantId);
+  const workspace = await loadWorkspacePayload(req.auth.tenantId, null, req.auth.userId, req.auth.role);
 
   res.json({
     user: {
@@ -550,21 +569,27 @@ router.delete('/tenant/retention/erase-brand/:brandId', authenticate, requireRol
     prisma.creativeAsset.findMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id }, include: { variants: true } }),
   ]);
 
+  // Z118: Unlink disk files concurrently and run DB erasure in an interactive tx with generous timeout
+  const unlinkTasks = [];
   for (const d of docs) {
-    if (d.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, d.storageKey)).catch(() => {});
+    if (d.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, d.storageKey)).catch(() => {}));
   }
   for (const a of assets) {
-    if (a.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, a.storageKey)).catch(() => {});
+    if (a.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, a.storageKey)).catch(() => {}));
     for (const v of a.variants || []) {
-      if (v.storageKey) await fsMod.unlink(pathMod.join(env.storageDir, v.storageKey)).catch(() => {});
+      if (v.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, v.storageKey)).catch(() => {}));
     }
   }
+  await Promise.allSettled(unlinkTasks);
 
-  await prisma.$transaction([
-    prisma.knowledgeDocument.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
-    prisma.creativeAsset.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
-    prisma.brainFact.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } }),
-  ]);
+  await prisma.$transaction(
+    async (tx) => {
+      await tx.knowledgeDocument.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+      await tx.creativeAsset.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+      await tx.brainFact.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+    },
+    { maxWait: 10000, timeout: 30000 }
+  );
 
   await recordAudit({
     tenantId: req.auth.tenantId,

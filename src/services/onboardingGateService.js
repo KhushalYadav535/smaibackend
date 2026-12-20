@@ -235,17 +235,33 @@ export async function checkStageOnboardingGate({
   stage,
   explicitChannels = [],
   explicitBudget = null,
+  explicitObjective = '',
 }) {
   const readiness = await computeBrandReadiness({ tenantId, brandId });
   const stageUpper = String(stage || '').toUpperCase();
 
   if (stageUpper === 'STRATEGY' && !readiness.gates.strategy.ready) {
+    // Z122: If the prompt itself supplies a substantive marketing objective/goal, treat marketingGoalAndTimeframe as satisfied.
+    const cleanObj = String(explicitObjective || '').trim();
+    const isGenericObj = /^develop\s+comprehensive\s+marketing\s+strategy\s+for\b/i.test(cleanObj);
+    const hasExplicitGoalInPrompt =
+      cleanObj.length >= 12 &&
+      !isGenericObj &&
+      /\b(?:goal|objective|grow|increase|launch|leads?|awareness|engagement|sales|traffic|conversion|sign[- ]?ups?|bookings?|revenue|followers?|reach|q[1-4]|month|week|year|days?|\d+%)\b/i.test(
+        cleanObj
+      );
+    const remainingMissing = hasExplicitGoalInPrompt
+      ? readiness.gates.strategy.missing.filter((m) => m.key !== 'marketingGoalAndTimeframe')
+      : readiness.gates.strategy.missing;
+    if (remainingMissing.length === 0) {
+      return { allowed: true, gateKey: 'strategy', readiness };
+    }
     return {
       allowed: false,
       gateKey: 'strategy',
       reason: 'MISSING_STRATEGY_ONBOARDING_INPUTS',
-      missing: readiness.gates.strategy.missing,
-      prompt: `Before I draft your Marketing Strategy for ${readiness.brandName}, please confirm a few basics:\n${readiness.gates.strategy.missing.map((m, i) => `${i + 1}. ${m.question}`).join('\n')}`,
+      missing: remainingMissing,
+      prompt: `Before I draft your Marketing Strategy for ${readiness.brandName}, please provide these missing fact(s):\n${remainingMissing.map((m, i) => `${i + 1}. ${m.question}`).join('\n')}`,
       readiness,
     };
   }

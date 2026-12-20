@@ -595,6 +595,11 @@ router.get('/content/:contentId/export', async (req, res) => {
       brand: item.brand.name,
       topic: item.topic,
       version: targetVersion.version,
+      currentVersion: item.currentVersion,
+      sourceVersionNote:
+        targetVersion.version !== item.currentVersion
+          ? `Exported approved v${targetVersion.version}; latest draft version in Studio is v${item.currentVersion}.`
+          : null,
       platforms: item.platforms,
       coreCopy: targetVersion.coreCopy,
       platformVariants: targetVersion.platformVariants,

@@ -326,6 +326,7 @@ export async function runWorkflow(workflowId, correlationId = null) {
           tenantId: wf.tenantId,
           brandId: wf.brandId,
           stage: gateStage,
+          explicitObjective: wf.objective || '',
         });
         if (!gate.allowed) {
           await prisma.workflowTask.update({

@@ -63,11 +63,32 @@ const BrandSchema = z.object({
 });
 
 router.get('/businesses', async (req, res) => {
-  const businesses = await prisma.business.findMany({
+  const isRestrictedRole = !['OWNER', 'ADMIN'].includes(req.auth.role);
+  const rawBusinesses = await prisma.business.findMany({
     where: { tenantId: req.auth.tenantId },
-    include: { brands: { orderBy: { createdAt: 'asc' } } },
+    include: {
+      brands: {
+        orderBy: { createdAt: 'asc' },
+        ...(isRestrictedRole ? { include: { brandMemberships: { select: { userId: true } } } } : {}),
+      },
+    },
     orderBy: { createdAt: 'asc' },
   });
+  const businesses = isRestrictedRole
+    ? rawBusinesses
+        .map((biz) => ({
+          ...biz,
+          brands: (biz.brands || [])
+            .filter(
+              (br) =>
+                !Array.isArray(br.brandMemberships) ||
+                br.brandMemberships.length === 0 ||
+                br.brandMemberships.some((m) => m.userId === req.auth.userId)
+            )
+            .map(({ brandMemberships: _bm, ...rest }) => rest),
+        }))
+        .filter((biz) => biz.brands.length > 0)
+    : rawBusinesses;
   res.json({ businesses });
 });
 
@@ -338,11 +359,25 @@ router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPE
 });
 
 router.get('/brands', async (req, res) => {
-  const brands = await prisma.brand.findMany({
+  const isRestrictedRole = !['OWNER', 'ADMIN'].includes(req.auth.role);
+  const rawBrands = await prisma.brand.findMany({
     where: { tenantId: req.auth.tenantId },
-    include: { business: { select: { id: true, name: true } } },
+    include: {
+      business: { select: { id: true, name: true } },
+      ...(isRestrictedRole ? { brandMemberships: { select: { userId: true } } } : {}),
+    },
     orderBy: { createdAt: 'asc' },
   });
+  const brands = isRestrictedRole
+    ? rawBrands
+        .filter(
+          (br) =>
+            !Array.isArray(br.brandMemberships) ||
+            br.brandMemberships.length === 0 ||
+            br.brandMemberships.some((m) => m.userId === req.auth.userId)
+        )
+        .map(({ brandMemberships: _bm, ...rest }) => rest)
+    : rawBrands;
   res.json({ brands });
 });
 

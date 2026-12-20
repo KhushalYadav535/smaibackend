@@ -60,6 +60,26 @@ export async function createCampaignRecord({
     resolvedStrategyVersion = linkedStrat?.currentVersion ?? null;
   }
 
+  // Z121: Prevent duplicate automated campaigns/approvals for the same (brand, strategy, strategyVersion)
+  if (origin === 'AGENCY_GENERATED' && sourceWorkflowId && resolvedStrategyId && resolvedStrategyVersion !== null) {
+    const existingAuto = await prisma.campaign.findFirst({
+      where: {
+        tenantId,
+        brandId,
+        strategyId: resolvedStrategyId,
+        sourceStrategyVersion: resolvedStrategyVersion,
+        sourceWorkflowId: { not: null },
+        status: { notIn: ['CANCELLED'] },
+      },
+      include: {
+        versions: { orderBy: { version: 'desc' } },
+        strategy: { select: { id: true, title: true, status: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existingAuto) return existingAuto;
+  }
+
   let qa;
   if (submitForApproval) {
     qa = await enforceQualityGateBeforeApproval({

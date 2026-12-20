@@ -8396,3 +8396,247 @@ test('48. Run 28 QA fixes (TEST29): Z114 VIEWER strictly read-only & APPROVER sc
     `Z112: Stale cutoff date found in research gaps: ${gapText}`
   );
 });
+
+test('49. Run 29 QA fixes (TEST30): Z116 VIEWER 403 on workflow cancel & thread rename/archive/delete, Z117 restricted brand scoping on /auth/login /me /businesses /brands, Z118 hard-erase returns counts, Z121 single auto-campaign approval per strategy version, Z122 explicitObjective satisfies strategy onboarding goal, Z123 export sourceVersionNote & variant parity', async () => {
+  const { createCampaignRecord } = await import('../src/services/campaignService.js');
+  const { checkStageOnboardingGate } = await import('../src/services/onboardingGateService.js');
+
+  const uniq = `r29_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run29 ${uniq}`,
+      businessName: `Run29 Biz ${uniq}`,
+      brandName: `Run29 Brand A ${uniq}`,
+      name: 'Run29 Owner',
+      email: `r29_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const ownerToken = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandA = reg.data.defaultBrandId;
+  const ownerId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      name: `Run29 Brand B ${uniq}`,
+      description: 'Eco refill starter kits for distributed teams.',
+      targetAudience: ['Office managers'],
+    },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandB = brandBRes.data.brand.id;
+
+  // Create Operator (assigned only to Brand B) and Viewer (assigned only to Brand A)
+  const opEmail = `r29_op_${uniq}@example.com`;
+  const vwEmail = `r29_vw_${uniq}@example.com`;
+  const invOp = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run29 Op', email: opEmail, password: 'Password123!', role: 'OPERATOR' },
+  });
+  const invVw = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run29 Viewer', email: vwEmail, password: 'Password123!', role: 'VIEWER' },
+  });
+  assert.equal(invOp.status, 201);
+  assert.equal(invVw.status, 201);
+
+  assert.equal(
+    (await api(`/brands/${brandA}/members`, { method: 'POST', token: ownerToken, body: { userId: invVw.data.member.userId, role: 'VIEWER' } })).status,
+    201
+  );
+  assert.equal(
+    (await api(`/brands/${brandB}/members`, { method: 'POST', token: ownerToken, body: { userId: invOp.data.member.userId, role: 'OPERATOR' } })).status,
+    201
+  );
+
+  // Z117: Restricted VIEWER sees ONLY Brand A across /auth/login, /me, /businesses, /brands and gets 403 on Brand B
+  const vwLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: vwEmail, password: 'Password123!' },
+  });
+  assert.equal(vwLogin.status, 200);
+  const vwToken = vwLogin.data.token;
+  const loginBrandIds = vwLogin.data.businesses.flatMap((b) => b.brands.map((br) => br.id));
+  assert.deepEqual(loginBrandIds, [brandA], 'Z117: /auth/login must return only assigned Brand A');
+
+  const vwMe = await api('/me', { token: vwToken });
+  assert.equal(vwMe.status, 200);
+  assert.deepEqual(vwMe.data.businesses.flatMap((b) => b.brands.map((br) => br.id)), [brandA], 'Z117: /me must return only assigned Brand A');
+
+  const vwBiz = await api('/businesses', { token: vwToken });
+  assert.equal(vwBiz.status, 200);
+  assert.deepEqual(vwBiz.data.businesses.flatMap((b) => b.brands.map((br) => br.id)), [brandA], 'Z117: /businesses must return only assigned Brand A');
+
+  const vwBrands = await api('/brands', { token: vwToken });
+  assert.equal(vwBrands.status, 200);
+  assert.deepEqual(vwBrands.data.brands.map((br) => br.id), [brandA], 'Z117: /brands must return only assigned Brand A');
+
+  assert.equal((await api(`/brands/${brandB}`, { token: vwToken })).status, 403, 'Z117: Restricted VIEWER must get 403 on Brand B');
+
+  const ownerMe = await api('/me', { token: ownerToken });
+  const ownerBrandIds = ownerMe.data.businesses.flatMap((b) => b.brands.map((br) => br.id));
+  assert.ok(ownerBrandIds.includes(brandA) && ownerBrandIds.includes(brandB), 'Z117: OWNER must retain access to all brands');
+
+  // Z116: VIEWER gets 403 on workflow cancel and conversation rename/archive/delete
+  const wf = await prisma.workflow.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandA,
+      intent: 'CONTENT',
+      title: 'Z116 Cancel Test WF',
+      objective: 'Test VIEWER cannot cancel workflow',
+      status: 'WAITING_FOR_USER',
+      createdById: ownerId,
+    },
+  });
+  assert.equal((await api(`/activities/${wf.id}/cancel`, { method: 'POST', token: vwToken })).status, 403);
+
+  const conv = await api('/conversations', {
+    method: 'POST',
+    token: ownerToken,
+    body: { brandId: brandA, title: 'Z116 Thread' },
+  });
+  assert.equal(conv.status, 201);
+  assert.equal((await api(`/conversations/${conv.data.conversation.id}`, { method: 'PATCH', token: vwToken, body: { title: 'Hacked' } })).status, 403);
+  assert.equal((await api(`/conversations/${conv.data.conversation.id}`, { method: 'PATCH', token: vwToken, body: { status: 'ARCHIVED' } })).status, 403);
+  assert.equal((await api(`/conversations/${conv.data.conversation.id}`, { method: 'DELETE', token: vwToken })).status, 403);
+
+  // Z118: Hard-erase completes cleanly with counts
+  const eraseRes = await api(`/tenant/retention/erase-brand/${brandB}`, { method: 'DELETE', token: ownerToken });
+  assert.equal(eraseRes.status, 200);
+  assert.equal(eraseRes.data.erased, true);
+  assert.equal(typeof eraseRes.data.deletedDocuments, 'number');
+  assert.equal(typeof eraseRes.data.deletedAssets, 'number');
+
+  // Z121: Duplicate automated campaigns for same (brand, strategy, version) reuse 1 campaign & 1 PENDING approval
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    title: 'Z121 Strategy',
+    userId: ownerId,
+    versionPayload: {
+      summary: 'Focused sustainable launch strategy for enterprise offices.',
+      objectives: ['Drive qualified demo inquiries over Q1'],
+      audience: 'Workplace sustainability leads',
+      positioning: 'Durable refillable hydration systems',
+      channelPriorities: ['LINKEDIN'],
+      contentPillars: ['Sustainability metrics', 'Customer setup guides'],
+    },
+  });
+  const wf1 = await prisma.workflow.create({
+    data: { tenantId, businessId, brandId: brandA, intent: 'CAMPAIGN', title: 'Z121 WF 1', objective: 'Launch campaign', status: 'COMPLETED', createdById: ownerId },
+  });
+  const wf2 = await prisma.workflow.create({
+    data: { tenantId, businessId, brandId: brandA, intent: 'CAMPAIGN', title: 'Z121 WF 2', objective: 'Launch campaign', status: 'COMPLETED', createdById: ownerId },
+  });
+  const c1 = await createCampaignRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    strategyId: strat.id,
+    sourceStrategyVersion: strat.currentVersion,
+    origin: 'AGENCY_GENERATED',
+    name: 'Z121 Auto Campaign',
+    sourceWorkflowId: wf1.id,
+    userId: ownerId,
+    versionPayload: {
+      objective: 'Drive qualified office pilot requests across Q1.',
+      audience: 'Sustainability directors',
+      coreMessage: 'Switch offices from single-use plastic to refillable stations.',
+      offerCta: 'Request a pilot quote',
+      channels: ['LINKEDIN'],
+    },
+    submitForApproval: true,
+  });
+  const c2 = await createCampaignRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    strategyId: strat.id,
+    sourceStrategyVersion: strat.currentVersion,
+    origin: 'AGENCY_GENERATED',
+    name: 'Z121 Auto Campaign Duplicate',
+    sourceWorkflowId: wf2.id,
+    userId: ownerId,
+    versionPayload: {
+      objective: 'Drive qualified office pilot requests across Q1.',
+      audience: 'Sustainability directors',
+      coreMessage: 'Switch offices from single-use plastic to refillable stations.',
+      offerCta: 'Request a pilot quote',
+      channels: ['LINKEDIN'],
+    },
+    submitForApproval: true,
+  });
+  assert.equal(c1.id, c2.id, 'Z121: Duplicate automated campaign for same strategy version must reuse existing campaign');
+  const campApprovalCount = await prisma.approval.count({
+    where: { tenantId, brandId: brandA, objectType: 'CAMPAIGN', objectId: c1.id, status: 'PENDING' },
+  });
+  assert.equal(campApprovalCount, 1, 'Z121: Must create only 1 PENDING approval for auto-campaign');
+
+  // Z122: explicitObjective satisfies marketingGoalAndTimeframe on strategy onboarding gate
+  await prisma.business.update({
+    where: { id: businessId },
+    data: { objectives: [] },
+  });
+  await prisma.brand.update({
+    where: { id: brandB },
+    data: { marketingGoal: null, description: 'Eco refill starter kits for distributed teams.', targetAudience: ['Office managers'] },
+  });
+  const gateMissing = await checkStageOnboardingGate({ tenantId, brandId: brandB, stage: 'STRATEGY' });
+  assert.equal(gateMissing.allowed, false);
+  assert.ok(gateMissing.missing.some((m) => m.key === 'marketingGoalAndTimeframe'));
+  const gateWithPromptObj = await checkStageOnboardingGate({
+    tenantId,
+    brandId: brandB,
+    stage: 'STRATEGY',
+    explicitObjective: 'Grow qualified demo leads by 20% over Q1 for distributed office teams.',
+  });
+  assert.equal(gateWithPromptObj.allowed, true, 'Z122: Explicit marketing goal in prompt must satisfy onboarding gate');
+
+  // Z123: Export package includes sourceVersionNote when exported approved v1 differs from Studio currentVersion v2
+  const item = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    topic: 'Z123 Export Note',
+    objective: 'Verify export package matches exact version copy and explains version gap',
+    platforms: ['LINKEDIN'],
+    userId: ownerId,
+    versionPayload: {
+      coreCopy: 'Approved v1 copy ready for manual export.',
+      cta: 'Explore lineup',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Approved v1 copy ready for manual export.' }],
+    },
+  });
+  await prisma.contentVersion.updateMany({ where: { contentItemId: item.id, version: 1 }, data: { status: 'APPROVED' } });
+  await prisma.contentItem.update({ where: { id: item.id }, data: { status: 'APPROVED' } });
+  await updateContentRecord({
+    tenantId,
+    contentId: item.id,
+    userId: ownerId,
+    expectedVersion: 1,
+    createNewVersion: true,
+    versionPayload: {
+      coreCopy: 'Newer v2 draft copy in Studio.',
+      cta: 'Explore lineup',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Newer v2 draft copy in Studio.' }],
+    },
+  });
+  const expRes = await api(`/content/${item.id}/export?version=1`, { token: ownerToken });
+  assert.equal(expRes.status, 200);
+  assert.equal(expRes.data.exportPackage.version, 1);
+  assert.equal(expRes.data.exportPackage.currentVersion, 2);
+  assert.equal(expRes.data.exportPackage.platformVariants[0].copy, 'Approved v1 copy ready for manual export.');
+  assert.ok(String(expRes.data.exportPackage.sourceVersionNote || '').includes('v1'));
+});

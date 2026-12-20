@@ -878,8 +878,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         campaignNameFallback,
       objective: cleanedCampObj,
       coreMessage: resolvedCoreMessage,
-      audience: (aiRes.data.audience || '').trim() || ctx.audience || defaultAudience,
-      offerCta: (aiRes.data.offerCta || '').trim() || ctx.offerCta || defaultOffer,
+      audience: (ctx.audience || '').trim() || (aiRes.data.audience || '').trim() || defaultAudience,
+      offerCta: (ctx.offerCta || '').trim() || (aiRes.data.offerCta || '').trim() || defaultOffer,
       milestones: existingMilestones,
       optionalBudget: ctx.optionalBudget ?? undefined,
     };
