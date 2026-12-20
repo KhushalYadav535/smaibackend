@@ -16,7 +16,7 @@ import {
   submitCampaignForApproval,
   updateCampaignRecord,
 } from '../services/campaignService.js';
-import { detectGibberish, stripInternalMarkup } from '../services/qualityGateService.js';
+import { checkProhibitedObjectiveClaims, detectGibberish, stripInternalMarkup } from '../services/qualityGateService.js';
 import { NotFoundError, ValidationError } from '../utils/errors.js';
 
 const router = Router();
@@ -61,20 +61,33 @@ router.post('/brands/:brandId/strategies', requireRole('OWNER', 'ADMIN', 'OPERAT
       if (objCheck.isGibberish) {
         throw new ValidationError(`Strategy objective failed quality check: ${objCheck.reason}`, [objCheck.reason]);
       }
-      if (/\b(?:guaranteed\s+(?:cure|results|returns?)|100%\s+miracle|miracle\s+cure)\b/i.test(objStr)) {
-        throw new ValidationError('Strategy objective contains unsupported/prohibited guarantee or miracle claims.');
+      const badClaim = checkProhibitedObjectiveClaims(objStr);
+      if (badClaim) {
+        throw new ValidationError(
+          `Strategy objective contains unsupported/prohibited claim ("${badClaim}"). Remove miracle, cure, weight-loss, or guaranteed-return claims.`
+        );
       }
     }
     if (input.title) {
-      const titleCheck = detectGibberish(String(input.title).trim());
+      const titleStr = String(input.title).trim();
+      const titleCheck = detectGibberish(titleStr);
       if (titleCheck.isGibberish) {
         throw new ValidationError(`Strategy title failed quality check: ${titleCheck.reason}`, [titleCheck.reason]);
       }
+      const titleClaim = checkProhibitedObjectiveClaims(titleStr);
+      if (titleClaim) {
+        throw new ValidationError(`Strategy title contains unsupported/prohibited claim ("${titleClaim}").`);
+      }
     }
     if (input.executiveSummary) {
-      const sumCheck = detectGibberish(stripInternalMarkup(String(input.executiveSummary)));
+      const sumStr = stripInternalMarkup(String(input.executiveSummary));
+      const sumCheck = detectGibberish(sumStr);
       if (sumCheck.isGibberish) {
         throw new ValidationError(`Strategy summary failed quality check: ${sumCheck.reason}`, [sumCheck.reason]);
+      }
+      const sumClaim = checkProhibitedObjectiveClaims(sumStr);
+      if (sumClaim) {
+        throw new ValidationError(`Strategy summary contains unsupported/prohibited claim ("${sumClaim}").`);
       }
     }
     const ctx = await getBrandContextPackage({
@@ -275,13 +288,21 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
     if (objCheck.isGibberish) {
       throw new ValidationError(`Campaign objective failed quality check: ${objCheck.reason}`, [objCheck.reason]);
     }
-    if (/\b(?:guaranteed\s+(?:cure|results|returns?)|100%\s+miracle|miracle\s+cure)\b/i.test(objStr)) {
-      throw new ValidationError('Campaign objective contains unsupported/prohibited guarantee or miracle claims.');
+    const badCampClaim = checkProhibitedObjectiveClaims(objStr);
+    if (badCampClaim) {
+      throw new ValidationError(
+        `Campaign objective contains unsupported/prohibited claim ("${badCampClaim}"). Remove miracle, cure, weight-loss, or guaranteed-return claims.`
+      );
     }
     if (input.name) {
-      const nameCheck = detectGibberish(String(input.name).trim());
+      const nameStr = String(input.name).trim();
+      const nameCheck = detectGibberish(nameStr);
       if (nameCheck.isGibberish) {
         throw new ValidationError(`Campaign name failed quality check: ${nameCheck.reason}`, [nameCheck.reason]);
+      }
+      const nameClaim = checkProhibitedObjectiveClaims(nameStr);
+      if (nameClaim) {
+        throw new ValidationError(`Campaign name contains unsupported/prohibited claim ("${nameClaim}").`);
       }
     }
     if (input.offerCta) {

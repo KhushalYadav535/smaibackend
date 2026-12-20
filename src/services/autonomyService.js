@@ -2,7 +2,7 @@ import { prisma } from '../config/db.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { resolveApprovalNotifications } from './approvalService.js';
 import { enqueuePublishJob } from './publisherService.js';
-import { evaluateQualityGate } from './qualityGateService.js';
+import { evaluateQualityGate, isGroundingWarning } from './qualityGateService.js';
 
 const LADDER = ['L1_ASSIST', 'L2_AUTO_APPROVE', 'L3_AUTO_PUBLISH', 'L4_FULL_LOOP'];
 const PROMOTION_COOLDOWN_MS = 24 * 60 * 60 * 1000; // Z80: 24h cooldown after any manual or automated level change
@@ -408,7 +408,28 @@ export async function maybeAutoApproveContentAtAutonomy({
     payload: { topic: item.topic, coreCopy: ver.coreCopy, cta: ver.cta || '', platformVariants: ver.platformVariants || [] },
   });
   if (!qa.passed) {
-    return { autoApproved: false, reason: 'QA gate blocked auto-approval.' };
+    return { autoApproved: false, routedToHumanReview: true, reason: 'QA gate blocked auto-approval.' };
+  }
+  // Z96: Never L2/L3 auto-approve content carrying grounding, testimonial, UGC, social-proof, or prohibited-claim warnings
+  const groundingWarnings = (qa.warnings || []).filter(isGroundingWarning);
+  if (groundingWarnings.length > 0) {
+    await recordAudit({
+      tenantId,
+      businessId: item.businessId,
+      brandId,
+      actorType: 'SYSTEM',
+      action: 'CONTENT_AUTO_APPROVE_HELD_FOR_GROUNDING',
+      objectType: 'CONTENT',
+      objectId: item.id,
+      objectVersion: ver.version,
+      details: { autonomyLevel: brand.autonomyLevel, warnings: groundingWarnings },
+      correlationId,
+    });
+    return {
+      autoApproved: false,
+      routedToHumanReview: true,
+      reason: `Routed to human review — grounding warning(s): ${groundingWarnings.join('; ')}`,
+    };
   }
 
   await prisma.$transaction([

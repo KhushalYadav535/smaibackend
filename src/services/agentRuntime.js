@@ -18,6 +18,7 @@ import { generateDraftForInteraction } from './responseService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { resolveDeliveryChannels } from './marketingDeliveryService.js';
 import { getBrandContextPackage } from './brainService.js';
+import { extractBrainProhibitedContentFlags } from './qualityGateService.js';
 
 function normalizeStrategyRawKeys(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -333,8 +334,13 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
     );
     const formattedObjective = cleanObjectiveText;
 
+    const stratBrainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
+    const stratProhibitedNote = stratBrainFlags.rawGuidelines.length
+      ? `\nPROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${stratBrainFlags.rawGuidelines.join(' | ')}`
+      : '';
     const systemPrompt = `You are the Marketing Strategist specialist agent.
-Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.
+Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.${stratProhibitedNote}
+${stratBrainFlags.prohibitTestimonials ? 'STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, user quotes, customer stories, reviews, or social-proof pillars/opportunities.' : ''}
 Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
@@ -739,9 +745,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       ctx.requestedName ||
       cleanCampaignName(stratNameHint ? `${safeBrandName} — ${stratNameHint}` : polishedCampaignObjective, stratNameHint);
 
+    const campBrainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
+    const campProhibitedNote = campBrainFlags.rawGuidelines.length
+      ? `\n- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${campBrainFlags.rawGuidelines.join(' | ')}`
+      : '';
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
-CRITICAL RULES:
+CRITICAL RULES:${campProhibitedNote}
+${campBrainFlags.prohibitTestimonials ? '- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, customer reviews, quotes, or social-proof milestones/deliverables.' : '- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims not confirmed in Brand Brain.'}
 - Make campaign "name" complete and cleanly worded (up to 95 chars, ending on a complete word — NEVER cut mid-word or end with "..." / "…").
 - Rewrite the raw request into a clear, actionable strategic campaign "objective" (do NOT echo conversational prompt wrappers like "Plan a 4-week product launch campaign..." verbatim).
 - When verbatimKeyMessages or a Brand Brain Key Message is supplied, quote verbatimKeyMessages[0] CHARACTER-FOR-CHARACTER inside "coreMessage" instead of only copying general positioning text.
@@ -756,7 +767,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       const base = [
         { week: 'Week 1', milestone: 'Finalize brief approval, confirm audience messaging & prepare hero visual assets' },
         { week: 'Week 2', milestone: 'Launch hero announcement posts and kick off educational channel series' },
-        { week: 'Week 3', milestone: 'Publish customer proof spotlight, social proof carousel & mid-campaign engagement check' },
+        { week: 'Week 3', milestone: 'Publish educational value carousel, product FAQ & mid-campaign engagement check' },
         { week: 'Week 4', milestone: 'Run conversion/CTA push, measure CTR & lead inquiries, and document learnings' },
       ];
       const out = [];

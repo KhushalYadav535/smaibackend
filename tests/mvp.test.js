@@ -7663,3 +7663,261 @@ test('44. Run 24 QA fixes (TEST25): Z90 slot draft / manual 3-variant / AI creat
   assert.equal(up2Body.deduplicated, true);
   assert.equal(up2Body.asset.aiMetadata?.linkedFromAssetId, up1Body.asset.id);
 });
+
+test('45. Run 25 QA fixes (TEST26): Z96 Brain guideline blocks testimonials & L2 auto-approve holds grounding warnings, Z95 miracle/weight-loss/get-rich strategy objective blocks synchronously, Z94 Edit Slot preserves slotId & stale slotId resolves gracefully, Z97 variant copy strips duplicate trailing CTA, Z98 negated "do not publish" routes to AD_SIMULATION, Z99 campaign v2 edit withdraws v1 approval, CAPTION_VARIANTS produces 3 distinct options', async () => {
+  const uniq = Date.now() + 4545;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      name: 'Run25 Owner',
+      email: `run25_${uniq}@test.local`,
+      password: 'Password123!',
+      tenantName: `Run25 Tenant ${uniq}`,
+      businessName: 'Run25 Biz',
+      brandName: 'TEST26 Brand',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  const token = reg.data.token;
+  createdTenantIds.push(tenantId);
+
+  // Z95/Z88: Miracle / weight-loss / get-rich strategy objective blocks synchronously with 0 workflows
+  const wfBefore = await prisma.workflow.count({ where: { tenantId, brandId } });
+  const miracleStrat = await api(`/brands/${brandId}/strategies`, {
+    method: 'POST',
+    token,
+    body: { generateWithAi: true, objective: 'Miracle weight-loss cure and get rich quick guarantee' },
+  });
+  assert.equal(miracleStrat.status, 400, 'Z95: Miracle/weight-loss/get-rich strategy objective must return 400');
+  assert.match(String(miracleStrat.data?.error?.message || ''), /claim|miracle|cure|weight-loss|get rich/i);
+  assert.equal(await prisma.workflow.count({ where: { tenantId, brandId } }), wfBefore, 'Z95: Zero workflows started');
+
+  // Z96 (part A): Brand WITHOUT hard-ban guideline at L2_AUTO_APPROVE must NOT auto-approve unverified testimonial copy
+  await api(`/brands/${brandId}/autonomy`, {
+    method: 'PATCH',
+    token,
+    body: { autonomyLevel: 'L2_AUTO_APPROVE', reason: 'Z96 L2 test' },
+  });
+  const l2TestimonialRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'User Thoughts',
+      objective: 'Share product feedback',
+      coreCopy: 'What our customers say about switching to reusable steel bottles at the office every day.',
+      cta: 'Learn more',
+      contentType: 'TEXT_POST',
+      platforms: ['LINKEDIN'],
+      generateWithAi: false,
+      generateVisualCard: false,
+      submitForApproval: true,
+    },
+  });
+  assert.equal(l2TestimonialRes.status, 201);
+  assert.equal(l2TestimonialRes.data.autonomy?.autoApproved, false, 'Z96: L2 must never auto-approve unverified testimonial/social-proof copy');
+  assert.equal(l2TestimonialRes.data.autonomy?.routedToHumanReview, true);
+  assert.equal(l2TestimonialRes.data.contentItem.status, 'IN_REVIEW');
+
+  // Z96 (part B): Brand Brain guideline prohibiting testimonials/UGC HARD-BLOCKS at QA gate
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'no_testimonials',
+      title: 'Content Guideline',
+      value: 'No testimonials, UGC, or social proof allowed in marketing copy.',
+      provenance: 'USER_CONFIRMED',
+      origin: 'CLIENT_SUPPLIED',
+      confidence: 1.0,
+    },
+  });
+  const blockedByGuideline = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z96_block_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'What Our Test Users Are Saying',
+      coreCopy: 'What our test users are saying about durable insulated bottles for busy teams.',
+      cta: 'Explore options',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'What our test users are saying about durable insulated bottles.' }],
+    },
+  });
+  assert.equal(blockedByGuideline.passed, false, 'Z96: Brain guideline ban on testimonials must hard-block QA');
+  assert.ok(blockedByGuideline.criticalIssues.some((c) => /prohibits testimonials/i.test(c)));
+
+  // Z94: Edit Slot preserves ContentPlanSlot UUID so Draft Post succeeds on first attempt without reload
+  const plan = await prisma.contentPlan.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      title: 'Z94 Plan',
+      rationale: 'Slot preservation test',
+      status: 'APPROVED',
+      version: 1,
+      calendarItems: [{ dayLabel: 'Week 1', platform: 'LINKEDIN', pillar: 'Education', topic: 'Original Topic', contentType: 'TEXT_POST' }],
+    },
+  });
+  const slot = await prisma.contentPlanSlot.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      contentPlanId: plan.id,
+      slotIndex: 1,
+      dayLabel: 'Week 1',
+      platform: 'LINKEDIN',
+      contentType: 'TEXT_POST',
+      pillar: 'Education',
+      topic: 'Original Topic',
+      status: 'PLANNED',
+    },
+  });
+  const patchPlanRes = await api(`/content-plans/${plan.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      calendarItems: [{ id: slot.id, dayLabel: 'Week 1', platform: 'LINKEDIN', pillar: 'Education', topic: 'Edited Slot Topic Z94', contentType: 'TEXT_POST' }],
+    },
+  });
+  assert.equal(patchPlanRes.status, 200);
+  assert.equal(patchPlanRes.data.contentPlan.slots[0].id, slot.id, 'Z94: Edit Slot must preserve ContentPlanSlot.id');
+
+  const slotDraftRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'Edited Slot Topic Z94',
+      objective: 'Execute Education slot for Week 1',
+      coreCopy: 'Practical refill station planning guide tailored for workplace operations teams.',
+      cta: 'Read guide',
+      contentType: 'TEXT_POST',
+      contentPlanId: plan.id,
+      slotId: slot.id,
+      platforms: ['LINKEDIN'],
+      generateWithAi: false,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(slotDraftRes.status, 201, `Z94: Slot draft after Edit Slot must succeed on 1st attempt: ${JSON.stringify(slotDraftRes.data)}`);
+  assert.equal(slotDraftRes.data.contentItem.slotId, slot.id);
+
+  const badSlotRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'No Match Stale Slot',
+      objective: 'Verify specific error on deleted slotId',
+      coreCopy: 'Clean office hydration tips for sustainability coordinators and facilities managers.',
+      cta: 'Learn more',
+      contentType: 'TEXT_POST',
+      slotId: '00000000-0000-4000-8000-000000000099',
+      platforms: ['LINKEDIN'],
+      generateWithAi: false,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(badSlotRes.status, 400, 'Z94: Stale slotId must return specific 400 ValidationError, never raw P2003');
+  assert.match(String(badSlotRes.data?.error?.message || ''), /slot.*updated or removed/i);
+
+  // Z97 + CAPTION_VARIANTS: AI Caption Variants returns 3 distinct options and does not double-embed trailing CTA
+  const capRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      topic: 'Refill Station Guide',
+      objective: 'Offer 3 distinct social caption options for workplace sustainability teams',
+      contentType: 'CAPTION_VARIANTS',
+      platforms: ['LINKEDIN'],
+      generateWithAi: true,
+      generateVisualCard: false,
+      submitForApproval: false,
+    },
+  });
+  assert.equal(capRes.status, 201);
+  const capVer = capRes.data.contentItem.versions[0];
+  const capVariant = capVer.platformVariants[0];
+  assert.ok(/option\s*1/i.test(capVer.coreCopy) && /option\s*2/i.test(capVer.coreCopy) && /option\s*3/i.test(capVer.coreCopy), 'Minor: CAPTION_VARIANTS must provide 3 distinct labeled options');
+  if (capVariant.cta) {
+    const blocks = String(capVariant.copy || '').trim().split(/\n{2,}/);
+    assert.notEqual(
+      blocks[blocks.length - 1]?.toLowerCase().replace(/[.!?]+$/g, '').trim(),
+      String(capVariant.cta).toLowerCase().replace(/[.!?]+$/g, '').trim(),
+      'Z97: Variant copy must not end with duplicate standalone CTA when cta field carries it'
+    );
+  }
+
+  // Z98: "Simulate a $1,500 ad budget... Do not publish anything." routes to AD_SIMULATION, never PUBLISH_PREP
+  const convRes = await api('/conversations', {
+    method: 'POST',
+    token,
+    body: { brandId, title: 'Z98 Routing Thread' },
+  });
+  assert.equal(convRes.status, 201);
+  const msgRes = await api(`/conversations/${convRes.data.conversation.id}/messages`, {
+    method: 'POST',
+    token,
+    body: {
+      message: 'Simulate a $1,500 ad budget across LinkedIn and Instagram for 30 days. Do not publish anything.',
+    },
+  });
+  assert.ok([200, 201].includes(msgRes.status), `Expected 200/201, got ${msgRes.status}: ${JSON.stringify(msgRes.data)}`);
+  const routedIntent = msgRes.data?.workflow?.intent || msgRes.data?.assistantMessage?.intent;
+  assert.equal(routedIntent, 'AD_SIMULATION', `Z98: Expected AD_SIMULATION, got ${routedIntent}`);
+
+  // Z99: Saving campaign brief v2 withdraws stale PENDING v1 approval
+  const camp = await prisma.campaign.create({
+    data: { tenantId, businessId, brandId, name: 'Z99 Campaign', status: 'IN_REVIEW', currentVersion: 1 },
+  });
+  await prisma.campaignVersion.create({
+    data: {
+      tenantId,
+      campaignId: camp.id,
+      version: 1,
+      objective: 'Launch refill station initiative for corporate offices',
+      audience: 'Facilities managers',
+      coreMessage: 'Durable steel bottles for office teams',
+      offerCta: 'Explore options',
+      channels: ['LINKEDIN'],
+      rationale: 'Initial campaign brief rationale for Z99 supersede check.',
+      status: 'IN_REVIEW',
+    },
+  });
+  const campV1App = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CAMPAIGN',
+      objectId: camp.id,
+      objectVersion: 1,
+      title: 'Campaign: Z99 Campaign',
+      summary: 'v1 review',
+      status: 'PENDING',
+      requestedById: userId,
+    },
+  });
+  const { updateCampaignRecord } = await import('../src/services/campaignService.js');
+  const campV2 = await updateCampaignRecord({
+    tenantId,
+    campaignId: camp.id,
+    versionPayload: { objective: 'Updated v2 refill station launch objective for teams' },
+    userId,
+  });
+  assert.equal(campV2.currentVersion, 2);
+  const campV1After = await prisma.approval.findUnique({ where: { id: campV1App.id } });
+  assert.equal(campV1After.status, 'WITHDRAWN', 'Z99: Saving campaign v2 must withdraw stale v1 PENDING approval');
+  assert.equal(campV1After.policy, 'SUPERSEDED_BY_V2');
+});

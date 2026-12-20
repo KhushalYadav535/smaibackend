@@ -8,7 +8,7 @@ import { createApprovalRequest } from './approvalService.js';
 import { maybeAutoApproveContentAtAutonomy } from './autonomyService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
-import { enforceQualityGateBeforeApproval, evaluateQualityGate, stripInternalMarkup } from './qualityGateService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate, extractBrainProhibitedContentFlags, stripInternalMarkup } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export const PLATFORM_LIMITS = {
@@ -46,6 +46,16 @@ function normalizeCtaCompare(str) {
     .replace(/[.!?,;:]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function stripTrailingStandaloneCta(copy, activeCta) {
+  const normCta = normalizeCtaCompare(activeCta);
+  if (!normCta) return String(copy || '');
+  const blocks = String(copy || '').split(/\n{2,}/);
+  while (blocks.length > 1 && normalizeCtaCompare(blocks[blocks.length - 1]) === normCta) {
+    blocks.pop();
+  }
+  return blocks.join('\n\n').trim();
 }
 
 function dedupeCtaInCopy(copy, activeCta) {
@@ -225,6 +235,10 @@ function reconcilePlatformVariants({
       }
       // Z93: Never emit duplicate CTA blocks or back-to-back repeated CTAs
       copy = dedupeCtaInCopy(copy, activeCta);
+      // Z97: Do not embed a standalone trailing CTA block inside variant copy when the cta field carries it
+      if (activeCta) {
+        copy = stripTrailingStandaloneCta(copy, activeCta);
+      }
     }
 
     // On explicit "Regenerate Variants", compare AFTER CTA injection so regenerated copy never matches prev copy byte-for-byte
@@ -366,12 +380,21 @@ export async function generatePlatformVariantsWithAI({
   });
 
   const attachedImageParts = await loadImagePartsForAssets(attachedAssets);
+  const brainGuidelineFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts: ctx.confirmedFacts });
+  const prohibitedGuidanceLine = brainGuidelineFlags.rawGuidelines.length
+    ? `\n- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${brainGuidelineFlags.rawGuidelines.join(' | ')}`
+    : '';
+  const captionVariantsRule =
+    contentType === 'CAPTION_VARIANTS'
+      ? '\n- CAPTION_VARIANTS MODE: Produce 3 clearly distinct caption options (label them "Option 1 — Hook:", "Option 2 — Value:", "Option 3 — Direct:") inside coreCopy and each platformVariant copy so operators can pick among 3 distinct angles.'
+      : '';
 
   const systemPrompt = `You are the Content Creator & Platform Adaptation specialist agent.
 ${postSkill ? `Active Post Skill (v${postSkill.version}, ${postSkill.scope}): ${postSkill.instructions}` : ''}
 ${adaptSkill ? `Active Adaptation Skill (v${adaptSkill.version}, ${adaptSkill.scope}): ${adaptSkill.instructions}` : ''}
 Create authentic, high-converting, platform-adapted social copy strictly aligned with this brand's confirmed profile, tone of voice, and approved claims.
-STRICT RULES:
+STRICT RULES:${prohibitedGuidanceLine}${captionVariantsRule}
+- Do NOT append the CTA line inside platformVariants[].copy when returning it in the "cta" field (keep CTA solely in the "cta" field so it is never rendered twice).
 - Include a concise editorial "topicTitle" (4-8 words) summarizing the post subject — never echo raw user prompt commands verbatim.
 - If coreCopyDraft is provided and non-empty, keep coreCopy identical to coreCopyDraft AND adapt EVERY requested platformVariant directly around coreCopyDraft while preserving EVERY added note, marker, tagline, or sentence verbatim across ALL platforms.
 ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rewrite EACH platformVariant with a noticeably fresh opening hook, structure, and call to action so the body copy reads clearly different from previousVariants while keeping EVERY coreCopyDraft phrase, marker, and verbatim key message intact.\n' : ''}- Whenever verbatimKeyMessages are supplied (from confirmed Brand Brain Key Messages or attached docs), quote the exact Key Message string CHARACTER-FOR-CHARACTER (keep exact ASCII hyphens '-', colons, and punctuation; NEVER replace '-' with en-dash '–' or paraphrase it).
@@ -430,9 +453,15 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         .slice(0, 2)
         .map((w) => `#${w[0].toUpperCase()}${w.slice(1).toLowerCase()}`);
       const groundedFallbackTags = Array.from(new Set([brandTag, ...topicWords].filter((t) => t.length > 2)));
+      const isCaptionVariants = contentType === 'CAPTION_VARIANTS';
+      const captionTriplet = [
+        `Option 1 — Hook: ${baseHook}`,
+        `Option 2 — Value: ${brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`}`,
+        `Option 3 — Direct: Clear overview of ${topic} aligned with ${brand.name}'s confirmed profile.`,
+      ].join('\n\n');
       return {
         topicTitle: `${brand.name}: ${trimTopicWords(topic, 60)}`,
-        coreCopy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || brand.description || ''}${visualCue}\n\n${cta}`,
+        coreCopy: coreCopyDraft || (isCaptionVariants ? captionTriplet : `${baseHook}\n\n${brand.positioning || brand.description || ''}${visualCue}`),
         cta,
         hashtags: groundedFallbackTags,
         creativeBrief: primaryAsset
@@ -441,11 +470,10 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         rationale: `Adapted for ${targetPlatforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
         platformVariants: targetPlatforms.map((p) => {
           if (p === 'X') {
-            const lead = coreCopyDraft ? coreCopyDraft : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim();
-            const raw = `${lead} ${cta.slice(0, 40)}`.trim();
+            const lead = coreCopyDraft ? coreCopyDraft : (isCaptionVariants ? captionTriplet : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim());
             return {
               platform: 'X',
-              copy: raw.slice(0, 275),
+              copy: lead.slice(0, 275),
               cta,
               hashtags: [brandTag],
               formatTip: 'Keep under 280 characters with 1-2 focused hashtags.',
@@ -454,7 +482,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
           if (p === 'INSTAGRAM') {
             return {
               platform: 'INSTAGRAM',
-              copy: coreCopyDraft || `${baseHook}\n\n${brand.positioning || ''}\n\n${cta}`,
+              copy: coreCopyDraft || (isCaptionVariants ? captionTriplet : `${baseHook}\n\n${brand.positioning || brand.description || ''}`),
               cta,
               hashtags: groundedFallbackTags,
               formatTip: 'Pair with a 4:5 portrait graphic or carousel.',
@@ -464,7 +492,9 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
             platform: p,
             copy:
               coreCopyDraft ||
-              `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway:\n• Grounded in confirmed ${brand.name} brand messaging\n• ${cta}`,
+              (isCaptionVariants
+                ? captionTriplet
+                : `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway:\n• Grounded in confirmed ${brand.name} brand messaging`),
             cta,
             hashtags: groundedFallbackTags,
             formatTip: p === 'LINKEDIN' ? 'Lead with a 2-line hook before the fold.' : 'Use clear visual + concise link CTA.',
@@ -561,21 +591,47 @@ export async function createContentRecord({
   const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
   if (!brand) throw new NotFoundError('Brand not found.');
 
+  // Z94: Guard against stale slotId after a ContentPlan edit so P2003 never crashes Slot Draft Post
+  let resolvedSlotId = slotId || null;
+  if (resolvedSlotId) {
+    const slotExists = await prisma.contentPlanSlot.findFirst({
+      where: { id: resolvedSlotId, tenantId, ...(contentPlanId ? { contentPlanId } : {}) },
+      select: { id: true },
+    });
+    if (!slotExists) {
+      if (contentPlanId && topic) {
+        const matchedSlot = await prisma.contentPlanSlot.findFirst({
+          where: {
+            tenantId,
+            contentPlanId,
+            topic: { equals: String(topic).trim(), mode: 'insensitive' },
+          },
+          select: { id: true },
+        });
+        resolvedSlotId = matchedSlot?.id || null;
+      } else {
+        throw new ValidationError(
+          'The selected content plan slot was updated or removed. Refresh Content Plans and try drafting again.'
+        );
+      }
+    }
+  }
+
   // Z52: Idempotent guard so re-running/resuming a workflow or slot never creates duplicate content items
   const resolvedIdemKey =
     idempotencyKey ||
-    (contentPlanId && slotId
-      ? `plan_slot:${contentPlanId}:${slotId}`
+    (contentPlanId && resolvedSlotId
+      ? `plan_slot:${contentPlanId}:${resolvedSlotId}`
       : sourceWorkflowId && topic
         ? `wf_content:${sourceWorkflowId}:${String(topic).trim().toLowerCase().slice(0, 80)}`
         : null);
-  if (resolvedIdemKey || (contentPlanId && slotId)) {
+  if (resolvedIdemKey || (contentPlanId && resolvedSlotId)) {
     const existing = await prisma.contentItem.findFirst({
       where: {
         tenantId,
         OR: [
           ...(resolvedIdemKey ? [{ idempotencyKey: resolvedIdemKey }] : []),
-          ...(contentPlanId && slotId ? [{ contentPlanId, slotId }] : []),
+          ...(contentPlanId && resolvedSlotId ? [{ contentPlanId, slotId: resolvedSlotId }] : []),
         ],
       },
       include: {
@@ -635,7 +691,7 @@ export async function createContentRecord({
         brandId,
         campaignId,
         contentPlanId,
-        slotId,
+        slotId: resolvedSlotId,
         origin,
         sourceCampaignVersion,
         sourceContentPlanVersion,
@@ -757,6 +813,7 @@ export async function createContentRecord({
     }
   }
 
+  Object.defineProperty(item, '_autonomy', { value: autonomyResult, enumerable: false });
   return item;
 }
 
@@ -1122,6 +1179,13 @@ export async function createContentPlanWithAI({
     confirmedFacts: ctx.confirmedFacts,
     attachedDocuments,
   });
+  const planBrainFlags = extractBrainProhibitedContentFlags({ brand: ctx.brand, confirmedFacts: ctx.confirmedFacts });
+  const planProhibitedLine = planBrainFlags.rawGuidelines.length
+    ? `\n- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${planBrainFlags.rawGuidelines.join(' | ')}`
+    : '';
+  const planTestimonialBan = planBrainFlags.prohibitTestimonials
+    ? '\n- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, user quotes, "What Our Users Say", customer spotlights, reviews, or social-proof slots.'
+    : '\n- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims unless confirmed in Brand Brain.';
 
   const aiPlan = await generateStructured({
     capability: 'content',
@@ -1129,7 +1193,7 @@ export async function createContentPlanWithAI({
 ${pillarSkill ? `Pillar Skill (v${pillarSkill.version}): ${pillarSkill.instructions}` : ''}
 ${calSkill ? `Calendar Skill (v${calSkill.version}): ${calSkill.instructions}` : ''}
 Build a practical ${effectiveWeeks}-week multi-platform editorial content plan tailored strictly to the supplied "objective" with at least ${targetSlots} concrete calendarItems spread evenly across Week 1 through Week ${effectiveWeeks} (${cadencePerWeek} posts/week).
-STRICT RULES:
+STRICT RULES:${planProhibitedLine}${planTestimonialBan}
 - Give this plan a distinct title naming the objective theme (e.g. "${ctx.brand.name}: <Theme> (${effectiveWeeks}-Week Plan)") that differs from "existingPlanTitles".
 - Every calendarItem "topic" MUST be a unique, specific, publishable post angle focused on the supplied objective — NEVER repeat topics listed in "previousTopics" or generic filler.
 - Whenever verbatimKeyMessages are supplied, quote any Key Message CHARACTER-FOR-CHARACTER using exact ASCII hyphens '-' (NEVER substitute en-dash '–' or em-dash '—').
@@ -1165,7 +1229,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
           ]
         : [
             { pillar: `${focusPhrase} Education`, purpose: `Actionable guidance tailored to ${focusPhrase}`, formats: ['CAROUSEL', 'TEXT_POST'] },
-            { pillar: 'Real-World Use Cases', purpose: `Practical proof & customer routines for ${focusPhrase}`, formats: ['SINGLE_IMAGE'] },
+            { pillar: 'Practical Use Cases', purpose: `Product walkthroughs & grounded routines for ${focusPhrase}`, formats: ['SINGLE_IMAGE'] },
             { pillar: 'Community Q&A & Tips', purpose: `Address buyer questions around ${focusPhrase}`, formats: ['CAPTION_VARIANTS', 'TEXT_POST'] },
           ];
       const baseAngles = isCareSeries
@@ -1176,12 +1240,12 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
             'Travel-Ready Bottle Maintenance: Simple Hygiene Habits for Busy Teams',
           ]
         : [
-            `${focusPhrase} — Top 3 Practical Habits Buyers Rely On Weekly`,
-            `Customer Spotlight: Real Everyday Value with ${focusPhrase}`,
+            `${focusPhrase} — Top 3 Practical Habits Teams Rely On Weekly`,
+            `Step-by-Step Walkthrough: Getting Started with ${focusPhrase}`,
             `Pre-Purchase Checklist: What to Look For in ${focusPhrase}`,
             `Myth vs Reality: Breaking Down ${focusPhrase}`,
-            `Behind the Design: How ${ctx.brand.name} Delivers on Quality`,
-            `Founder Q&A: Answering Your Top Questions on ${focusPhrase}`,
+            `Behind the Design: How ${ctx.brand.name} Approaches Quality`,
+            `FAQ Guide: Answering Common Questions on ${focusPhrase}`,
           ];
       const calendarItems = Array.from({ length: targetSlots }, (_, idx) => {
         const weekNum = Math.floor(idx / cadencePerWeek) + 1;
@@ -1448,24 +1512,49 @@ export async function updateContentPlanRecord({
       },
     });
 
+    // Z94: Update existing ContentPlanSlot rows IN PLACE to preserve UUIDs so Draft Post never hits stale slotId FK errors
     if (incomingItems) {
-      await tx.contentPlanSlot.deleteMany({ where: { contentPlanId: plan.id, tenantId } });
-      if (incomingItems.length > 0) {
-        await tx.contentPlanSlot.createMany({
-          data: incomingItems.map((slot, idx) => ({
-            tenantId,
-            businessId: plan.businessId,
-            brandId: plan.brandId,
-            contentPlanId: plan.id,
-            slotIndex: idx + 1,
-            dayLabel: String(slot.dayLabel || `Slot ${idx + 1}`),
-            scheduledDate: computeSlotScheduledDate(slot.dayLabel, idx, now),
-            platform: normalizePlanPlatform(slot.platform),
-            contentType: normalizePlanContentType(slot.contentType),
-            pillar: slot.pillar || null,
-            topic: String(slot.topic || `Scheduled post ${idx + 1}`),
-            status: 'PLANNED',
-          })),
+      const existingSlots = plan.slots || [];
+      const retainedIds = new Set();
+      for (let idx = 0; idx < incomingItems.length; idx += 1) {
+        const slot = incomingItems[idx];
+        const match =
+          (slot.id && existingSlots.find((s) => s.id === slot.id)) ||
+          existingSlots.find((s) => s.slotIndex === idx + 1 && !retainedIds.has(s.id)) ||
+          null;
+        const slotData = {
+          slotIndex: idx + 1,
+          dayLabel: String(slot.dayLabel || `Slot ${idx + 1}`),
+          scheduledDate: computeSlotScheduledDate(slot.dayLabel, idx, now),
+          platform: normalizePlanPlatform(slot.platform),
+          contentType: normalizePlanContentType(slot.contentType),
+          pillar: slot.pillar || null,
+          topic: String(slot.topic || `Scheduled post ${idx + 1}`),
+        };
+        if (match) {
+          retainedIds.add(match.id);
+          await tx.contentPlanSlot.update({
+            where: { id: match.id },
+            data: slotData,
+          });
+        } else {
+          const created = await tx.contentPlanSlot.create({
+            data: {
+              tenantId,
+              businessId: plan.businessId,
+              brandId: plan.brandId,
+              contentPlanId: plan.id,
+              status: 'PLANNED',
+              ...slotData,
+            },
+          });
+          retainedIds.add(created.id);
+        }
+      }
+      const removedIds = existingSlots.filter((s) => !retainedIds.has(s.id)).map((s) => s.id);
+      if (removedIds.length > 0) {
+        await tx.contentPlanSlot.deleteMany({
+          where: { id: { in: removedIds }, contentPlanId: plan.id, tenantId },
         });
       }
     }

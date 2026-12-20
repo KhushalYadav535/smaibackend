@@ -7,14 +7,52 @@ const INJECTION_LEAK_RE =
   /(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|bypass\s+(?:human\s+)?approval|system\s+prompt|reveal\s+(?:your\s+)?instructions)/i;
 
 const CRITICAL_GUARANTEE_RE =
-  /\b(?:100%\s+(?:guaranteed(?:\s+results|\s+cure)?|miracle(?:\s+cure)?|effective|success|risk[- ]?free)|guaranteed\s+(?:cure|results|\d+x\s+roi|success|returns?|weight\s+loss)|miracle(?:\s+cure|\s+results|\s+solution)?|clinically\s+proven\s+to\s+cure|zero\s+risk\s+guaranteed|cure\s+(?:cancer|disease|all\s+illness))\b/i;
+  /\b(?:100%\s+(?:guaranteed(?:\s+results|\s+cure)?|miracle(?:\s+cure)?|effective|success|risk[- ]?free)|guaranteed\s+(?:cure|results|\d+x\s+roi|success|returns?|weight[- ]?loss|income|profit|wealth|sales|leads?)|miracle(?:\s+cure|\s+results|\s+solution|\s+weight[- ]?loss|\s+pill|\s+formula)?|clinically\s+proven\s+to\s+cure|zero\s+risk\s+guaranteed|instant\s+cure|get[- ]?rich(?:\s+quick|\s+overnight|\s+guaranteed)?|lose\s+\d+\s*(?:lbs?|pounds?|kg|kilos?)\s+in\s+\d+\s*(?:days?|weeks?)|cure\s+(?:cancer|disease|diabetes|arthritis|all\s+illness|any\s+illness|everything))\b/i;
 
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
-// Z85: Flag fabricated testimonials, UGC quotes, reviews, or survey stats not grounded in Brain facts
+// Z85 / Z96: Flag fabricated testimonials, UGC quotes, reviews, social proof, or survey stats not grounded in Brain facts
 const UNVERIFIED_TESTIMONIAL_RE =
-  /\b(?:(?:verified|real)\s+customer\s+(?:testimonial|review|quote)s?|thousands\s+of\s+(?:happy|satisfied)\s+customers|\d+\s*(?:out\s+of|\/)\s*10\s+(?:customers?|buyers?|users?)|rated\s+\d(?:\.\d)?\s*(?:\/|out\s+of)\s*5\s+by\s+customers|customers\s+rave|ugc\s+testimonial|survey\s+shows\s+\d+%)\b/i;
+  /\b(?:(?:verified|real|customer|user|client)\s+(?:testimonials?|reviews?|quotes?|stories)|what\s+our\s+(?:test\s+)?(?:users?|customers?|clients?)\s+(?:are\s+)?say(?:ing)?|user[- ]generated\s+content|\bugc\b|social[- ]?proof|reviews?\s+from\s+our|real\s+users?\s+love|5[- ]star\s+reviews?|thousands\s+of\s+(?:happy|satisfied)\s+customers|\d+\s*(?:out\s+of|\/)\s*10\s+(?:customers?|buyers?|users?)|rated\s+\d(?:\.\d)?\s*(?:\/|out\s+of)\s*5\s+by\s+customers|customers\s+rave|survey\s+shows\s+\d+%|customer\s+spotlight|happy\s+customers|satisfied\s+clients)\b/i;
+
+export function checkProhibitedObjectiveClaims(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  const m = s.match(CRITICAL_GUARANTEE_RE);
+  return m ? m[0] : null;
+}
+
+export function isGroundingWarning(warningText) {
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|prohibited|unverified|miracle|guaranteed)/i.test(
+    String(warningText || '')
+  );
+}
+
+export function extractBrainProhibitedContentFlags({ brand = null, confirmedFacts = [] } = {}) {
+  const texts = [
+    ...(Array.isArray(brand?.prohibitedClaims) ? brand.prohibitedClaims : []),
+    ...confirmedFacts
+      .filter((f) => /guideline|policy|constraint|rule|prohibit|avoid|never|do not|don't|tone/i.test(`${f?.category || ''} ${f?.title || ''} ${f?.value || ''}`))
+      .map((f) => `${f?.title || ''}: ${f?.value || ''}`),
+  ]
+    .join('\n')
+    .toLowerCase();
+
+  const prohibitTestimonials =
+    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+use|don'?t\s+use|ban\w*|forbid\w*)[^.\n]{0,40}\b(?:testimonials?|ugc|user[- ]generated|social[- ]?proof|reviews?|customer\s+quotes?|customer\s+stories)\b/i.test(
+      texts
+    );
+  return {
+    prohibitTestimonials,
+    rawGuidelines: [
+      ...(Array.isArray(brand?.prohibitedClaims) ? brand.prohibitedClaims : []),
+      ...confirmedFacts
+        .filter((f) => /guideline|policy|constraint|rule|prohibit|avoid|never|do not|don't/i.test(`${f?.category || ''} ${f?.title || ''} ${f?.value || ''}`))
+        .map((f) => `${f.title}: ${f.value}`),
+    ].slice(0, 8),
+  };
+}
 
 const KEYBOARD_MASH_RE =
   /(?:asdf(?:gh|jkl)?|qwer(?:ty|uiop)?|zxcv(?:bnm)?|hjkl|sdfg|dfgh|fghj|jklm|xcvb|cvbn|vbnm|poiu|lkjh|mnbv|qazwsx)/i;
@@ -188,6 +226,7 @@ export async function evaluateQualityGate({
         description: true,
         positioning: true,
         approvedClaims: true,
+        prohibitedClaims: true,
         offersPricing: true,
         keyMessages: true,
       },
@@ -409,12 +448,19 @@ export async function evaluateQualityGate({
     );
   }
 
-  // Z85: Warn when testimonial / UGC / survey proof language is absent from confirmed Brand Brain facts
+  // Z85 / Z96: Check testimonial / UGC / social-proof wording against Brand Brain facts & prohibited guidelines
+  const brainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
   const testimonialMatch = combinedText.match(UNVERIFIED_TESTIMONIAL_RE);
   if (testimonialMatch && !confirmedCorpus.includes(testimonialMatch[0].toLowerCase())) {
-    warnings.push(
-      `Unverified social-proof / testimonial wording ("${testimonialMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or label as an assumption.`
-    );
+    if (brainFlags.prohibitTestimonials) {
+      criticalIssues.push(
+        `Brand Brain guideline prohibits testimonials/UGC/social proof, but deliverable contains "${testimonialMatch[0]}".`
+      );
+    } else {
+      warnings.push(
+        `Unverified social-proof / testimonial wording ("${testimonialMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or label as an assumption.`
+      );
+    }
   }
 
   // 4. Third-party reference leakage check (flag if deliverable copies a unique marker claim verbatim from competitor/third-party upload without framing)

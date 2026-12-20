@@ -307,6 +307,7 @@ export async function updateCampaignRecord({
     editQa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
   }
 
+  let withdrawnApprovalIds = [];
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
       await tx.campaignVersion.create({
@@ -320,6 +321,24 @@ export async function updateCampaignRecord({
           createdById: userId,
         },
       });
+      // Z99: Withdraw stale PENDING approvals for older campaign versions when saving a newer brief version
+      const staleApprovals = await tx.approval.findMany({
+        where: {
+          tenantId,
+          objectType: 'CAMPAIGN',
+          objectId: campaign.id,
+          status: 'PENDING',
+          objectVersion: { lt: targetVersion },
+        },
+        select: { id: true },
+      });
+      withdrawnApprovalIds = staleApprovals.map((a) => a.id);
+      if (withdrawnApprovalIds.length > 0) {
+        await tx.approval.updateMany({
+          where: { id: { in: withdrawnApprovalIds }, tenantId },
+          data: { status: 'WITHDRAWN', policy: `SUPERSEDED_BY_V${targetVersion}` },
+        });
+      }
     } else if (latest) {
       await tx.campaignVersion.update({
         where: { id: latest.id },
@@ -340,6 +359,15 @@ export async function updateCampaignRecord({
       },
     });
   });
+
+  if (withdrawnApprovalIds.length > 0) {
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId: campaign.brandId,
+      approvalIds: withdrawnApprovalIds,
+      title: `Campaign: ${updated.name}`,
+    }).catch(() => {});
+  }
 
   if (needsNewVersion) {
     await propagateUpstreamNeedsReview({

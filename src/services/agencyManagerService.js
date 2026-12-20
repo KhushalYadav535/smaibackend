@@ -392,7 +392,12 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
     };
   }
 
+  const publishIsNegated =
+    /\b(?:do\s+not|don'?t|never|without|no|not\s+ready\s+to)\s+(?:auto[- ]?)?(?:publish|push\s+live|go\s+live|schedule)\b/i.test(
+      lower
+    );
   if (
+    !publishIsNegated &&
     /\b(publish|go live|ready to publish|schedule post|export package)\b/i.test(lower) &&
     !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|plan)\b/i.test(lower)
   ) {
@@ -872,7 +877,7 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
 - STRATEGY NON-LOOP RULE: NEVER classify as intent="STRATEGY" when an approved/active strategy already exists and the client references it ("based on our active strategy", "strategy is approved", "without regenerating the strategy") OR asks to move forward to next steps. If the client asks what the next steps are or asks to recommend a campaign opportunity, use intent="GENERAL_QUESTION". If the client explicitly instructs to move forward/proceed to the next phase after an approved strategy, advance downstream to "CAMPAIGN" (if no campaign exists yet) or "CONTENT_PLAN" / "POST_GENERATION". Choose "STRATEGY" ONLY when creating or updating a marketing strategy.
 - CONSULTATIVE ADVICE & ONBOARDING: Open-ended strategic discussions, "Suggest next marketing focus", recommending what to approve first, or onboarding conversations MUST be classified as intent="GENERAL_QUESTION" unless the user asks to create/generate a specific strategy, campaign plan, content plan, post, or simulation. When the client shares new brand/business/audience/objective facts to remember, classify as intent="PROFILE_UPDATE".
 - RESEARCH ROUTING RULE: Any request asking for latest/recent news, current headlines, live web sources/links, citations, competitor analysis, or market/industry trends MUST be classified as intent="RESEARCH" (riskClass="RECOMMENDATION") with extractedParams.researchCategory set appropriately — NEVER classify these as GENERAL_QUESTION.
-- CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — even if the post topic mentions words like "launch" or "campaign".
+- CRITICAL ROUTING RULE: Any request asking to publish, push live, go live, schedule publishing, or prepare an already-approved/ready post or content item is ALWAYS intent="PUBLISH_PREP" (riskClass="EXTERNAL_ACTION"), NEVER "CAMPAIGN" and NEVER "POST_GENERATION" — EXCEPT when publishing is explicitly negated ("do not publish", "don't publish", "never publish", "without publishing") or when the user asks to simulate/forecast an ad budget, in which case NEVER pick "PUBLISH_PREP" (choose "AD_SIMULATION" for budget simulations).
 - PERFORMANCE_ANALYSIS vs AD_SIMULATION RULE: Questions asking to analyze performance, identify top-performing channels, CTR, CPC, CPL, cost per lead, or imported metrics are ALWAYS intent="PERFORMANCE_ANALYSIS". Only pick "AD_SIMULATION" when the user explicitly asks to simulate, forecast, or model a hypothetical ad budget/spend scenario.
 - Ask at most ONE focused clarification question ONLY if material information (like core objective for a vague 2-word strategy/campaign request, or budget for ad simulation) is genuinely missing and NOT already in confirmed Brand Brain facts.
 - If the user provided enough context OR is answering a pending clarification question, set needsClarification: false and extract parameters cleanly.
@@ -958,10 +963,47 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
     };
   }
 
-  // Deterministic publish-routing backstop so "publish ... approved launch post" never misroutes to CAMPAIGN or POST_GENERATION
-  if (
+  // Z98: Deterministic publish-routing backstop respecting negated "do not publish" & simulation priority
+  const msgNegatesPublish =
+    /\b(?:do\s+not|don'?t|never|without|not\s+ready\s+to)\s+(?:auto[- ]?)?(?:publish|push\s+live|go\s+live|schedule)\b/i.test(
+      messageText
+    );
+  const msgRequestsAdSim =
+    /\b(?:simulat(?:e|ion|ing)|forecast|project(?:ion|ed)?|hypothetical|model\s+(?:an?\s+)?ad)\b/i.test(messageText) &&
+    /\b(?:budget|spend|ad|ads|campaign|\$\s*\d+)\b/i.test(messageText);
+  if (!regenerateReply && !pendingClarification && msgNegatesPublish && msgRequestsAdSim) {
+    const { parsedBudget, parsedDurationDays, channel, mentionedChannels } = extractAdParameters(
+      messageText,
+      ctx.brand.preferredChannels
+    );
+    analysis = {
+      ...analysis,
+      intent: 'AD_SIMULATION',
+      riskClass: 'RECOMMENDATION',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: {
+        ...(analysis.extractedParams || {}),
+        objective: messageText,
+        channel: channel || 'MULTI_CHANNEL',
+        adChannels: mentionedChannels?.length >= 2 ? mentionedChannels : null,
+        budget: parsedBudget || 1500,
+        durationDays: parsedDurationDays || 30,
+      },
+    };
+  } else if (!regenerateReply && !pendingClarification && msgNegatesPublish && analysis.intent === 'PUBLISH_PREP') {
+    analysis = {
+      ...analysis,
+      intent: 'GENERAL_QUESTION',
+      riskClass: 'INFORMATIONAL',
+      needsClarification: false,
+      clarificationQuestion: null,
+      extractedParams: { ...(analysis.extractedParams || {}), objective: messageText },
+    };
+  } else if (
     !regenerateReply &&
     !pendingClarification &&
+    !msgNegatesPublish &&
     /\b(publish|export\s+(?:ready\s+)?package|ready\s+to\s+publish|go\s+live|push\s+live)\b/i.test(messageText) &&
     !/\b(create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|plan)\b/i.test(messageText)
   ) {
