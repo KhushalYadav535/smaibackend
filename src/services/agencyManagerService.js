@@ -1459,11 +1459,15 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
       return suggestions.slice(0, 3);
     };
 
+    const nowDate = new Date();
+    const currentDateReadable = nowDate.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+    const currentDateIso = nowDate.toISOString().slice(0, 10);
     const textRes = await generateText({
       capability: 'default',
       temperature: allowDuplicate || regenerateReply ? 0.65 : 0.35,
       systemPrompt: `${AGENCY_MANAGER_CORE_PROMPT}
 
+Current date: ${currentDateReadable} (${currentDateIso}). Never cite obsolete 2020–2024 knowledge cutoffs.
 Active client brand: "${ctx.brand.name}" (Business: "${ctx.business?.name || 'Client Business'}").
 Remember:
 - Use the supplied relationshipMemory (clientConfirmed vs sourceVerified vs unconfirmedOrInferred facts) accurately — never repeat questions already confirmed, never treat AI-inferred/unconfirmed facts as confirmed, and never mention other brands.

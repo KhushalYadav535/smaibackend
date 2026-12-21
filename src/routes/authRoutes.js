@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, invalidateAuthCache, requireRole, signAuthToken } from '../middleware/auth.js';
+import { getAccessibleBrandIds } from '../middleware/scope.js';
 import { recordAudit } from '../services/auditService.js';
 import { ConflictError, NotFoundError, UnauthorizedError, ValidationError } from '../utils/errors.js';
 
@@ -234,7 +235,11 @@ router.post('/auth/register', async (req, res) => {
 });
 
 async function loadWorkspacePayload(tenantId, knownTenant = null, userId = null, userRole = null) {
-  const isRestrictedRole = Boolean(userId && userRole && !['OWNER', 'ADMIN'].includes(userRole));
+  const accessibleBrandIds = userId
+    ? await getAccessibleBrandIds({ tenantId, userId, userRole })
+    : null;
+  const accessibleSet = Array.isArray(accessibleBrandIds) ? new Set(accessibleBrandIds) : null;
+
   const [tenantRow, rawBusinesses, pendingApprovalsList, rawNotifications] = await Promise.all([
     knownTenant ? Promise.resolve(knownTenant) : prisma.tenant.findUnique({ where: { id: tenantId } }),
     prisma.business.findMany({
@@ -242,7 +247,6 @@ async function loadWorkspacePayload(tenantId, knownTenant = null, userId = null,
       include: {
         brands: {
           orderBy: { createdAt: 'asc' },
-          ...(isRestrictedRole ? { include: { brandMemberships: { select: { userId: true } } } } : {}),
         },
       },
       orderBy: { createdAt: 'asc' },
@@ -259,19 +263,12 @@ async function loadWorkspacePayload(tenantId, knownTenant = null, userId = null,
     }),
   ]);
 
-  // Z117: Restrict visible businesses/brands to assigned brands only for non-admin members
-  const businesses = isRestrictedRole
+  // Z124 / Z117: Restrict visible businesses/brands strictly to assigned brands when member has brand assignments
+  const businesses = accessibleSet
     ? rawBusinesses
         .map((biz) => ({
           ...biz,
-          brands: (biz.brands || [])
-            .filter(
-              (br) =>
-                !Array.isArray(br.brandMemberships) ||
-                br.brandMemberships.length === 0 ||
-                br.brandMemberships.some((m) => m.userId === userId)
-            )
-            .map(({ brandMemberships: _bm, ...rest }) => rest),
+          brands: (biz.brands || []).filter((br) => accessibleSet.has(br.id)),
         }))
         .filter((biz) => biz.brands.length > 0)
     : rawBusinesses;

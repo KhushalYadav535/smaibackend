@@ -8640,3 +8640,202 @@ test('49. Run 29 QA fixes (TEST30): Z116 VIEWER 403 on workflow cancel & thread 
   assert.equal(expRes.data.exportPackage.platformVariants[0].copy, 'Approved v1 copy ready for manual export.');
   assert.ok(String(expRes.data.exportPackage.sourceVersionNote || '').includes('v1'));
 });
+
+test('50. Run 30 QA fixes (TEST31): Z124 restricted VIEWER/APPROVER assigned to Brand B cannot see unrestricted Brand A (0 memberships) anywhere in login/me/switcher/chats/notifications/approvals/APIs, Z125 scheduler completes promptly without blocking on workflows, Z126 strategy approval skips auto-campaign when manual campaign exists', async () => {
+  const { createCampaignRecord } = await import('../src/services/campaignService.js');
+
+  const uniq = `r30_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run30 ${uniq}`,
+      businessName: `Run30 Biz ${uniq}`,
+      brandName: `Verdant Home ${uniq}`,
+      name: 'Run30 Owner',
+      email: `r30_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const ownerToken = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandA = reg.data.defaultBrandId; // Deliberately has ZERO BrandMemberships!
+  const ownerId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: `TEST31 Brand ${uniq}`, description: 'Assigned restricted brand.' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandB = brandBRes.data.brand.id;
+
+  const vwEmail = `r30_vw_${uniq}@example.com`;
+  const apEmail = `r30_ap_${uniq}@example.com`;
+  const invVw = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run30 Viewer', email: vwEmail, password: 'Password123!', role: 'VIEWER' },
+  });
+  const invAp = await api('/team/members', {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: 'Run30 Approver', email: apEmail, password: 'Password123!', role: 'APPROVER' },
+  });
+  assert.equal(invVw.status, 201);
+  assert.equal(invAp.status, 201);
+
+  // Assign BOTH VIEWER and APPROVER exclusively to Brand B (TEST31). Brand A (Verdant Home) stays at 0 memberships!
+  assert.equal(
+    (await api(`/brands/${brandB}/members`, { method: 'POST', token: ownerToken, body: { userId: invVw.data.member.userId, role: 'VIEWER' } })).status,
+    201
+  );
+  assert.equal(
+    (await api(`/brands/${brandB}/members`, { method: 'POST', token: ownerToken, body: { userId: invAp.data.member.userId, role: 'APPROVER' } })).status,
+    201
+  );
+
+  // Seed chat, notification, and pending approval on Brand A (Verdant Home) AND Brand B (TEST31)
+  const convA = await api('/conversations', { method: 'POST', token: ownerToken, body: { brandId: brandA, title: 'Verdant Secret Thread' } });
+  const convB = await api('/conversations', { method: 'POST', token: ownerToken, body: { brandId: brandB, title: 'TEST31 Allowed Thread' } });
+  assert.equal(convA.status, 201);
+  assert.equal(convB.status, 201);
+
+  await prisma.notification.createMany({
+    data: [
+      { tenantId, brandId: brandA, type: 'PROACTIVE_REMINDER', title: 'Verdant Secret Alert', message: 'Should be hidden', isRead: false },
+      { tenantId, brandId: brandB, type: 'PROACTIVE_REMINDER', title: 'TEST31 Allowed Alert', message: 'Should be visible', isRead: false },
+    ],
+  });
+
+  const cA = await createContentRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    topic: 'Verdant Hidden Content',
+    objective: 'Verify restricted members cannot see Brand A approvals',
+    platforms: ['LINKEDIN'],
+    userId: ownerId,
+    versionPayload: { coreCopy: 'Hidden Brand A copy.', cta: 'View', platformVariants: [{ platform: 'LINKEDIN', copy: 'Hidden Brand A copy.' }] },
+  });
+  await prisma.contentItem.update({ where: { id: cA.id }, data: { status: 'IN_REVIEW' } });
+  await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandA,
+      objectType: 'CONTENT',
+      objectId: cA.id,
+      objectVersion: 1,
+      title: 'Verdant Secret Approval',
+      summary: 'Hidden from restricted TEST31 member',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+
+  // Z124: Verify BOTH restricted VIEWER and restricted APPROVER land on Brand B only and NEVER see Brand A
+  for (const [label, email] of [['VIEWER', vwEmail], ['APPROVER', apEmail]]) {
+    const login = await api('/auth/login', { method: 'POST', body: { email, password: 'Password123!' } });
+    assert.equal(login.status, 200);
+    const tok = login.data.token;
+    assert.deepEqual(
+      login.data.businesses.flatMap((b) => b.brands.map((br) => br.id)),
+      [brandB],
+      `Z124 ${label}: /auth/login must return ONLY Brand B even though Brand A has 0 memberships`
+    );
+    assert.equal(login.data.counts.pendingApprovals, 0, `Z124 ${label}: must not count Brand A pending approvals`);
+    assert.equal(login.data.counts.unreadNotifications, 1, `Z124 ${label}: must count only Brand B unread notification`);
+
+    const me = await api('/me', { token: tok });
+    assert.deepEqual(me.data.businesses.flatMap((b) => b.brands.map((br) => br.id)), [brandB]);
+
+    assert.equal((await api(`/brands/${brandA}`, { token: tok })).status, 403, `Z124 ${label}: direct GET Brand A must return 403`);
+
+    const convs = await api('/conversations', { token: tok });
+    assert.ok(convs.data.conversations.every((c) => c.brandId === brandB), `Z124 ${label}: /conversations must exclude Brand A`);
+
+    const apps = await api('/approvals', { token: tok });
+    assert.ok(apps.data.approvals.every((a) => a.brandId === brandB), `Z124 ${label}: /approvals must exclude Brand A`);
+
+    const notifs = await api('/notifications?scope=all', { token: tok });
+    assert.ok(notifs.data.notifications.every((n) => n.brandId === brandB), `Z124 ${label}: /notifications?scope=all must exclude Brand A`);
+  }
+
+  // OWNER still sees both brands
+  const ownerMe = await api('/me', { token: ownerToken });
+  const ownerBrands = ownerMe.data.businesses.flatMap((b) => b.brands.map((br) => br.id));
+  assert.ok(ownerBrands.includes(brandA) && ownerBrands.includes(brandB), 'Z124: OWNER must still see both brands');
+
+  // Z125: Run Scheduled Checks responds promptly without hanging on workflow execution
+  const t0 = Date.now();
+  const schedRes = await api('/tenant/scheduler/run', { method: 'POST', token: ownerToken, body: { respectQuietHours: false } });
+  const elapsed = Date.now() - t0;
+  assert.equal(schedRes.status, 200);
+  assert.ok(elapsed < 25000, `Z125: /tenant/scheduler/run took ${elapsed}ms, expected <25s`);
+
+  // Z126: Approving strategy MUST NOT spawn duplicate auto-campaign/approval when manual campaign already exists
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandB,
+    title: 'Z126 Strategy',
+    userId: ownerId,
+    versionPayload: {
+      summary: 'Focused sustainable launch strategy for enterprise offices.',
+      objectives: ['Drive qualified demo inquiries over Q1'],
+      audience: 'Workplace sustainability leads',
+      positioning: 'Durable refillable hydration systems',
+      channelPriorities: ['LINKEDIN'],
+      contentPillars: ['Sustainability metrics', 'Setup guides'],
+    },
+  });
+  await prisma.marketingStrategy.update({ where: { id: strat.id }, data: { status: 'IN_REVIEW' } });
+  const stratApproval = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandB,
+      objectType: 'STRATEGY',
+      objectId: strat.id,
+      objectVersion: 1,
+      title: 'Z126 Strategy Approval',
+      summary: 'Approve strategy with existing manual campaign',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+  await createCampaignRecord({
+    tenantId,
+    businessId,
+    brandId: brandB,
+    strategyId: strat.id,
+    sourceStrategyVersion: 1,
+    origin: 'CLIENT_SUPPLIED',
+    name: 'Z126 Manual Campaign',
+    sourceWorkflowId: null,
+    userId: ownerId,
+    versionPayload: {
+      objective: 'Drive qualified office pilot requests across Q1.',
+      audience: 'Sustainability directors',
+      coreMessage: 'Switch offices from single-use plastic to refillable stations.',
+      offerCta: 'Request a pilot quote',
+      channels: ['LINKEDIN'],
+    },
+    submitForApproval: false,
+  });
+
+  const apTok = (await api('/auth/login', { method: 'POST', body: { email: apEmail, password: 'Password123!' } })).data.token;
+  const dec = await api(`/approvals/${stratApproval.id}/decision`, {
+    method: 'POST',
+    token: apTok,
+    body: { decision: 'APPROVED', comments: 'Approve strategy — manual campaign already exists' },
+  });
+  assert.equal(dec.status, 200);
+  const campCount = await prisma.campaign.count({ where: { tenantId, brandId: brandB, strategyId: strat.id } });
+  assert.equal(campCount, 1, 'Z126: Must not auto-create duplicate campaign when manual campaign exists');
+  const campApprovals = await prisma.approval.count({ where: { tenantId, brandId: brandB, objectType: 'CAMPAIGN' } });
+  assert.equal(campApprovals, 0, 'Z126: Must not auto-create duplicate campaign approval when manual campaign exists');
+});

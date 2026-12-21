@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { env } from '../config/env.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
-import { assertBrandScope, assertBusinessScope } from '../middleware/scope.js';
+import { assertBrandScope, assertBusinessScope, getAccessibleBrandIds } from '../middleware/scope.js';
 import { recordAudit } from '../services/auditService.js';
 import { computeBrandReadiness } from '../services/onboardingGateService.js';
 import { exchangeMetaLongLivedPageTokens, sanitizeSocialAccount } from '../services/tokenVaultService.js';
@@ -63,29 +63,24 @@ const BrandSchema = z.object({
 });
 
 router.get('/businesses', async (req, res) => {
-  const isRestrictedRole = !['OWNER', 'ADMIN'].includes(req.auth.role);
+  const accessibleIds = await getAccessibleBrandIds({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+  });
+  const accessibleSet = Array.isArray(accessibleIds) ? new Set(accessibleIds) : null;
   const rawBusinesses = await prisma.business.findMany({
     where: { tenantId: req.auth.tenantId },
     include: {
-      brands: {
-        orderBy: { createdAt: 'asc' },
-        ...(isRestrictedRole ? { include: { brandMemberships: { select: { userId: true } } } } : {}),
-      },
+      brands: { orderBy: { createdAt: 'asc' } },
     },
     orderBy: { createdAt: 'asc' },
   });
-  const businesses = isRestrictedRole
+  const businesses = accessibleSet
     ? rawBusinesses
         .map((biz) => ({
           ...biz,
-          brands: (biz.brands || [])
-            .filter(
-              (br) =>
-                !Array.isArray(br.brandMemberships) ||
-                br.brandMemberships.length === 0 ||
-                br.brandMemberships.some((m) => m.userId === req.auth.userId)
-            )
-            .map(({ brandMemberships: _bm, ...rest }) => rest),
+          brands: (biz.brands || []).filter((br) => accessibleSet.has(br.id)),
         }))
         .filter((biz) => biz.brands.length > 0)
     : rawBusinesses;
@@ -359,25 +354,19 @@ router.post('/businesses/:businessId/brands', requireRole('OWNER', 'ADMIN', 'OPE
 });
 
 router.get('/brands', async (req, res) => {
-  const isRestrictedRole = !['OWNER', 'ADMIN'].includes(req.auth.role);
-  const rawBrands = await prisma.brand.findMany({
-    where: { tenantId: req.auth.tenantId },
-    include: {
-      business: { select: { id: true, name: true } },
-      ...(isRestrictedRole ? { brandMemberships: { select: { userId: true } } } : {}),
+  const accessibleIds = await getAccessibleBrandIds({
+    tenantId: req.auth.tenantId,
+    userId: req.auth.userId,
+    userRole: req.auth.role,
+  });
+  const brands = await prisma.brand.findMany({
+    where: {
+      tenantId: req.auth.tenantId,
+      ...(Array.isArray(accessibleIds) ? { id: { in: accessibleIds } } : {}),
     },
+    include: { business: { select: { id: true, name: true } } },
     orderBy: { createdAt: 'asc' },
   });
-  const brands = isRestrictedRole
-    ? rawBrands
-        .filter(
-          (br) =>
-            !Array.isArray(br.brandMemberships) ||
-            br.brandMemberships.length === 0 ||
-            br.brandMemberships.some((m) => m.userId === req.auth.userId)
-        )
-        .map(({ brandMemberships: _bm, ...rest }) => rest)
-    : rawBrands;
   res.json({ brands });
 });
 

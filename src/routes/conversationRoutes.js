@@ -3,7 +3,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
-import { assertBrandScope } from '../middleware/scope.js';
+import { assertBrandScope, getAccessibleBrandIds } from '../middleware/scope.js';
 import { handleAgencyConversationMessage } from '../services/agencyManagerService.js';
 import { getAgencyManagerBriefing } from '../services/agencyMemoryService.js';
 import { saveUploadedCreativeAsset } from '../services/assetService.js';
@@ -27,8 +27,15 @@ router.get('/brands/:brandId/agency-briefing', async (req, res) => {
 
 router.get('/conversations', async (req, res) => {
   const { brandId, status } = req.query;
+  let accessibleBrandIds = null;
   if (brandId) {
     await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+  } else {
+    accessibleBrandIds = await getAccessibleBrandIds({
+      tenantId: req.auth.tenantId,
+      userId: req.auth.userId,
+      userRole: req.auth.role,
+    });
   }
   const normalizedStatus = status ? String(status).toUpperCase().trim() : 'ACTIVE';
   const effectiveStatus = ['ACTIVE', 'ARCHIVED'].includes(normalizedStatus) ? normalizedStatus : 'ACTIVE';
@@ -36,7 +43,11 @@ router.get('/conversations', async (req, res) => {
     where: {
       tenantId: req.auth.tenantId,
       status: effectiveStatus,
-      ...(brandId ? { brandId: String(brandId) } : {}),
+      ...(brandId
+        ? { brandId: String(brandId) }
+        : Array.isArray(accessibleBrandIds)
+        ? { brandId: { in: accessibleBrandIds } }
+        : {}),
     },
     include: {
       brand: { select: { id: true, name: true } },

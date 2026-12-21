@@ -306,6 +306,28 @@ export async function enqueueNextStageInTransaction({
     return { workflow: null, created: false, skippedReason: 'NO_SUCCESSOR_STAGE' };
   }
 
+  // Z126: Do not auto-spawn a duplicate campaign workflow or campaign approval on strategy approval
+  // when ANY non-cancelled campaign (manual OR automated) is already linked to that strategy.
+  if (nextStage === 'campaign') {
+    const existingCampaign = await tx.campaign.findFirst({
+      where: {
+        tenantId: approval.tenantId,
+        brandId: approval.brandId,
+        strategyId: approval.objectId,
+        status: { notIn: ['CANCELLED'] },
+      },
+      select: { id: true, name: true, status: true },
+    });
+    if (existingCampaign) {
+      return {
+        workflow: null,
+        created: false,
+        skippedReason: 'CAMPAIGN_ALREADY_EXISTS',
+        existingCampaignId: existingCampaign.id,
+      };
+    }
+  }
+
   // Z75 / Z82 policy: Enforce at most ONE active non-rejected ContentPlan per (brandId, sourceStrategyVersion)
   // on automated campaign-approval dispatch so approving a second campaign never silently spawns extra plans.
   if (nextStage === 'content_calendar') {

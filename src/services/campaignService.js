@@ -60,16 +60,23 @@ export async function createCampaignRecord({
     resolvedStrategyVersion = linkedStrat?.currentVersion ?? null;
   }
 
-  // Z121: Prevent duplicate automated campaigns/approvals for the same (brand, strategy, strategyVersion)
-  if (origin === 'AGENCY_GENERATED' && sourceWorkflowId && resolvedStrategyId && resolvedStrategyVersion !== null) {
-    const existingAuto = await prisma.campaign.findFirst({
+  // Z121 / Z126: Prevent duplicate automated campaigns/approvals for the same (brand, strategy, strategyVersion)
+  // whether the existing non-cancelled campaign was created manually or by an automated workflow.
+  if (origin === 'AGENCY_GENERATED' && sourceWorkflowId && resolvedStrategyId) {
+    const existingForStrategy = await prisma.campaign.findFirst({
       where: {
         tenantId,
         brandId,
         strategyId: resolvedStrategyId,
-        sourceStrategyVersion: resolvedStrategyVersion,
-        sourceWorkflowId: { not: null },
         status: { notIn: ['CANCELLED'] },
+        ...(resolvedStrategyVersion !== null
+          ? {
+              OR: [
+                { sourceStrategyVersion: resolvedStrategyVersion },
+                { sourceStrategyVersion: null },
+              ],
+            }
+          : {}),
       },
       include: {
         versions: { orderBy: { version: 'desc' } },
@@ -77,7 +84,7 @@ export async function createCampaignRecord({
       },
       orderBy: { createdAt: 'desc' },
     });
-    if (existingAuto) return existingAuto;
+    if (existingForStrategy) return existingForStrategy;
   }
 
   let qa;

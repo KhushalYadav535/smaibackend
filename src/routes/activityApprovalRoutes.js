@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
-import { assertBrandScope } from '../middleware/scope.js';
+import { assertBrandScope, getAccessibleBrandIds } from '../middleware/scope.js';
 import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
 import { syncAndCleanupNotifications } from '../services/auditService.js';
 import { cancelWorkflowChain, pauseWorkflowChain, resumeWorkflowChain } from '../services/marketingDeliveryService.js';
@@ -156,13 +156,24 @@ router.post('/activities/:activityId/retry', requireRole('OWNER', 'ADMIN', 'OPER
 
 router.get('/approvals', async (req, res) => {
   const { brandId, status } = req.query;
+  let accessibleBrandIds = null;
   if (brandId) {
-    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
+    await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId, req.auth.role);
+  } else {
+    accessibleBrandIds = await getAccessibleBrandIds({
+      tenantId: req.auth.tenantId,
+      userId: req.auth.userId,
+      userRole: req.auth.role,
+    });
   }
   const approvals = await prisma.approval.findMany({
     where: {
       tenantId: req.auth.tenantId,
-      ...(brandId ? { brandId: String(brandId) } : {}),
+      ...(brandId
+        ? { brandId: String(brandId) }
+        : Array.isArray(accessibleBrandIds)
+        ? { brandId: { in: accessibleBrandIds } }
+        : {}),
       ...(status ? { status: String(status) } : {}),
     },
     include: {
@@ -289,14 +300,25 @@ router.get('/notifications', async (req, res) => {
   await syncAndCleanupNotifications(req.auth.tenantId);
   const requestedBrandId = req.query.brandId ? String(req.query.brandId).trim() : null;
   const scopeAll = String(req.query.scope || '').toLowerCase() === 'all';
+  let accessibleBrandIds = null;
   if (requestedBrandId && !scopeAll) {
     await assertBrandScope(req.auth.tenantId, requestedBrandId, req.auth.userId, req.auth.role);
+  } else {
+    accessibleBrandIds = await getAccessibleBrandIds({
+      tenantId: req.auth.tenantId,
+      userId: req.auth.userId,
+      userRole: req.auth.role,
+    });
   }
   const [rawNotifications, activeBrands, pendingApprovalsList] = await Promise.all([
     prisma.notification.findMany({
       where: {
         tenantId: req.auth.tenantId,
-        ...(requestedBrandId && !scopeAll ? { brandId: requestedBrandId } : {}),
+        ...(requestedBrandId && !scopeAll
+          ? { brandId: requestedBrandId }
+          : Array.isArray(accessibleBrandIds)
+          ? { brandId: { in: accessibleBrandIds } }
+          : {}),
       },
       orderBy: { createdAt: 'desc' },
       take: 500,
@@ -456,15 +478,42 @@ router.post('/tenant/scheduler/run', requireRole('OWNER', 'ADMIN', 'OPERATOR'), 
       overrideMetricsDays: z.number().int().min(0).max(365).nullable().optional(),
     })
     .parse(req.body || {});
-  const result = await runAllScheduledChecks({
+  // Z125: Dispatch recovered workflows asynchronously & cap HTTP wait so Run Scheduled Checks never hangs >3.5m.
+  const dispatchedWorkflowIds = [];
+  const checkPromise = runAllScheduledChecks({
     tenantId: req.auth.tenantId,
     triggerSource: 'MANUAL_ADMIN',
     respectQuietHours: input.respectQuietHours ?? true,
     overrideApprovalHours: input.overrideApprovalHours ?? null,
     overrideMetricsDays: input.overrideMetricsDays ?? null,
-    runWorkflowFn: (wfId) => runWorkflow(wfId, req.correlationId),
+    runWorkflowFn: (wfId) => {
+      dispatchedWorkflowIds.push(wfId);
+      setImmediate(() => {
+        runWorkflow(wfId, req.correlationId).catch(() => {});
+      });
+    },
   });
-  res.json(result);
+  let timeoutHandle = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timeoutHandle = setTimeout(() => resolve({ __timedOut: true }), 20_000);
+  });
+  try {
+    const result = await Promise.race([checkPromise, timeoutPromise]);
+    if (result?.__timedOut) {
+      return res.json({
+        timedOut: true,
+        dispatchedWorkflowCount: dispatchedWorkflowIds.length,
+        reconciliation: { recoveredCount: dispatchedWorkflowIds.length },
+        message: 'Scheduled checks took longer than 20s and are continuing in the background.',
+      });
+    }
+    return res.json({
+      ...result,
+      dispatchedWorkflowCount: dispatchedWorkflowIds.length,
+    });
+  } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+  }
 });
 
 export default router;
