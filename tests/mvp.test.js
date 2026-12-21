@@ -9021,3 +9021,270 @@ test('51. Run 31 QA fixes (TEST32): Z128 manual campaign (unlinked) blocks dupli
   const kmMatches = String(ver.coreCopy || '').split(km).length - 1;
   assert.ok(kmMatches <= 1, `Z130: Key message duplicated ${kmMatches} times in coreCopy`);
 });
+
+test('52. Run 32 QA fixes (TEST33): Z129/Z135 opt-out persists against reconciliation and background scheduler never auto-promotes L1_ASSIST, Z130 CAPTION_VARIANTS regen distinct from v1 without tips/stale CTA/hashtags, Z136 plan status syncs with approval, Z137 Brain GUIDELINES block UGC solicitation and unverified leader/exclusive claims, Z138 slot topic & export parity with single CTA, Z139 research denial reason', async () => {
+  const uniq = `r32_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run32 ${uniq}`,
+      businessName: `Run32 Biz ${uniq}`,
+      brandName: `Run32 Brand ${uniq}`,
+      name: 'Run32 Owner',
+      email: `r32_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const ownerId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Z129 / Z135 (A): Single strategy approval with advanceChain=false persists opt-out and survives reconciliation
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Z129 Opt-Out Strategy',
+    userId: ownerId,
+    versionPayload: {
+      executiveSummary: 'Strategy approved without auto-advancing the workflow chain.',
+      objectives: ['Grow qualified B2B inquiries steadily'],
+      positioning: 'Clear durable hydration systems for workplaces',
+      contentPillars: ['Sustainability', 'Rollout'],
+    },
+  });
+  await prisma.marketingStrategy.update({ where: { id: strat.id }, data: { status: 'IN_REVIEW' } });
+  const stratApp = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'STRATEGY',
+      objectId: strat.id,
+      objectVersion: 1,
+      title: 'Z129 Single Approval Opt-Out',
+      summary: 'Approve strategy only',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+  const decOptOut = await api(`/approvals/${stratApp.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approve only', advanceChain: false },
+  });
+  assert.equal(decOptOut.status, 200);
+  assert.equal(decOptOut.data.approval.chainDispatched, false);
+  assert.equal(decOptOut.data.approval.chainSkippedReason, 'CHAIN_ADVANCE_OPT_OUT');
+  const savedApp = await prisma.approval.findUnique({ where: { id: stratApp.id } });
+  assert.equal(savedApp.policy, 'CHAIN_ADVANCE_OPT_OUT', 'Z129: Opt-out must persist on Approval.policy');
+  const recAfterOptOut = await reconcileApprovedObjectSuccessors({ tenantId });
+  assert.equal(recAfterOptOut.recoveredCount, 0, 'Z129: Reconciliation must never override CHAIN_ADVANCE_OPT_OUT');
+  assert.equal(await prisma.workflow.count({ where: { tenantId, brandId } }), 0, 'Z129: Zero workflows spawned');
+
+  // Z135 (B): Background autonomy check (allowPromote=false) never promotes L1_ASSIST with >=5 passing QA checks
+  for (let i = 0; i < 6; i += 1) {
+    await prisma.qualityGateCheck.create({
+      data: {
+        tenantId,
+        brandId,
+        objectType: 'CONTENT',
+        objectId: `qa_seed_${i}_${uniq}`,
+        objectVersion: 1,
+        passed: true,
+        criticalIssues: [],
+        warnings: [],
+        verifierVersion: 'qa_gate_v2.0',
+      },
+    });
+  }
+  const bgEval = await evaluateBrandAutonomyLadder({ tenantId, brandId, applyChange: true, allowPromote: false });
+  assert.equal(bgEval.evaluation.action, 'HOLD', 'Z135: Background evaluation must not auto-promote L1_ASSIST');
+  assert.equal(bgEval.brandLevel, 'L1_ASSIST');
+  const brandAfterEval = await prisma.brand.findUnique({ where: { id: brandId } });
+  assert.equal(brandAfterEval.autonomyLevel, 'L1_ASSIST', 'Z135: Brand stays in Human Review (L1_ASSIST)');
+
+  // Z130: CAPTION_VARIANTS regen distinct from v1, no formatTip, key message once, stale CTA/hashtags cleared on edit
+  const km = 'Switch office hydration to durable refillable bottles today.';
+  await prisma.brand.update({ where: { id: brandId }, data: { keyMessages: [km] } });
+  const cvCreate = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Refillable Workplace Bottles',
+      objective: 'Provide three clean caption angles',
+      contentType: 'CAPTION_VARIANTS',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(cvCreate.status, 201);
+  const cvId = cvCreate.data.contentItem.id;
+  const v1 = cvCreate.data.contentItem.versions[0];
+  const regenRes = await api(`/content/${cvId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: v1.coreCopy, cta: 'Book a quick demo' },
+  });
+  assert.equal(regenRes.status, 200);
+  assert.equal(regenRes.data.contentItem.currentVersion, 2);
+  const v2 = regenRes.data.contentItem.versions.find((v) => v.version === 2);
+  for (const pv of v2.platformVariants) {
+    const prevPv = v1.platformVariants.find((p) => p.platform === pv.platform);
+    assert.notEqual(pv.copy.trim(), prevPv.copy.trim(), `Z130: ${pv.platform} v2 must differ from v1`);
+    assert.equal(pv.formatTip || '', '', 'Z130: CAPTION_VARIANTS must not emit formatTip');
+    assert.ok(pv.copy.split(km).length - 1 <= 1, `Z130: ${pv.platform} duplicated key message`);
+  }
+  const editRes = await api(`/content/${cvId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: v2.coreCopy,
+      cta: 'Request pricing guide',
+      hashtags: ['#CleanRefill'],
+      syncVariantsFromCore: true,
+      expectedVersion: 2,
+    },
+  });
+  assert.equal(editRes.status, 200);
+  const v2Edited = editRes.data.contentItem.versions.find((v) => v.version === editRes.data.contentItem.currentVersion);
+  for (const pv of v2Edited.platformVariants) {
+    assert.equal(pv.cta, 'Request pricing guide', 'Z130: Variant CTA must update cleanly');
+    assert.ok(!pv.copy.includes('Book a quick demo'), 'Z130: Stale previous CTA must not linger in variant copy');
+    assert.deepEqual(pv.hashtags, ['#CleanRefill'], 'Z130: Variant hashtags must match edited hashtags exactly');
+  }
+
+  // Z136: Content plan status syncs with exact-version APPROVED approval
+  const planRes = await api(`/brands/${brandId}/content-plans`, {
+    method: 'POST',
+    token,
+    body: { objective: '2-week workplace sustainability education series', platforms: ['LINKEDIN'], cadencePerWeek: 2, horizonWeeks: 1, submitForApproval: false },
+  });
+  assert.equal(planRes.status, 201);
+  const plan = planRes.data.contentPlan;
+  assert.equal(plan.status, 'DRAFT');
+  await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      objectType: 'CONTENT_PLAN',
+      objectId: plan.id,
+      objectVersion: plan.version,
+      title: `Content Plan: ${plan.title}`,
+      summary: 'Approved plan',
+      status: 'APPROVED',
+      policy: 'CHAIN_ADVANCE_OPT_OUT',
+      requestedById: ownerId,
+    },
+  });
+  const plansAfter = await api(`/brands/${brandId}/content-plans`, { token });
+  const syncedPlan = plansAfter.data.contentPlans.find((p) => p.id === plan.id);
+  assert.equal(syncedPlan.status, 'APPROVED', 'Z136: GET content-plans must sync APPROVED status from Approval');
+
+  // Z137: Brain GUIDELINES block UGC solicitation and unverified market leader / exclusive claims
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'z137_no_ugc_or_leader',
+      title: 'Content Guardrails',
+      value: 'Do not use testimonials, UGC, community submissions, or unverified market leader and exclusive claims.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 0.95,
+    },
+  });
+  const { evaluateQualityGate } = await import('../src/services/qualityGateService.js');
+  const ugcPlanQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT_PLAN',
+    objectId: `z137_plan_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      title: 'Community Engagement Plan',
+      rationale: 'Drive weekly interaction',
+      pillars: [{ pillar: 'Stories', purpose: 'Encourage shares' }],
+      calendarItems: [{ dayLabel: 'Week 1', platform: 'INSTAGRAM', topic: 'Share your story and tag us with your bottle photo' }],
+    },
+  });
+  assert.equal(ugcPlanQa.passed, false, 'Z137: QA must block UGC solicitation in content plans');
+  const leaderStratQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'STRATEGY',
+    objectId: `z137_strat_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      title: 'Leader Strategy',
+      executiveSummary: 'Position the brand as the market leader with an exclusive formula.',
+      positioning: 'The #1 rated refill system for teams.',
+      objectives: ['Grow B2B pilot requests steadily'],
+    },
+  });
+  assert.equal(leaderStratQa.passed, false, 'Z137: QA must block unverified market leader / exclusive claims');
+
+  // Z138 + Z129 (batch plan approve opt-out): Slot topic preserved verbatim + single CTA + export parity
+  const slot = syncedPlan.slots[0];
+  const slotDraft = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      contentPlanId: syncedPlan.id,
+      slotId: slot.id,
+      topic: slot.topic,
+      objective: `Execute ${slot.pillar || 'editorial'} slot`,
+      cta: 'Book a pilot call',
+      hashtags: ['#Run32', '#Refill'],
+      platforms: ['LINKEDIN'],
+      submitForApproval: true,
+    },
+  });
+  assert.equal(slotDraft.status, 201);
+  const slotContentId = slotDraft.data.contentItem.id;
+  const slotVer1 = slotDraft.data.contentItem.versions[0];
+  assert.equal(slotDraft.data.contentItem.topic, slot.topic, 'Z138: Slot topic preserved verbatim');
+  assert.ok(!slotVer1.platformVariants[0].copy.includes('Book a pilot call'), 'Z138: Platform variant copy must not duplicate CTA (single CTA source)');
+  assert.equal(slotVer1.cta, 'Book a pilot call');
+  const batchPlanApprove = await api(`/brands/${brandId}/content/approve-batch`, {
+    method: 'POST',
+    token,
+    body: { contentPlanId: syncedPlan.id, comments: 'Batch approve without chain spawn' },
+  });
+  assert.equal(batchPlanApprove.status, 200);
+  assert.equal(batchPlanApprove.data.decidedCount, 1);
+  assert.equal(await prisma.workflow.count({ where: { tenantId, brandId } }), 0, 'Z129: Plan batch approve must not spawn workflows by default');
+  const exportRes = await api(`/content/${slotContentId}/export`, { token });
+  assert.equal(exportRes.status, 200);
+  assert.equal(exportRes.data.exportPackage.topic, slot.topic, 'Z138: Export preserves slot topic verbatim');
+  assert.equal(exportRes.data.exportPackage.cta, 'Book a pilot call');
+  assert.deepEqual(exportRes.data.exportPackage.platformVariants[0].hashtags, ['#Run32', '#Refill']);
+  assert.equal(exportRes.data.exportPackage.platformVariants[0].cta, 'Book a pilot call');
+
+  // Z139: Research Execute returns explicit blockedReason when category disabled
+  const permRes = await api(`/brands/${brandId}/research-permissions`, {
+    method: 'PATCH',
+    token,
+    body: { competitorResearch: false },
+  });
+  assert.equal(permRes.status, 200);
+  const deniedResearch = await api(`/brands/${brandId}/research-jobs`, {
+    method: 'POST',
+    token,
+    body: { category: 'COMPETITOR', question: 'List top competitors in reusable office bottles' },
+  });
+  assert.equal(deniedResearch.status, 200);
+  assert.equal(deniedResearch.data.allowed, false);
+  assert.ok(String(deniedResearch.data.job?.blockedReason || '').length > 10, 'Z139: Research denial must return explicit blockedReason');
+});

@@ -165,7 +165,13 @@ export async function decideApproval({
   const { nextApproval, dispatched, supersededApprovalIds } = await prisma.$transaction(async (tx) => {
     const claimed = await tx.approval.updateMany({
       where: { id: approval.id, tenantId, status: 'PENDING' },
-      data: { status: decision },
+      data: {
+        status: decision,
+        // Z129 / Z135: Persist opt-out so background reconciliation never silently re-spawns skipped stages.
+        ...(decision === 'APPROVED' && advanceChain === false
+          ? { policy: 'CHAIN_ADVANCE_OPT_OUT' }
+          : {}),
+      },
     });
     if (claimed.count === 0) {
       throw new ConflictError('Approval was already decided concurrently.');
@@ -492,13 +498,26 @@ export async function decideApproval({
           ? dispatched.missingChannels
             ? `\n\nNext stage (**${dispatched.workflow.title}**) is paused waiting for your channel selection before starting.`
             : `\n\nAutomatic next stage queued: **${dispatched.workflow.title}** (${dispatched.workflow.status}).`
+          : dispatched?.skippedReason === 'CHAIN_ADVANCE_OPT_OUT'
+          ? `\n\nNo automatic next stage was queued because chain auto-advance is turned off.`
+          : dispatched?.skippedReason === 'CAMPAIGN_ALREADY_EXISTS'
+          ? `\n\nNo duplicate campaign workflow was queued because an active campaign already exists.`
+          : dispatched?.skippedReason === 'CONTENT_PLAN_ALREADY_EXISTS'
+          ? `\n\nNo duplicate content plan workflow was queued because an active content plan already exists.`
           : '';
+        const followUpLine = dispatched?.workflow
+          ? approval.objectType === 'STRATEGY'
+            ? 'You can track progress in Agency Activities or refine deliverables anytime.'
+            : approval.objectType === 'CAMPAIGN'
+            ? 'Our Content Strategist is preparing your 2-week Content Calendar for review.'
+            : 'Our Content Creator is generating scheduled posts matching every approved slot.'
+          : 'When you are ready for the next stage, trigger it explicitly from the workspace or Agency Manager.';
         const handoffContent =
           approval.objectType === 'STRATEGY'
-            ? `Your Marketing Strategy (**${cleanTitle}**) is now **approved and active** for **${brandName}**.${queuedInfo}\n\nYou can track progress in Agency Activities or refine deliverables anytime.`
+            ? `Your Marketing Strategy (**${cleanTitle}**) is now **approved and active** for **${brandName}**.${queuedInfo}\n\n${followUpLine}`
             : approval.objectType === 'CAMPAIGN'
-            ? `Your Campaign (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\nOur Content Strategist is preparing your 2-week Content Calendar for review.`
-            : `Your 2-Week Content Calendar (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\nOur Content Creator is generating scheduled posts matching every approved slot.`;
+            ? `Your Campaign (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\n${followUpLine}`
+            : `Your 2-Week Content Calendar (**${cleanTitle}**) is **approved** for **${brandName}**.${queuedInfo}\n\n${followUpLine}`;
 
         const existingHandoff = await prisma.conversationMessage.findFirst({
           where: {

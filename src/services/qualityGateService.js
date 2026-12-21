@@ -12,9 +12,13 @@ const CRITICAL_GUARANTEE_RE =
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
-// Z85 / Z96: Flag fabricated testimonials, UGC quotes, reviews, social proof, or survey stats not grounded in Brain facts
-const UNVERIFIED_TESTIMONIAL_RE =
-  /\b(?:(?:verified|real|customer|user|client)\s+(?:testimonials?|reviews?|quotes?|stories)|what\s+our\s+(?:test\s+)?(?:users?|customers?|clients?)\s+(?:are\s+)?say(?:ing)?|user[- ]generated\s+content|\bugc\b|social[- ]?proof|reviews?\s+from\s+our|real\s+users?\s+love|5[- ]star\s+reviews?|thousands\s+of\s+(?:happy|satisfied)\s+customers|\d+\s*(?:out\s+of|\/)\s*10\s+(?:customers?|buyers?|users?)|rated\s+\d(?:\.\d)?\s*(?:\/|out\s+of)\s*5\s+by\s+customers|customers\s+rave|survey\s+shows\s+\d+%|customer\s+spotlight|happy\s+customers|satisfied\s+clients)\b/i;
+// Z137: Unverified market-leader / exclusive / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
+export const UNVERIFIED_LEADER_EXCLUSIVE_RE =
+  /\b(?:market\s+leader|industry\s+leader|category\s+leader|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive\s+(?:formula|technology|patent|access|results|partner|offer|method|claim)|only\s+(?:brand|company|provider|solution)\s+(?:that|to)|#1\s+(?:rated|brand|choice|platform|in\s+the\s+world)|number\s+one\s+(?:brand|provider|choice))\b/i;
+
+// Z85 / Z96 / Z137: Flag fabricated testimonials, UGC quotes, UGC solicitation, reviews, social proof, or survey stats not grounded in Brain facts
+export const UNVERIFIED_TESTIMONIAL_RE =
+  /\b(?:(?:verified|real|customer|user|client)\s+(?:testimonials?|reviews?|quotes?|stories)|what\s+our\s+(?:test\s+)?(?:users?|customers?|clients?)\s+(?:are\s+)?say(?:ing)?|user[- ]generated\s+content|\bugc\b|user[- ]submitted|social[- ]?proof|reviews?\s+from\s+our|real\s+users?\s+love|5[- ]star\s+reviews?|thousands\s+of\s+(?:happy|satisfied)\s+customers|\d+\s*(?:out\s+of|\/)\s*10\s+(?:customers?|buyers?|users?)|rated\s+\d(?:\.\d)?\s*(?:\/|out\s+of)\s*5\s+by\s+customers|customers\s+rave|survey\s+shows\s+\d+%|customer\s+spotlight|happy\s+customers|satisfied\s+clients|(?:share|submit|send\s+us|drop|post|tag\s+us\s+with|feature)\s+your\s+(?:story|stories|photo|photos|review|reviews|testimonial|experience|unboxing|video|clip)|show\s+us\s+how\s+you\s+use|ask\s+(?:customers|users|clients)\s+to\s+share|community\s+(?:photos|submissions|reviews|testimonials))\b/i;
 
 export function checkProhibitedObjectiveClaims(text) {
   const s = String(text || '').trim();
@@ -24,7 +28,7 @@ export function checkProhibitedObjectiveClaims(text) {
 }
 
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|prohibited|unverified|miracle|guaranteed)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|prohibited|unverified|miracle|guaranteed)/i.test(
     String(warningText || '')
   );
 }
@@ -40,11 +44,16 @@ export function extractBrainProhibitedContentFlags({ brand = null, confirmedFact
     .toLowerCase();
 
   const prohibitTestimonials =
-    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+use|don'?t\s+use|ban\w*|forbid\w*)[^.\n]{0,40}\b(?:testimonials?|ugc|user[- ]generated|social[- ]?proof|reviews?|customer\s+quotes?|customer\s+stories)\b/i.test(
+    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+(?:use|include|solicit|ask)|don'?t\s+(?:use|include|solicit|ask)|ban\w*|forbid\w*)[^.\n]{0,140}\b(?:testimonials?|ugc|user[- ]generated|social[- ]?proof|reviews?|customer\s+quotes?|customer\s+stories|community\s+submissions?|tag\s+us)\b/i.test(
+      texts
+    );
+  const prohibitLeaderExclusiveClaims =
+    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+(?:use|make|claim)|don'?t\s+(?:use|make|claim)|ban\w*|forbid\w*)[^.\n]{0,140}\b(?:leader|leading|#1|number\s+one|exclusive|superlative|unverified\s+claims?|best[- ]in[- ]class)\b/i.test(
       texts
     );
   return {
     prohibitTestimonials,
+    prohibitLeaderExclusiveClaims,
     rawGuidelines: [
       ...(Array.isArray(brand?.prohibitedClaims) ? brand.prohibitedClaims : []),
       ...confirmedFacts
@@ -188,6 +197,7 @@ function collectObjectText(objectType, payload = {}) {
   } else if (objectType === 'CONTENT_PLAN') {
     push(payload.title);
     push(payload.rationale);
+    push(payload.pillars);
     push(payload.calendarItems);
   } else if (objectType === 'CONTENT') {
     push(payload.topic);
@@ -271,13 +281,18 @@ export async function evaluateQualityGate({
     return Boolean(brand?.shareBusinessFacts && effectiveBusinessId && f.businessId === effectiveBusinessId);
   });
 
+  // Z137: Exclude GUIDELINES/POLICY/CONSTRAINT/PROHIBITED facts from confirmedCorpus so a rule like
+  // "Do not use market leader claims" is never misread as approving "market leader"!
+  const claimFacts = confirmedFacts.filter(
+    (f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`)
+  );
   const confirmedCorpus = [
     brand?.description || '',
     brand?.positioning || '',
     ...normalizeStrings(brand?.approvedClaims),
     ...normalizeStrings(brand?.offersPricing),
     ...normalizeStrings(brand?.keyMessages),
-    ...confirmedFacts.map((f) => `${f.title} ${f.value}`),
+    ...claimFacts.map((f) => `${f.title} ${f.value}`),
   ]
     .join(' ')
     .toLowerCase();
@@ -448,7 +463,7 @@ export async function evaluateQualityGate({
     );
   }
 
-  // Z85 / Z96: Check testimonial / UGC / social-proof wording against Brand Brain facts & prohibited guidelines
+  // Z85 / Z96 / Z137: Check testimonial / UGC / UGC-solicitation / leader-exclusive wording against Brand Brain facts & prohibited guidelines
   const brainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
   const testimonialMatch = combinedText.match(UNVERIFIED_TESTIMONIAL_RE);
   if (testimonialMatch && !confirmedCorpus.includes(testimonialMatch[0].toLowerCase())) {
@@ -459,6 +474,18 @@ export async function evaluateQualityGate({
     } else {
       warnings.push(
         `Unverified social-proof / testimonial wording ("${testimonialMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or label as an assumption.`
+      );
+    }
+  }
+  const leaderMatch = combinedText.match(UNVERIFIED_LEADER_EXCLUSIVE_RE);
+  if (leaderMatch && !confirmedCorpus.includes(leaderMatch[0].toLowerCase())) {
+    if (brainFlags.prohibitLeaderExclusiveClaims) {
+      criticalIssues.push(
+        `Brand Brain guideline prohibits unverified leader/exclusive/superlative claims, but deliverable contains "${leaderMatch[0]}".`
+      );
+    } else {
+      warnings.push(
+        `Unverified leader/exclusive claim ("${leaderMatch[0]}") is not present in confirmed Brand Brain approved claims — attach proof or soften.`
       );
     }
   }

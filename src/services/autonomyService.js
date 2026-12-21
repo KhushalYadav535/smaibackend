@@ -166,7 +166,7 @@ export async function toggleTenantKillSwitch({ tenantId, active, reason = '', us
  * Evaluates measured rolling-window quality (QA pass rate, edit distance, complaint rate)
  * to recommend or apply autonomy ladder promotion/demotion (§6).
  */
-export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDays = 30, applyChange = true, correlationId = null }) {
+export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDays = 30, applyChange = true, allowPromote = true, correlationId = null }) {
   const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
   if (!brand) return null;
 
@@ -241,6 +241,9 @@ export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDay
     if (brand.autonomyOverride) {
       action = 'HOLD';
       reason = `Held at ${brand.autonomyLevel} because level is pinned by human override (unpin explicitly to re-enable auto-promotion).`;
+    } else if (!allowPromote) {
+      action = 'HOLD';
+      reason = `Held at ${brand.autonomyLevel} — background checks never auto-promote without explicit operator opt-in.`;
     } else if (cooldownActive) {
       action = 'HOLD';
       reason = `Held at ${brand.autonomyLevel} during 24h cooldown after recent autonomy change.`;

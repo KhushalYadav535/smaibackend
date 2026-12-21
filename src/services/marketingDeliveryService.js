@@ -640,6 +640,8 @@ export async function reconcileApprovedObjectSuccessors({
 
   for (const app of approvals) {
     checkedCount++;
+    // Z129 / Z135: Never override an explicit advanceChain=false opt-out recorded at approval time.
+    if (app.policy === 'CHAIN_ADVANCE_OPT_OUT') continue;
     const idemKey = buildWorkflowIdempotencyKey(app.objectType, app.objectId, app.objectVersion);
     const existingWf = await prisma.workflow.findUnique({ where: { idempotencyKey: idemKey } });
     if (existingWf) continue;

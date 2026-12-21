@@ -362,9 +362,9 @@ export async function runProactiveSensingForBrand({ tenantId, brandId, now = new
     }
   }
 
-  // Check if brand should auto-demote due to underperforming proactive actions
+  // Check if brand should auto-demote due to underperforming proactive actions (never silently auto-promote Human Review brands)
   if (created.length > 0) {
-    await evaluateBrandAutonomyLadder({ tenantId, brandId: brand.id, applyChange: true, correlationId }).catch(() => {});
+    await evaluateBrandAutonomyLadder({ tenantId, brandId: brand.id, applyChange: true, allowPromote: false, correlationId }).catch(() => {});
   }
 
   return { skipped: false, signalsCreated: created.length, autoExecuted };

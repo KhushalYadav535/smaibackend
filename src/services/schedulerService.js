@@ -547,7 +547,8 @@ export async function runAllScheduledChecks({
       ]);
       const tBrands = await prisma.brand.findMany({ where: { tenantId: t.id }, select: { id: true, autonomyLevel: true } });
       for (const tb of tBrands) {
-        await evaluateBrandAutonomyLadder({ tenantId: t.id, brandId: tb.id, applyChange: true }).catch(() => {});
+        // Z129 / Z135: Background scheduler checks may auto-demote on quality breaches but must never silently auto-promote Human Review brands.
+        await evaluateBrandAutonomyLadder({ tenantId: t.id, brandId: tb.id, applyChange: true, allowPromote: false }).catch(() => {});
         if (['L3_AUTO_PUBLISH', 'L4_FULL_LOOP'].includes(tb.autonomyLevel)) {
           await generateDailyDigest({ tenantId: t.id, brandId: tb.id, now }).catch(() => {});
         }

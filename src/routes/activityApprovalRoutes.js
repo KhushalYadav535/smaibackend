@@ -281,6 +281,7 @@ router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'AP
       decision: z.enum(['APPROVED', 'REJECTED', 'CHANGES_REQUESTED', 'WITHDRAWN']),
       comments: z.string().optional(),
       activateStrategy: z.boolean().optional(),
+      advanceChain: z.boolean().optional(),
     })
     .parse(req.body);
 
@@ -292,6 +293,7 @@ router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'AP
     decision: input.decision,
     comments: input.comments || '',
     activateStrategy: input.activateStrategy ?? true,
+    advanceChain: input.advanceChain ?? true,
     correlationId: req.correlationId,
   });
 

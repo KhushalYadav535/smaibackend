@@ -81,6 +81,38 @@ router.get('/brands/:brandId/content-plans', async (req, res) => {
     },
     orderBy: { createdAt: 'desc' },
   });
+
+  // Z136: Reconcile plan status with exact-version Approval records so APPROVED/PENDING plans never show stale DRAFT + Submit.
+  if (contentPlans.length > 0) {
+    const planApprovals = await prisma.approval.findMany({
+      where: {
+        tenantId: req.auth.tenantId,
+        brandId: brand.id,
+        objectType: 'CONTENT_PLAN',
+        objectId: { in: contentPlans.map((p) => p.id) },
+      },
+      orderBy: { updatedAt: 'desc' },
+      select: { objectId: true, objectVersion: true, status: true },
+    });
+    for (const plan of contentPlans) {
+      const exactApps = planApprovals.filter(
+        (a) => a.objectId === plan.id && a.objectVersion === plan.version
+      );
+      const hasApproved = exactApps.some((a) => a.status === 'APPROVED');
+      const hasPending = exactApps.some((a) => a.status === 'PENDING');
+      if (hasApproved && plan.status !== 'APPROVED') {
+        plan.status = 'APPROVED';
+        await prisma.$transaction([
+          prisma.contentPlan.update({ where: { id: plan.id }, data: { status: 'APPROVED' } }),
+          prisma.contentPlanSlot.updateMany({ where: { contentPlanId: plan.id, tenantId: req.auth.tenantId }, data: { status: 'APPROVED' } }),
+        ]).catch(() => {});
+      } else if (hasPending && plan.status === 'DRAFT') {
+        plan.status = 'IN_REVIEW';
+        await prisma.contentPlan.update({ where: { id: plan.id }, data: { status: 'IN_REVIEW' } }).catch(() => {});
+      }
+    }
+  }
+
   res.json({ contentPlans });
 });
 
@@ -195,6 +227,7 @@ router.post('/brands/:brandId/content/approve-batch', requireRole('OWNER', 'ADMI
       contentPlanId: z.string().uuid().nullable().optional(),
       contentIds: z.array(z.string().uuid()).optional(),
       comments: z.string().optional(),
+      advanceChain: z.boolean().optional(),
     })
     .parse(req.body || {});
   const result = await approveContentBatchForPlan({
@@ -205,6 +238,7 @@ router.post('/brands/:brandId/content/approve-batch', requireRole('OWNER', 'ADMI
     userId: req.auth.userId,
     userRole: req.auth.role,
     comments: input.comments || 'Batch approved for manual export.',
+    advanceChain: Boolean(input.advanceChain),
     correlationId: req.correlationId,
   });
   res.json(result);
@@ -282,18 +316,21 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
       coreCopyDraft: input.coreCopy || '',
     });
   } else {
-    // Z58: Manual Create Post (AI copy off) honors objective & CTA cleanly instead of emitting topic-only filler
-    const manualBody = String(input.coreCopy || '').trim()
+    // Z58 / Z138: Manual Create Post (AI copy off) honors objective & CTA in coreCopy (Z58),
+    // while keeping platformVariants[].copy free of duplicate CTA so v.cta is the single CTA source on tiles & exports (Z138).
+    const variantBaseBody = String(input.coreCopy || '').trim()
       ? String(input.coreCopy).trim()
       : [
           input.topic,
           input.objective && input.objective.trim().toLowerCase() !== input.topic.trim().toLowerCase()
             ? input.objective.trim()
             : null,
-          input.cta ? input.cta.trim() : null,
         ]
           .filter(Boolean)
           .join(' — ');
+    const manualBody = String(input.coreCopy || '').trim()
+      ? String(input.coreCopy).trim()
+      : [variantBaseBody, input.cta ? input.cta.trim() : null].filter(Boolean).join(' — ');
     versionPayload = {
       coreCopy: manualBody,
       cta: input.cta || '',
@@ -303,7 +340,7 @@ router.post('/brands/:brandId/content', requireRole('OWNER', 'ADMIN', 'OPERATOR'
         input.platformVariants ||
         selectedPlatforms.map((p) => ({
           platform: p,
-          copy: manualBody,
+          copy: variantBaseBody,
           cta: input.cta || '',
           hashtags: input.hashtags || [],
           formatTip: '',
@@ -469,6 +506,7 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
     contentType: item.contentType,
     platforms,
     coreCopyDraft: existingCoreCopy,
+    coreHashtagsOverride: Array.isArray(previousVersion?.hashtags) ? previousVersion.hashtags : null,
     ctaOverride: existingCta.trim() ? existingCta.trim() : null,
     previousCta: String(previousVersion?.cta || ''),
     previousVariants,
@@ -602,7 +640,17 @@ router.get('/content/:contentId/export', async (req, res) => {
           : null,
       platforms: item.platforms,
       coreCopy: targetVersion.coreCopy,
-      platformVariants: targetVersion.platformVariants,
+      platformVariants: (Array.isArray(targetVersion.platformVariants) ? targetVersion.platformVariants : []).map((v) => ({
+        platform: v.platform,
+        copy: v.copy,
+        cta: targetVersion.cta || v.cta || '',
+        hashtags: Array.isArray(v.hashtags)
+          ? v.hashtags
+          : Array.isArray(targetVersion.hashtags)
+          ? targetVersion.hashtags
+          : [],
+        ...(v.formatTip ? { formatTip: v.formatTip } : {}),
+      })),
       hashtags: targetVersion.hashtags,
       cta: targetVersion.cta,
       creativeBrief: targetVersion.creativeBrief,

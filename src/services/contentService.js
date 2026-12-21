@@ -8,7 +8,14 @@ import { createApprovalRequest, resolveApprovalNotifications } from './approvalS
 import { maybeAutoApproveContentAtAutonomy } from './autonomyService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
-import { enforceQualityGateBeforeApproval, evaluateQualityGate, extractBrainProhibitedContentFlags, stripInternalMarkup } from './qualityGateService.js';
+import {
+  enforceQualityGateBeforeApproval,
+  evaluateQualityGate,
+  extractBrainProhibitedContentFlags,
+  stripInternalMarkup,
+  UNVERIFIED_LEADER_EXCLUSIVE_RE,
+  UNVERIFIED_TESTIMONIAL_RE,
+} from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export const PLATFORM_LIMITS = {
@@ -152,13 +159,49 @@ export function extractVerbatimKeyMessages({
   return Array.from(new Set([...priorityCandidates, ...claimCandidates])).slice(0, 4);
 }
 
+function stripVariantTipsAndArtifacts(copy, { previousCta = '', stripTrailingHashtags = false } = {}) {
+  let out = String(copy || '')
+    .replace(/^\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
+    .replace(/\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '');
+  if (stripTrailingHashtags) {
+    out = out.replace(/\n\s*(?:#[\p{L}\p{N}_-]+\s*)+$/gu, '');
+  }
+  const prevClean = String(previousCta || '').trim();
+  if (prevClean && prevClean.length >= 3) {
+    const blocks = out.split(/\n{2,}/);
+    const normPrev = normalizeCtaCompare(prevClean);
+    out = blocks
+      .filter((b) => normalizeCtaCompare(b) !== normPrev)
+      .join('\n\n');
+  }
+  return out.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function dedupeKeyMessagesInText(text, keyMessages = []) {
+  let out = String(text || '');
+  for (const km of keyMessages || []) {
+    const clean = String(km || '').trim();
+    if (!clean || clean.length < 8) continue;
+    const parts = out.split(clean);
+    if (parts.length > 2) {
+      out = `${parts[0]}${clean}${parts.slice(1).join('')}`
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    }
+  }
+  return out;
+}
+
 function reconcilePlatformVariants({
   platforms = ['LINKEDIN'],
   variants = [],
+  contentType = 'SINGLE_IMAGE',
   coreCopyDraft = '',
   finalCoreCopy = '',
   keyMessages = [],
   coreHashtags = [],
+  hasCoreHashtagsOverride = false,
   ctaFallback = '',
   ctaOverride = null,
   previousCta = '',
@@ -180,6 +223,10 @@ function reconcilePlatformVariants({
       : null;
     const maxLen = PLATFORM_LIMITS[platform]?.maxChars || 3000;
     let copy = found?.copy || finalCoreCopy || coreCopyDraft || '';
+    copy = stripVariantTipsAndArtifacts(copy, {
+      previousCta: ctaOverride && normalizeCtaCompare(previousCta) !== normalizeCtaCompare(ctaOverride) ? previousCta : '',
+      stripTrailingHashtags: true,
+    });
     copy = normalizeTextDashesAgainstTargets(copy, [...keyMessages, ...coreSegments]);
 
     if (coreCopyDraft) {
@@ -205,6 +252,8 @@ function reconcilePlatformVariants({
         copy = `${primary}\n\n${copy.slice(0, room).trim()}`;
       }
     }
+    // Z130: Ensure verbatim key messages never appear twice inside any single platform variant
+    copy = dedupeKeyMessagesInText(copy, keyMessages);
 
     const canonicalCta =
       ctaOverride !== null && ctaOverride !== undefined && String(ctaOverride).trim()
@@ -221,41 +270,39 @@ function reconcilePlatformVariants({
         return normTxt.includes(normActiveCta);
       };
       if (prevCtaStr && normalizeCtaCompare(prevCtaStr) !== normActiveCta && copy.includes(prevCtaStr)) {
-        copy = copy.split(prevCtaStr).join(activeCta);
+        copy = copy.split(prevCtaStr).join('');
       } else if (variantCtaStr && normalizeCtaCompare(variantCtaStr) !== normActiveCta && copy.includes(variantCtaStr)) {
-        copy = copy.split(variantCtaStr).join(activeCta);
-      } else if (
-        ctaOverride !== null &&
-        ctaOverride !== undefined &&
-        String(ctaOverride).trim() &&
-        !copyHasCta(copy) &&
-        copy.length + activeCta.length + 2 <= maxLen
-      ) {
-        copy = `${copy.trimEnd()}\n\n${activeCta}`;
+        copy = copy.split(variantCtaStr).join('');
       }
-      // Z93: Never emit duplicate CTA blocks or back-to-back repeated CTAs
+      // Z93 / Z97 / Z138: Never emit duplicate CTA blocks or embed standalone CTA inside variant copy when the cta field carries it
       copy = dedupeCtaInCopy(copy, activeCta);
-      // Z97: Do not embed a standalone trailing CTA block inside variant copy when the cta field carries it
-      if (activeCta) {
-        copy = stripTrailingStandaloneCta(copy, activeCta);
-      }
+      copy = stripTrailingStandaloneCta(copy, activeCta);
     }
 
-    // On explicit "Regenerate Variants", compare AFTER CTA injection so regenerated copy never matches prev copy byte-for-byte
-    if (regenerateVariation && prev?.copy && copy.trim() === String(prev.copy).trim()) {
+    // On explicit "Regenerate Variants", compare AFTER CTA stripping so regenerated copy is genuinely distinct from prev copy
+    if (regenerateVariation && prev?.copy && copy.trim().toLowerCase() === String(prev.copy).trim().toLowerCase()) {
       const altLeads = {
-        LINKEDIN: 'Why smart teams are rethinking their daily routine:',
-        INSTAGRAM: 'Quick spotlight worth saving:',
-        FACEBOOK: 'Here is how we make the everyday switch simple:',
-        X: 'Fresh angle:',
+        LINKEDIN: 'Why forward-thinking teams are revisiting this priority:',
+        INSTAGRAM: 'Fresh take worth saving today:',
+        FACEBOOK: 'A practical closer look for your team:',
+        X: 'Updated angle:',
       };
-      const lead = altLeads[platform] || 'New perspective:';
-      const secondLead = 'Key takeaway for teams today:';
+      const lead = altLeads[platform] || 'Fresh perspective:';
+      const secondLead = 'Another angle to consider:';
+      const altBody =
+        contentType === 'CAPTION_VARIANTS'
+          ? copy
+              .replace(/Option\s*1\s*[—–-]\s*Hook:/i, 'Option 1 — Hook (Updated Angle):')
+              .replace(/Option\s*2\s*[—–-]\s*Value:/i, 'Option 2 — Value (Practical Focus):')
+              .replace(/Option\s*3\s*[—–-]\s*Direct:/i, 'Option 3 — Direct (Action Takeaway):')
+          : copy;
       const candidate =
-        copy.startsWith(lead)
+        altBody !== copy
+          ? altBody
+          : copy.startsWith(lead)
           ? `${secondLead}\n\n${copy.slice(lead.length).trim()}`
           : `${lead}\n\n${copy}`;
-      if (candidate.length <= maxLen && candidate.trim() !== String(prev.copy).trim()) {
+      if (candidate.length <= maxLen && candidate.trim().toLowerCase() !== String(prev.copy).trim().toLowerCase()) {
         copy = candidate;
       } else if (copy.includes('\n\n')) {
         const parts = copy.split('\n\n').filter(Boolean);
@@ -265,17 +312,20 @@ function reconcilePlatformVariants({
       }
     }
 
+    copy = dedupeKeyMessagesInText(copy, keyMessages);
     if (copy.length > maxLen) {
       copy = `${copy.slice(0, maxLen - 3)}...`;
     }
 
-    // Z37: Carry approved core hashtags verbatim onto variants without inventing unrelated tags
+    // Z37 / Z130 / Z138: Carry approved core hashtags verbatim onto variants without inventing unrelated tags (including empty override)
     const cleanCoreTags = Array.isArray(coreHashtags)
       ? Array.from(new Set(coreHashtags.map((h) => String(h || '').trim()).filter(Boolean)))
       : [];
     const limitTags = PLATFORM_LIMITS[platform]?.maxHashtags || 5;
     const syncedHashtags =
-      cleanCoreTags.length > 0
+      hasCoreHashtagsOverride
+        ? cleanCoreTags.slice(0, limitTags)
+        : cleanCoreTags.length > 0
         ? cleanCoreTags.slice(0, limitTags)
         : Array.isArray(found?.hashtags)
         ? found.hashtags.slice(0, limitTags)
@@ -286,7 +336,7 @@ function reconcilePlatformVariants({
       copy,
       cta: activeCta,
       hashtags: syncedHashtags,
-      formatTip: found?.formatTip || '',
+      formatTip: contentType === 'CAPTION_VARIANTS' ? '' : stripInternalMarkup(found?.formatTip || ''),
     };
   });
 }
@@ -579,22 +629,24 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     }
   }
 
-  const effectiveCoreHashtags =
-    Array.isArray(coreHashtagsOverride) && coreHashtagsOverride.length > 0
-      ? Array.from(new Set(coreHashtagsOverride.map((h) => String(h || '').trim()).filter(Boolean)))
-      : Array.isArray(result.data.hashtags)
-      ? Array.from(new Set(result.data.hashtags.map((h) => String(h || '').trim()).filter(Boolean)))
-      : [];
+  const hasCoreHashtagsOverride = Array.isArray(coreHashtagsOverride);
+  const effectiveCoreHashtags = hasCoreHashtagsOverride
+    ? Array.from(new Set(coreHashtagsOverride.map((h) => String(h || '').trim()).filter(Boolean)))
+    : Array.isArray(result.data.hashtags)
+    ? Array.from(new Set(result.data.hashtags.map((h) => String(h || '').trim()).filter(Boolean)))
+    : [];
+
+  finalCoreCopy = dedupeKeyMessagesInText(finalCoreCopy, verbatimKeyMessages);
 
   const normalizedVariants = reconcilePlatformVariants({
     platforms: targetPlatforms,
+    contentType,
     variants: (result.data.platformVariants || []).map((v) => {
       const plat = String(v.platform || '').toUpperCase();
-      let cleanCopy = stripInternalMarkup(v.copy)
-        .replace(/^\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
-        .replace(/\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
+      let cleanCopy = stripVariantTipsAndArtifacts(stripInternalMarkup(v.copy), {
+        previousCta: ctaOverride && normalizeCtaCompare(previousCta) !== normalizeCtaCompare(ctaOverride) ? previousCta : '',
+        stripTrailingHashtags: true,
+      });
       const hasTriplet =
         /option\s*1/i.test(cleanCopy) &&
         /option\s*2/i.test(cleanCopy) &&
@@ -615,6 +667,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     finalCoreCopy,
     keyMessages: verbatimKeyMessages.map((m) => stripInternalMarkup(m)),
     coreHashtags: effectiveCoreHashtags,
+    hasCoreHashtagsOverride,
     ctaFallback: stripInternalMarkup(ctaOverride || result.data.cta),
     ctaOverride: ctaOverride ? stripInternalMarkup(ctaOverride) : null,
     previousCta: stripInternalMarkup(previousCta),
@@ -958,7 +1011,7 @@ export async function updateContentRecord({
       contentType: item.contentType,
       platforms: targetPlatforms,
       coreCopyDraft: coreCopy,
-      coreHashtagsOverride: Array.isArray(hashtags) && hashtags.length > 0 ? hashtags : null,
+      coreHashtagsOverride: Array.isArray(versionPayload.hashtags) ? hashtags : null,
       ctaOverride: cta || null,
       previousCta: latest?.cta || '',
     });
@@ -1294,8 +1347,11 @@ export async function createContentPlanWithAI({
     ? `\n- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${planBrainFlags.rawGuidelines.join(' | ')}`
     : '';
   const planTestimonialBan = planBrainFlags.prohibitTestimonials
-    ? '\n- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, user quotes, "What Our Users Say", customer spotlights, reviews, or social-proof slots.'
+    ? '\n- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, UGC solicitation ("share your story/photo/tag us"), user quotes, "What Our Users Say", customer spotlights, reviews, or social-proof slots.'
     : '\n- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims unless confirmed in Brand Brain.';
+  const planLeaderBan = planBrainFlags.prohibitLeaderExclusiveClaims
+    ? '\n- STRICTLY FORBIDDEN: Do NOT use unverified leader/exclusive claims ("market leader", "industry leader", "leading brand", "exclusive", "#1", "only brand") anywhere in titles, pillars, rationale, or slot topics.'
+    : '\n- Do NOT invent unverified market-leader, "#1", or exclusive product claims not confirmed in Brand Brain.';
 
   const aiPlan = await generateStructured({
     capability: 'content',
@@ -1303,7 +1359,7 @@ export async function createContentPlanWithAI({
 ${pillarSkill ? `Pillar Skill (v${pillarSkill.version}): ${pillarSkill.instructions}` : ''}
 ${calSkill ? `Calendar Skill (v${calSkill.version}): ${calSkill.instructions}` : ''}
 Build a practical ${effectiveWeeks}-week multi-platform editorial content plan tailored strictly to the supplied "objective" with at least ${targetSlots} concrete calendarItems spread evenly across Week 1 through Week ${effectiveWeeks} (${cadencePerWeek} posts/week).
-STRICT RULES:${planProhibitedLine}${planTestimonialBan}
+STRICT RULES:${planProhibitedLine}${planTestimonialBan}${planLeaderBan}
 - Give this plan a distinct title naming the objective theme (e.g. "${ctx.brand.name}: <Theme> (${effectiveWeeks}-Week Plan)") that differs from "existingPlanTitles".
 - Every calendarItem "topic" MUST be a unique, specific, publishable post angle focused on the supplied objective — NEVER repeat topics listed in "previousTopics" or generic filler.
 - Whenever verbatimKeyMessages are supplied, quote any Key Message CHARACTER-FOR-CHARACTER using exact ASCII hyphens '-' (NEVER substitute en-dash '–' or em-dash '—').
@@ -1381,9 +1437,31 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     },
   });
 
-  const normalizedCalendarItems = (aiPlan.data.calendarItems || []).map((item) => ({
+  const sanitizePlanText = (txt, fallback) => {
+    let out = normalizeTextDashesAgainstTargets(txt, planKeyMessages);
+    if (planBrainFlags.prohibitTestimonials && UNVERIFIED_TESTIMONIAL_RE.test(out)) {
+      return fallback;
+    }
+    if (planBrainFlags.prohibitLeaderExclusiveClaims && UNVERIFIED_LEADER_EXCLUSIVE_RE.test(out)) {
+      return fallback;
+    }
+    return out;
+  };
+  const safeFallbackAngles = [
+    `Practical Guide: Core Benefits of ${ctx.brand.name}`,
+    `How Teams Apply ${ctx.brand.name} Day to Day`,
+    `Pre-Decision Checklist for Evaluating ${ctx.brand.name}`,
+    `FAQ Breakdown: Common Questions Answered Clearly`,
+  ];
+  const normalizedCalendarItems = (aiPlan.data.calendarItems || []).map((item, idx) => ({
     ...item,
-    topic: normalizeTextDashesAgainstTargets(item.topic, planKeyMessages),
+    pillar: sanitizePlanText(item.pillar, 'Brand Education'),
+    topic: sanitizePlanText(item.topic, `${safeFallbackAngles[idx % safeFallbackAngles.length]} (${idx + 1})`),
+  }));
+  const normalizedPillars = (aiPlan.data.pillars || []).map((p) => ({
+    ...p,
+    pillar: sanitizePlanText(p.pillar, 'Brand Education'),
+    purpose: sanitizePlanText(p.purpose, `Educational content grounded in confirmed ${ctx.brand.name} details.`),
   }));
 
   // Ensure multi-week plans genuinely cover Week 1 through Week N even if the AI compressed slots
@@ -1428,8 +1506,8 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     }
   }
 
-  const planTitle = normalizeTextDashesAgainstTargets(aiPlan.data.title, planKeyMessages);
-  const planRationale = normalizeTextDashesAgainstTargets(aiPlan.data.rationale, planKeyMessages);
+  const planTitle = sanitizePlanText(aiPlan.data.title, `${ctx.brand.name}: Educational Content Plan (${effectiveWeeks}-Week)`);
+  const planRationale = sanitizePlanText(aiPlan.data.rationale, `Planned ${normalizedCalendarItems.length} grounded educational posts aligned with ${ctx.brand.name} Brand Brain guidelines.`);
   let qa;
   if (submitForApproval) {
     qa = await enforceQualityGateBeforeApproval({
@@ -1439,7 +1517,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
       objectType: 'CONTENT_PLAN',
       objectId: `draft_plan_${Date.now()}`,
       objectVersion: 1,
-      payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
+      payload: { title: planTitle, rationale: planRationale, pillars: normalizedPillars, calendarItems: normalizedCalendarItems },
     });
   } else {
     try {
@@ -1450,7 +1528,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
         objectType: 'CONTENT_PLAN',
         objectId: `draft_plan_${Date.now()}`,
         objectVersion: 1,
-        payload: { title: planTitle, rationale: planRationale, calendarItems: normalizedCalendarItems },
+        payload: { title: planTitle, rationale: planRationale, pillars: normalizedPillars, calendarItems: normalizedCalendarItems },
       });
     } catch {
       qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
@@ -1475,7 +1553,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
         qualityGateStatus: qa.qualityGateStatus,
         title: planTitle,
         cadencePerWeek: aiPlan.data.cadencePerWeek,
-        pillars: aiPlan.data.pillars,
+        pillars: normalizedPillars,
         calendarItems: normalizedCalendarItems,
         rationale: planRationale,
         status: initialStatus,
@@ -1559,7 +1637,7 @@ export async function submitContentPlanForApproval({ tenantId, contentPlanId, us
     objectType: 'CONTENT_PLAN',
     objectId: plan.id,
     objectVersion: plan.version,
-    payload: { title: plan.title, rationale: plan.rationale, calendarItems: plan.calendarItems },
+    payload: { title: plan.title, rationale: plan.rationale, pillars: plan.pillars, calendarItems: plan.calendarItems },
   });
 
   await prisma.contentPlan.update({
@@ -1606,7 +1684,27 @@ export async function updateContentPlanRecord({
     : null;
   const nextItems = incomingItems || plan.calendarItems;
   const now = new Date();
+  let planQa;
+  try {
+    planQa = await evaluateQualityGate({
+      tenantId,
+      brandId: plan.brandId,
+      businessId: plan.businessId,
+      objectType: 'CONTENT_PLAN',
+      objectId: plan.id,
+      objectVersion: nextVersion,
+      payload: {
+        title: updates.title ?? plan.title,
+        rationale: updates.rationale ?? plan.rationale,
+        pillars: updates.pillars ?? plan.pillars,
+        calendarItems: nextItems,
+      },
+    });
+  } catch {
+    planQa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+  }
 
+  let withdrawnPlanApprovalIds = [];
   const updated = await prisma.$transaction(async (tx) => {
     const saved = await tx.contentPlan.update({
       where: { id: plan.id },
@@ -1618,9 +1716,29 @@ export async function updateContentPlanRecord({
         rationale: updates.rationale ?? plan.rationale,
         version: nextVersion,
         status: 'DRAFT',
+        qualityGateStatus: planQa.qualityGateStatus,
         needsReviewReason: null,
       },
     });
+    if (needsNewVersion) {
+      const stale = await tx.approval.findMany({
+        where: {
+          tenantId,
+          objectType: 'CONTENT_PLAN',
+          objectId: plan.id,
+          status: 'PENDING',
+          objectVersion: { lt: nextVersion },
+        },
+        select: { id: true },
+      });
+      withdrawnPlanApprovalIds = stale.map((a) => a.id);
+      if (withdrawnPlanApprovalIds.length > 0) {
+        await tx.approval.updateMany({
+          where: { id: { in: withdrawnPlanApprovalIds }, tenantId },
+          data: { status: 'WITHDRAWN', policy: `SUPERSEDED_BY_V${nextVersion}` },
+        });
+      }
+    }
 
     // Z94: Update existing ContentPlanSlot rows IN PLACE to preserve UUIDs so Draft Post never hits stale slotId FK errors
     if (incomingItems) {
@@ -1675,6 +1793,15 @@ export async function updateContentPlanRecord({
     });
   });
 
+  if (withdrawnPlanApprovalIds.length > 0) {
+    await resolveApprovalNotifications({
+      tenantId,
+      brandId: plan.brandId,
+      approvalIds: withdrawnPlanApprovalIds,
+      title: `Content Plan: ${updated.title}`,
+    }).catch(() => {});
+  }
+
   await recordAudit({
     tenantId,
     businessId: plan.businessId,
@@ -1715,6 +1842,7 @@ export async function approveContentBatchForPlan({
   userId,
   userRole,
   comments = 'Batch approved for manual export readiness.',
+  advanceChain = false,
   correlationId = null,
 }) {
   const { decideApproval } = await import('./approvalService.js');
@@ -1747,6 +1875,7 @@ export async function approveContentBatchForPlan({
       userRole,
       decision: 'APPROVED',
       comments,
+      advanceChain: Boolean(advanceChain),
       correlationId,
     });
     decided.push(res);

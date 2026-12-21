@@ -340,7 +340,8 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       : '';
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.${stratProhibitedNote}
-${stratBrainFlags.prohibitTestimonials ? 'STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, user quotes, customer stories, reviews, or social-proof pillars/opportunities.' : ''}
+${stratBrainFlags.prohibitTestimonials ? 'STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, user quotes, customer stories, reviews, or social-proof pillars/opportunities.' : ''}
+${stratBrainFlags.prohibitLeaderExclusiveClaims ? 'STRICTLY FORBIDDEN: Do NOT claim market leader, industry leader, leading brand, #1, or exclusive/unverified superlatives.' : ''}
 Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
@@ -752,7 +753,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     const systemPrompt = `You are the Campaign Planner specialist agent.
 Create a structured campaign brief aligned with the brand profile and active strategy.
 CRITICAL RULES:${campProhibitedNote}
-${campBrainFlags.prohibitTestimonials ? '- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, customer reviews, quotes, or social-proof milestones/deliverables.' : '- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims not confirmed in Brand Brain.'}
+${campBrainFlags.prohibitTestimonials ? '- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, UGC solicitation, customer reviews, quotes, or social-proof milestones/deliverables.' : '- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims not confirmed in Brand Brain.'}
+${campBrainFlags.prohibitLeaderExclusiveClaims ? '- STRICTLY FORBIDDEN: Do NOT use unverified market-leader, industry-leader, #1, or exclusive claims.' : ''}
 - Make campaign "name" complete and cleanly worded (up to 95 chars, ending on a complete word — NEVER cut mid-word or end with "..." / "…").
 - Rewrite the raw request into a clear, actionable strategic campaign "objective" (do NOT echo conversational prompt wrappers like "Plan a 4-week product launch campaign..." verbatim).
 - When verbatimKeyMessages or a Brand Brain Key Message is supplied, quote verbatimKeyMessages[0] CHARACTER-FOR-CHARACTER inside "coreMessage" instead of only copying general positioning text.
