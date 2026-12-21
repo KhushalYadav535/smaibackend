@@ -306,17 +306,21 @@ export async function enqueueNextStageInTransaction({
     return { workflow: null, created: false, skippedReason: 'NO_SUCCESSOR_STAGE' };
   }
 
-  // Z126: Do not auto-spawn a duplicate campaign workflow or campaign approval on strategy approval
-  // when ANY non-cancelled campaign (manual OR automated) is already linked to that strategy.
+  // Z126 / Z128: Do not auto-spawn a duplicate campaign workflow or campaign approval on strategy approval
+  // when ANY non-cancelled campaign (manual OR automated, linked or brand-level) already exists for the brand/strategy.
   if (nextStage === 'campaign') {
     const existingCampaign = await tx.campaign.findFirst({
       where: {
         tenantId: approval.tenantId,
         brandId: approval.brandId,
-        strategyId: approval.objectId,
         status: { notIn: ['CANCELLED'] },
+        OR: [
+          { strategyId: approval.objectId },
+          { strategyId: null },
+        ],
       },
-      select: { id: true, name: true, status: true },
+      select: { id: true, name: true, status: true, origin: true },
+      orderBy: { createdAt: 'desc' },
     });
     if (existingCampaign) {
       return {
@@ -324,6 +328,7 @@ export async function enqueueNextStageInTransaction({
         created: false,
         skippedReason: 'CAMPAIGN_ALREADY_EXISTS',
         existingCampaignId: existingCampaign.id,
+        existingCampaignName: existingCampaign.name,
       };
     }
   }

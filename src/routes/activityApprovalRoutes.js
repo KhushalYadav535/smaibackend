@@ -192,9 +192,12 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
       decision: z.enum(['APPROVED', 'REJECTED', 'CHANGES_REQUESTED', 'WITHDRAWN']),
       comments: z.string().optional(),
       activateStrategy: z.boolean().optional(),
+      advanceChain: z.boolean().optional(),
     })
     .parse(req.body || {});
 
+  // Z129: Default advanceChain to false on batch approvals so downstream workflows only spawn when explicitly opted in.
+  const shouldAdvanceChain = Boolean(input.advanceChain);
   const results = [];
   for (const approvalId of Array.from(new Set(input.approvalIds))) {
     const existingApproval = await prisma.approval.findFirst({
@@ -220,8 +223,16 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
           approvalIds: [existingApproval.id],
           title: existingApproval.title,
         });
+        results.push({
+          approvalId: existingApproval.id,
+          title: existingApproval.title,
+          status: 'OK',
+          decision: input.decision,
+          chainDispatched: false,
+          chainSkippedReason: 'WITHDRAWN',
+        });
       } else {
-        await decideApproval({
+        const decided = await decideApproval({
           tenantId: req.auth.tenantId,
           approvalId: existingApproval.id,
           userId: req.auth.userId,
@@ -229,10 +240,19 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
           decision: input.decision,
           comments: input.comments || `Batch ${input.decision.toLowerCase()} decision.`,
           activateStrategy: input.activateStrategy ?? true,
+          advanceChain: shouldAdvanceChain,
           correlationId: req.correlationId,
         });
+        results.push({
+          approvalId: existingApproval.id,
+          title: existingApproval.title,
+          status: 'OK',
+          decision: input.decision,
+          chainDispatched: Boolean(decided?.chainDispatched),
+          chainSkippedReason: decided?.chainSkippedReason || null,
+          chainWorkflowIntent: decided?.chainWorkflowIntent || null,
+        });
       }
-      results.push({ approvalId: existingApproval.id, title: existingApproval.title, status: 'OK', decision: input.decision });
     } catch (err) {
       results.push({
         approvalId: existingApproval.id,
@@ -245,7 +265,8 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
 
   const succeededCount = results.filter((r) => r.status === 'OK').length;
   const failedCount = results.length - succeededCount;
-  res.json({ results, succeededCount, failedCount });
+  const dispatchedCount = results.filter((r) => r.chainDispatched).length;
+  res.json({ results, succeededCount, failedCount, dispatchedCount, advanceChain: shouldAdvanceChain });
 });
 
 router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'APPROVER'), async (req, res) => {
@@ -495,7 +516,7 @@ router.post('/tenant/scheduler/run', requireRole('OWNER', 'ADMIN', 'OPERATOR'), 
   });
   let timeoutHandle = null;
   const timeoutPromise = new Promise((resolve) => {
-    timeoutHandle = setTimeout(() => resolve({ __timedOut: true }), 20_000);
+    timeoutHandle = setTimeout(() => resolve({ __timedOut: true }), 8_000);
   });
   try {
     const result = await Promise.race([checkPromise, timeoutPromise]);
@@ -504,12 +525,14 @@ router.post('/tenant/scheduler/run', requireRole('OWNER', 'ADMIN', 'OPERATOR'), 
         timedOut: true,
         dispatchedWorkflowCount: dispatchedWorkflowIds.length,
         reconciliation: { recoveredCount: dispatchedWorkflowIds.length },
-        message: 'Scheduled checks took longer than 20s and are continuing in the background.',
+        message: `Scheduled checks are continuing in the background (${dispatchedWorkflowIds.length} workflow(s) dispatched so far). Refresh shortly for new activity.`,
       });
     }
+    const recoveredCount = result?.reconciliation?.recoveredCount ?? dispatchedWorkflowIds.length;
     return res.json({
       ...result,
       dispatchedWorkflowCount: dispatchedWorkflowIds.length,
+      message: `Scheduled checks completed (${recoveredCount} missing stage(s) recovered, ${dispatchedWorkflowIds.length} background workflow(s) dispatched).`,
     });
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);

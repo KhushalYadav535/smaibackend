@@ -144,6 +144,7 @@ export async function decideApproval({
   decision,
   comments = '',
   activateStrategy = true,
+  advanceChain = true,
   correlationId = null,
 }) {
   if (!['OWNER', 'ADMIN', 'APPROVER'].includes(userRole)) {
@@ -415,9 +416,14 @@ export async function decideApproval({
       }
     }
 
-    // FR-WF-2/3/4: Dispatch next marketing_delivery stage inside transaction on APPROVED (never on reject/changes requested)
+    // FR-WF-2/3/4: Dispatch next marketing_delivery stage inside transaction on APPROVED when advanceChain !== false
+    // Z129: Batch approvals default advanceChain=false so approving selected items never silently spawns extra downstream records.
     let dispatched = null;
-    if (decision === 'APPROVED' && ['STRATEGY', 'CAMPAIGN', 'CONTENT_PLAN', 'CONTENT'].includes(approval.objectType)) {
+    if (
+      advanceChain !== false &&
+      decision === 'APPROVED' &&
+      ['STRATEGY', 'CAMPAIGN', 'CONTENT_PLAN', 'CONTENT'].includes(approval.objectType)
+    ) {
       dispatched = await enqueueNextStageInTransaction({
         tx,
         approval,
@@ -425,6 +431,8 @@ export async function decideApproval({
         actorId: userId,
         correlationId,
       });
+    } else if (decision === 'APPROVED' && advanceChain === false) {
+      dispatched = { workflow: null, created: false, skippedReason: 'CHAIN_ADVANCE_OPT_OUT' };
     }
 
     return { nextApproval, dispatched, supersededApprovalIds };
@@ -557,5 +565,10 @@ export async function decideApproval({
       workflowStage: dispatched.workflow.workflowStage,
     };
   }
-  return updatedApproval;
+  return {
+    ...updatedApproval,
+    chainDispatched: Boolean(dispatched?.workflow),
+    chainSkippedReason: dispatched?.skippedReason || null,
+    chainWorkflowIntent: dispatched?.workflow?.intent || null,
+  };
 }

@@ -423,6 +423,37 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     ...(regenerateVariation && previousVariants?.length ? { previousVariants } : {}),
   });
 
+  const buildPlatformCaptionTriplet = ({ platform, baseShort, valueLine }) => {
+    const plat = String(platform || '').toUpperCase();
+    const shortHook = String(baseShort || topic).trim();
+    if (plat === 'LINKEDIN') {
+      return [
+        `Option 1 — Hook: For teams focused on ${topic}: ${shortHook}`,
+        `Option 2 — Value: ${valueLine}`,
+        `Option 3 — Direct: Explore how ${brand.name} approaches ${topic}.`,
+      ].join('\n\n');
+    }
+    if (plat === 'INSTAGRAM') {
+      return [
+        `Option 1 — Hook: ${shortHook}`,
+        `Option 2 — Value: Simple breakdown of ${topic} with ${brand.name}.`,
+        `Option 3 — Direct: Save this look at ${topic}.`,
+      ].join('\n\n');
+    }
+    if (plat === 'X') {
+      return [
+        `Option 1 — Hook: ${shortHook.slice(0, 72)}`,
+        `Option 2 — Value: ${brand.name} on ${topic.slice(0, 50)}.`,
+        `Option 3 — Direct: Quick take on ${topic.slice(0, 45)}.`,
+      ].join('\n');
+    }
+    return [
+      `Option 1 — Hook: ${shortHook}`,
+      `Option 2 — Value: Here is how ${brand.name} helps with ${topic}.`,
+      `Option 3 — Direct: Let us know your take on ${topic}.`,
+    ].join('\n\n');
+  };
+
   const result = await generateStructured({
     capability: 'content',
     systemPrompt,
@@ -454,9 +485,10 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         .map((w) => `#${w[0].toUpperCase()}${w.slice(1).toLowerCase()}`);
       const groundedFallbackTags = Array.from(new Set([brandTag, ...topicWords].filter((t) => t.length > 2)));
       const isCaptionVariants = contentType === 'CAPTION_VARIANTS';
+      const fallbackValueLine = brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`;
       const captionTriplet = [
         `Option 1 — Hook: ${baseHook}`,
-        `Option 2 — Value: ${brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`}`,
+        `Option 2 — Value: ${fallbackValueLine}`,
         `Option 3 — Direct: Clear overview of ${topic} aligned with ${brand.name}'s confirmed profile.`,
       ].join('\n\n');
       return {
@@ -470,7 +502,11 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         rationale: `Adapted for ${targetPlatforms.join(', ')} using confirmed brand positioning and tone (${brand.toneOfVoice || 'clear and helpful'}).`,
         platformVariants: targetPlatforms.map((p) => {
           if (p === 'X') {
-            const lead = coreCopyDraft ? coreCopyDraft : (isCaptionVariants ? captionTriplet : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim());
+            const lead = coreCopyDraft
+              ? coreCopyDraft
+              : isCaptionVariants
+              ? buildPlatformCaptionTriplet({ platform: 'X', baseShort: baseHook, valueLine: fallbackValueLine })
+              : `${baseHook} ${brand.positioning?.slice(0, 60) || ''}`.trim();
             return {
               platform: 'X',
               copy: lead.slice(0, 275),
@@ -482,7 +518,11 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
           if (p === 'INSTAGRAM') {
             return {
               platform: 'INSTAGRAM',
-              copy: coreCopyDraft || (isCaptionVariants ? captionTriplet : `${baseHook}\n\n${brand.positioning || brand.description || ''}`),
+              copy:
+                coreCopyDraft ||
+                (isCaptionVariants
+                  ? buildPlatformCaptionTriplet({ platform: 'INSTAGRAM', baseShort: baseHook, valueLine: fallbackValueLine })
+                  : `${baseHook}\n\n${brand.positioning || brand.description || ''}`),
               cta,
               hashtags: groundedFallbackTags,
               formatTip: 'Pair with a 4:5 portrait graphic or carousel.',
@@ -493,7 +533,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
             copy:
               coreCopyDraft ||
               (isCaptionVariants
-                ? captionTriplet
+                ? buildPlatformCaptionTriplet({ platform: p, baseShort: baseHook, valueLine: fallbackValueLine })
                 : `${baseHook}\n\n${brand.positioning || brand.description || ''}\n\nKey takeaway:\n• Grounded in confirmed ${brand.name} brand messaging`),
             cta,
             hashtags: groundedFallbackTags,
@@ -527,7 +567,10 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
       const firstSentence = baseText.split(/(?<=[.!?])\s+/)[0] || `${brand.name}: ${topic}`;
       const valueLine =
         brand.positioning || brand.description || `Practical ${topic} guidance grounded in confirmed ${brand.name} brand details.`;
-      const keyLine = verbatimKeyMessages[0] ? `${verbatimKeyMessages[0]} ` : '';
+      const keyLine =
+        verbatimKeyMessages[0] && !firstSentence.includes(verbatimKeyMessages[0])
+          ? `${verbatimKeyMessages[0]} `
+          : '';
       finalCoreCopy = [
         `Option 1 — Hook: ${keyLine}${firstSentence}`.trim(),
         `Option 2 — Value: ${valueLine}`,
@@ -545,16 +588,29 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
 
   const normalizedVariants = reconcilePlatformVariants({
     platforms: targetPlatforms,
-    variants: (result.data.platformVariants || []).map((v) => ({
-      ...v,
-      copy:
-        contentType === 'CAPTION_VARIANTS' &&
-        !coreCopyDraft &&
-        !(/option\s*1/i.test(String(v.copy || '')) && /option\s*2/i.test(String(v.copy || '')) && /option\s*3/i.test(String(v.copy || '')))
-          ? stripInternalMarkup(finalCoreCopy)
-          : stripInternalMarkup(v.copy),
-      cta: stripInternalMarkup(v.cta),
-    })),
+    variants: (result.data.platformVariants || []).map((v) => {
+      const plat = String(v.platform || '').toUpperCase();
+      let cleanCopy = stripInternalMarkup(v.copy)
+        .replace(/^\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
+        .replace(/\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+      const hasTriplet =
+        /option\s*1/i.test(cleanCopy) &&
+        /option\s*2/i.test(cleanCopy) &&
+        /option\s*3/i.test(cleanCopy);
+      if (contentType === 'CAPTION_VARIANTS' && !coreCopyDraft && !hasTriplet) {
+        const baseShort = (cleanCopy || finalCoreCopy || topic).split(/(?<=[.!?])\s+/)[0].trim();
+        const valueLine =
+          brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`;
+        cleanCopy = buildPlatformCaptionTriplet({ platform: plat, baseShort, valueLine });
+      }
+      return {
+        ...v,
+        copy: stripInternalMarkup(cleanCopy),
+        cta: stripInternalMarkup(v.cta),
+      };
+    }),
     coreCopyDraft: coreCopyDraft ? stripInternalMarkup(coreCopyDraft) : '',
     finalCoreCopy,
     keyMessages: verbatimKeyMessages.map((m) => stripInternalMarkup(m)),

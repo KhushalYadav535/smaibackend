@@ -8839,3 +8839,185 @@ test('50. Run 30 QA fixes (TEST31): Z124 restricted VIEWER/APPROVER assigned to 
   const campApprovals = await prisma.approval.count({ where: { tenantId, brandId: brandB, objectType: 'CAMPAIGN' } });
   assert.equal(campApprovals, 0, 'Z126: Must not auto-create duplicate campaign approval when manual campaign exists');
 });
+
+test('51. Run 31 QA fixes (TEST32): Z128 manual campaign (unlinked) blocks duplicate auto-campaign on strategy v2 approval, Z134 manual campaign origin=CLIENT_SUPPLIED, Z129 batch approve defaults advanceChain=false (0 silent downstream workflows), Z125 scheduler responds promptly with message, Z130 CAPTION_VARIANTS platform-distinct without duplicated key message or format tips', async () => {
+  const uniq = `r31_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run31 ${uniq}`,
+      businessName: `Run31 Biz ${uniq}`,
+      brandName: `Run31 Brand A ${uniq}`,
+      name: 'Run31 Owner',
+      email: `r31_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const ownerToken = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandA = reg.data.defaultBrandId;
+  const ownerId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  const brandBRes = await api(`/businesses/${businessId}/brands`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { name: `Run31 Brand B ${uniq}`, description: 'Brand B for Z129 batch opt-out check.' },
+  });
+  assert.equal(brandBRes.status, 201);
+  const brandB = brandBRes.data.brand.id;
+
+  // Z134 + Z128: Create manual campaign FIRST with NO strategyId (unlinked)
+  const manualCampRes = await api(`/brands/${brandA}/campaigns`, {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      generateWithAi: false,
+      name: 'Z128 Manual Launch Campaign',
+      objective: 'Drive qualified office pilot requests across Q1.',
+      audience: 'Operations managers',
+      coreMessage: 'Refillable bottles cut office single-use plastic waste.',
+      offerCta: 'Book a pilot demo',
+      channels: ['LINKEDIN'],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(manualCampRes.status, 201);
+  assert.equal(manualCampRes.data.campaign.origin, 'CLIENT_SUPPLIED', 'Z134: Manual campaign must have origin=CLIENT_SUPPLIED');
+
+  // Create Strategy v1 -> v2, then approve Strategy v2
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandA,
+    title: 'Z128 Strategy',
+    userId: ownerId,
+    versionPayload: {
+      summary: 'Sustainable launch strategy v1.',
+      objectives: ['Increase pilot inquiries in Q1'],
+      audience: 'Operations managers',
+      positioning: 'Durable refillable hydration systems',
+      channelPriorities: ['LINKEDIN'],
+      contentPillars: ['Impact metrics', 'Case examples'],
+    },
+  });
+  // Mark v1 APPROVED so updateStrategyRecord drafts a real v2 (mirroring Run 31 repro: manual campaign first, then approve strategy v2)
+  await prisma.marketingStrategy.update({ where: { id: strat.id }, data: { status: 'APPROVED' } });
+  const v2 = await updateStrategyRecord({
+    tenantId,
+    strategyId: strat.id,
+    userId: ownerId,
+    expectedVersion: 1,
+    versionPayload: {
+      executiveSummary: 'Sustainable launch strategy v2.',
+      objectives: ['Increase pilot inquiries in Q1'],
+      positioning: 'Durable refillable hydration systems',
+      contentPillars: ['Impact metrics', 'Rollout guide'],
+    },
+  });
+  assert.equal(v2.currentVersion, 2);
+  await prisma.marketingStrategy.update({ where: { id: strat.id }, data: { status: 'IN_REVIEW' } });
+  const stratV2App = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandA,
+      objectType: 'STRATEGY',
+      objectId: strat.id,
+      objectVersion: 2,
+      title: 'Z128 Strategy v2 Approval',
+      summary: 'Approve v2 with pre-existing manual unlinked campaign',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+  const decV2 = await api(`/approvals/${stratV2App.id}/decision`, {
+    method: 'POST',
+    token: ownerToken,
+    body: { decision: 'APPROVED', comments: 'Approved v2' },
+  });
+  assert.equal(decV2.status, 200);
+  assert.equal(decV2.data.approval.chainDispatched, false, 'Z128: Must not dispatch auto-campaign when manual campaign exists');
+  assert.equal(decV2.data.approval.chainSkippedReason, 'CAMPAIGN_ALREADY_EXISTS');
+  assert.equal(await prisma.campaign.count({ where: { tenantId, brandId: brandA } }), 1, 'Z128: Brand A must still have only 1 campaign');
+  assert.equal(await prisma.approval.count({ where: { tenantId, brandId: brandA, objectType: 'CAMPAIGN' } }), 0, 'Z128: Zero auto-campaign approvals');
+
+  // Z129: Batch approve defaults advanceChain=false so NO silent downstream campaign/plan spawns even on brand with 0 campaigns
+  const stratB = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId: brandB,
+    title: 'Z129 Batch Strategy',
+    userId: ownerId,
+    versionPayload: {
+      summary: 'Brand B launch strategy.',
+      objectives: ['Build B2B pipeline in Q1'],
+      audience: 'Procurement leads',
+      positioning: 'Low-waste hydration for teams',
+      channelPriorities: ['LINKEDIN'],
+      contentPillars: ['Savings', 'Rollout'],
+    },
+  });
+  await prisma.marketingStrategy.update({ where: { id: stratB.id }, data: { status: 'IN_REVIEW' } });
+  const appB = await prisma.approval.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId: brandB,
+      objectType: 'STRATEGY',
+      objectId: stratB.id,
+      objectVersion: 1,
+      title: 'Z129 Batch Approval',
+      summary: 'Batch approve without advancing chain',
+      status: 'PENDING',
+      requestedById: ownerId,
+    },
+  });
+  const batchRes = await api('/approvals/batch-decision', {
+    method: 'POST',
+    token: ownerToken,
+    body: { approvalIds: [appB.id], decision: 'APPROVED', comments: 'Batch approve scope only' },
+  });
+  assert.equal(batchRes.status, 200);
+  assert.equal(batchRes.data.advanceChain, false, 'Z129: batch-decision must default advanceChain=false');
+  assert.equal(batchRes.data.dispatchedCount, 0, 'Z129: batch-decision must dispatch 0 workflows by default');
+  assert.equal(batchRes.data.results[0].chainSkippedReason, 'CHAIN_ADVANCE_OPT_OUT');
+  assert.equal(await prisma.workflow.count({ where: { tenantId, brandId: brandB } }), 0, 'Z129: Zero silent workflows spawned');
+
+  // Z125: Scheduler responds promptly (<10s) with explicit message
+  const t0 = Date.now();
+  const schedRes = await api('/tenant/scheduler/run', { method: 'POST', token: ownerToken, body: { respectQuietHours: false } });
+  const elapsed = Date.now() - t0;
+  assert.equal(schedRes.status, 200);
+  assert.ok(elapsed < 10000, `Z125: Expected scheduler response <10s, got ${elapsed}ms`);
+  assert.ok(String(schedRes.data.message || '').length > 10, 'Z125: Expected explicit scheduler message');
+
+  // Z130: CAPTION_VARIANTS emits 3 labeled options per platform without leaked Format Tip or duplicate key message
+  const km = 'Cut single-use office cups by switching to refillable hydration.';
+  await prisma.brand.update({ where: { id: brandA }, data: { keyMessages: [km] } });
+  const cvRes = await api(`/brands/${brandA}/content`, {
+    method: 'POST',
+    token: ownerToken,
+    body: {
+      generateWithAi: true,
+      topic: 'Refillable Hydration Switch',
+      objective: 'Offer 3 distinct social caption angles',
+      contentType: 'CAPTION_VARIANTS',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(cvRes.status, 201);
+  const ver = cvRes.data.contentItem.versions[0];
+  const li = ver.platformVariants.find((v) => v.platform === 'LINKEDIN');
+  const ig = ver.platformVariants.find((v) => v.platform === 'INSTAGRAM');
+  assert.ok(li && ig, 'Z130: Expected both LINKEDIN and INSTAGRAM variants');
+  for (const v of [li, ig]) {
+    assert.ok(/option\s*1/i.test(v.copy) && /option\s*2/i.test(v.copy) && /option\s*3/i.test(v.copy), 'Z130: Each platform must contain Options 1-3');
+    assert.ok(!/(?:format\s*tip|pro\s*tip):/i.test(v.copy), 'Z130: Copy must not leak Format Tip');
+  }
+  assert.notEqual(li.copy.trim(), ig.copy.trim(), 'Z130: LinkedIn and Instagram caption variants must be platform-distinct');
+  const kmMatches = String(ver.coreCopy || '').split(km).length - 1;
+  assert.ok(kmMatches <= 1, `Z130: Key message duplicated ${kmMatches} times in coreCopy`);
+});

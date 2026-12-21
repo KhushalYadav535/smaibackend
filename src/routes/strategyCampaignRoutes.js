@@ -385,6 +385,7 @@ router.post('/brands/:brandId/campaigns', requireRole('OWNER', 'ADMIN', 'OPERATO
     businessId: brand.businessId,
     brandId: brand.id,
     strategyId: input.strategyId || null,
+    origin: 'CLIENT_SUPPLIED',
     name: input.name || `${brand.name} Campaign`,
     userId: req.auth.userId,
     versionPayload: {
