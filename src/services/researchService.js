@@ -574,10 +574,17 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           limitations:
             fetchedSources.length > 0
               ? ['Excerpt reflects point-in-time page snapshot only.']
-              : ['Live external web search returned no verified sources; add reference URLs or brand documents for external citations.'],
+              : confirmedBrandFacts.length > 0
+              ? [`Live external web search returned no verified sources; directional context used ${confirmedBrandFacts.length} confirmed Brand Brain fact(s).`]
+              : ['Live external web search returned no verified sources and 0 confirmed Brand Brain facts exist for this brand.'],
         },
       ],
-      gaps: fetchedSources.length === 0 ? ['Add competitor or industry reference URLs in Business & Brands for primary source citations.'] : [],
+      gaps:
+        fetchedSources.length === 0
+          ? confirmedBrandFacts.length > 0
+            ? [`No live external web sources returned; synthesized directional context from ${confirmedBrandFacts.length} confirmed Brand Brain fact(s). Add external reference URLs in Business & Brands for third-party citations.`]
+            : ['No live external web sources returned and 0 confirmed Brand Brain facts are recorded for this brand. Add confirmed facts or public reference URLs in Business & Brands.']
+          : [],
       recommendations: ['Validate target audience assumptions with customer interviews or recent campaign analytics.'],
     }),
   });
@@ -674,11 +681,25 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   const partialErrorGaps = failedTargetUrls.map(
     (u) => `Target URL ${u.url} could not be fetched (${u.error}).`
   );
+  // Z162: Truthfully reflect actual confirmed Brand Brain fact count whenever no external web sources were fetched.
+  const brainFactGap =
+    fetchedSources.length === 0
+      ? confirmedBrandFacts.length > 0
+        ? `No live external web sources returned; synthesized from ${confirmedBrandFacts.length} confirmed Brand Brain fact(s). Add external reference URLs for third-party citations.`
+        : 'No live external web sources returned and 0 confirmed Brand Brain facts are recorded for this brand. Add confirmed facts or public reference URLs in Business & Brands.'
+      : null;
+  const completedGaps = Array.from(
+    new Set([
+      ...partialErrorGaps,
+      ...(brainFactGap ? [brainFactGap] : []),
+      ...(result.data.gaps || []).map(sanitizeCutoffDates),
+    ])
+  );
   const completedJob = await prisma.researchJob.update({
     where: { id: job.id },
     data: {
       status: 'COMPLETED',
-      gaps: Array.from(new Set([...partialErrorGaps, ...(result.data.gaps || []).map(sanitizeCutoffDates)])),
+      gaps: completedGaps,
       recommendations: (result.data.recommendations || []).map(sanitizeCutoffDates),
       completedAt: new Date(),
     },

@@ -603,6 +603,44 @@ router.delete('/tenant/retention/erase-brand/:brandId', authenticate, requireRol
   res.json({ erased: true, deletedDocuments: docs.length, deletedAssets: assets.length });
 });
 
+// Explicit OWNER-only workspace/tenant deletion endpoint (Z145 leftover test-tenant cleanup)
+router.delete('/tenant', authenticate, requireRole('OWNER'), async (req, res) => {
+  const fsMod = await import('fs/promises');
+  const pathMod = await import('path');
+  const { env } = await import('../config/env.js');
+
+  const tenant = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId } });
+  if (!tenant) throw new NotFoundError('Workspace not found.');
+  if (tenant.slug === 'acme-growth-group') {
+    throw new ValidationError('The seeded demo workspace (Acme Growth Group) is protected and cannot be deleted.');
+  }
+
+  const confirmName = String(req.body?.confirmName || '').trim();
+  if (confirmName !== tenant.name) {
+    throw new ValidationError(`Type the exact workspace name "${tenant.name}" to confirm permanent deletion.`);
+  }
+
+  const [docs, assets] = await Promise.all([
+    prisma.knowledgeDocument.findMany({ where: { tenantId: tenant.id }, select: { storageKey: true } }),
+    prisma.creativeAsset.findMany({ where: { tenantId: tenant.id }, include: { variants: { select: { storageKey: true } } } }),
+  ]);
+
+  const unlinkTasks = [];
+  for (const d of docs) {
+    if (d.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, d.storageKey)).catch(() => {}));
+  }
+  for (const a of assets) {
+    if (a.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, a.storageKey)).catch(() => {}));
+    for (const v of a.variants || []) {
+      if (v.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, v.storageKey)).catch(() => {}));
+    }
+  }
+  await Promise.allSettled(unlinkTasks);
+
+  await prisma.tenant.delete({ where: { id: tenant.id } });
+  res.json({ deleted: true, tenantId: tenant.id, tenantName: tenant.name });
+});
+
 router.get('/team/roles', authenticate, async (req, res) => {
   let roles = await prisma.role.findMany({
     where: { tenantId: req.auth.tenantId },

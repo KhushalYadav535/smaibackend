@@ -477,14 +477,17 @@ export async function generatePlatformVariantsWithAI({
   }
   if (brainGuidelineFlags.prohibitTestimonials) {
     prohibitedGuidanceParts.push(
-      '- STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, customer quotes, reviews, or social-proof phrasing.'
+      '- STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, customer quotes, reviews, or social-proof phrasing — and do NOT mention those prohibited terms even in negations inside coreCopy, variants, or creativeBrief.'
     );
   }
   if (brainGuidelineFlags.prohibitLeaderExclusiveClaims) {
     prohibitedGuidanceParts.push(
-      '- STRICTLY FORBIDDEN: Do NOT use unverified market-leader, industry-leader, leading brand, #1, exclusive, unique, one-of-a-kind, or unmatched claims.'
+      '- STRICTLY FORBIDDEN: Do NOT use unverified market-leader, industry-leader, leading brand, leader, #1, exclusive, exclusively, exclusivity, unique, one-of-a-kind, or unmatched claims — even in negations inside coreCopy, variants, or creativeBrief.'
     );
   }
+  prohibitedGuidanceParts.push(
+    '- Do NOT assert sustainability/environmental claims (e.g., sustainable, eco-friendly, plastic-free, BPA-free, recyclable, zero-waste, carbon-neutral) or personal-care/safety assertions (e.g., dermatologist-tested, hypoallergenic, paraben-free, cruelty-free, gentle on skin, sensitive skin, personal-care) unless explicitly confirmed in Brand Brain facts.'
+  );
   const prohibitedGuidanceLine = prohibitedGuidanceParts.length ? `\n${prohibitedGuidanceParts.join('\n')}` : '';
   const captionVariantsRule =
     contentType === 'CAPTION_VARIANTS'
@@ -782,8 +785,18 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
   return {
     ...result.data,
     topicTitle: result.data.topicTitle ? sanitizePost(stripInternalMarkup(result.data.topicTitle), `${brand.name}: ${topic}`) : result.data.topicTitle,
-    creativeBrief: sanitizePost(stripInternalMarkup(result.data.creativeBrief || ''), `Clean visual featuring ${brand.name} palette and "${topic}".`),
-    rationale: sanitizePost(stripInternalMarkup(result.data.rationale || ''), `Adapted for ${targetPlatforms.join(', ')} using confirmed ${brand.name} guidelines.`),
+    creativeBrief: sanitizeProhibitedClaims(
+      stripInternalMarkup(result.data.creativeBrief || ''),
+      brainGuidelineFlags,
+      `Clean visual featuring ${brand.name} palette and "${topic}".`,
+      { stripDirectMentions: true }
+    ),
+    rationale: sanitizeProhibitedClaims(
+      stripInternalMarkup(result.data.rationale || ''),
+      brainGuidelineFlags,
+      `Adapted for ${targetPlatforms.join(', ')} using confirmed ${brand.name} guidelines.`,
+      { stripDirectMentions: true }
+    ),
     cta: resolvedCta,
     coreCopy: finalCoreCopy,
     platformVariants: finalizedVariants,
@@ -1474,7 +1487,7 @@ export async function createContentPlanWithAI({
     ? '\n- STRICTLY FORBIDDEN: Do NOT use unverified leader/exclusive/unique claims ("market leader", "industry leader", "leading brand", "exclusive", "unique", "#1", "only brand") anywhere in titles, pillars, rationale, or slot topics.'
     : '\n- Do NOT invent unverified market-leader, "#1", unique, or exclusive product claims not confirmed in Brand Brain.';
   const planMoneyEnvBan =
-    '\n- Do NOT invent financial savings (e.g., "save $X", "cut costs by X%") or environmental/sustainability claims (e.g., "carbon-neutral", "zero-waste", "100% recyclable", "saves X plastic bottles") unless explicitly confirmed in Brand Brain facts.';
+    '\n- Do NOT invent financial savings (e.g., "save $X", "cut costs by X%"), environmental/sustainability claims (e.g., "sustainable", "eco-friendly", "plastic-free", "BPA-free", "carbon-neutral", "zero-waste", "100% recyclable", "saves X plastic bottles"), or personal-care/skin/ingredient assertions (e.g., "dermatologist-tested", "hypoallergenic", "paraben-free", "cruelty-free", "gentle on skin", "sensitive skin", "personal-care") unless explicitly confirmed in Brand Brain facts.';
 
   const aiPlan = await generateStructured({
     capability: 'content',

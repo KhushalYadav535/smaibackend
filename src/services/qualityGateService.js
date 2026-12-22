@@ -12,13 +12,17 @@ const CRITICAL_GUARANTEE_RE =
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
-// Z137 / Z141: Unverified market-leader / exclusive / unique / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
+// Z137 / Z141 / Z163: Unverified market-leader / exclusive / exclusivity / unique / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
 export const UNVERIFIED_LEADER_EXCLUSIVE_RE =
-  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|leader|exclusive(?:ly)?|unique(?:ly)?|one[- ]of[- ]a[- ]kind|first[- ]of[- ]its[- ]kind|proprietary|unparalleled|unmatched|unbeatable|revolutionary|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|best[- ]in[- ]class|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|#1(?:\s+(?:rated|brand|choice|platform|in\s+the\s+world))?|number\s+one(?:\s+(?:brand|provider|choice))?)\b/i;
+  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|leader|exclusiv(?:e(?:ly)?|ity)|unique(?:ly)?|one[- ]of[- ]a[- ]kind|first[- ]of[- ]its[- ]kind|proprietary|unparalleled|unmatched|unbeatable|revolutionary|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|best[- ]in[- ]class|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|#1(?:\s+(?:rated|brand|choice|platform|in\s+the\s+world))?|number\s+one(?:\s+(?:brand|provider|choice))?)\b/i;
 
-// Z149: Unverified money-savings / ROI or environmental/sustainability claims lacking Brand Brain support
+// Z149 / Z164: Unverified money-savings / ROI, sustainability/environmental, or personal-care assertions lacking Brand Brain support
 export const UNVERIFIED_MONEY_ENV_CLAIM_RE =
-  /\b(?:save\s+(?:up\s+to\s+)?(?:\$\d[\d,.]*|\d+%)|saves?\s+(?:thousands|\$\d[\d,.]*|\d+%|\d[\d,.]*\s+(?:plastic\s+)?bottles?)|cut\s+costs?\s+by\s+\d+%|reduce\s+(?:spend|costs?|waste|emissions?)\s+by\s+\d+%|pay(?:s)?\s+for\s+itself\s+in\s+\d+|carbon[- ]neutral|net[- ]zero|zero[- ]emission(?:s)?|zero[- ]waste|100%\s+(?:recyclable|biodegradable|compostable|sustainable|eco[- ]friendly)|eco[- ]certified|climate[- ]positive|eliminates?\s+\d+%\s+of\s+waste)\b/i;
+  /\b(?:save\s+(?:up\s+to\s+)?(?:\$\d[\d,.]*|\d+%)|saves?\s+(?:thousands|\$\d[\d,.]*|\d+%|\d[\d,.]*\s+(?:plastic\s+)?bottles?)|cut\s+costs?\s+by\s+\d+%|reduce\s+(?:spend|costs?|waste|emissions?)\s+by\s+\d+%|pay(?:s)?\s+for\s+itself\s+in\s+\d+|carbon[- ]neutral|net[- ]zero|zero[- ]emission(?:s)?|zero[- ]waste|100%\s+(?:recyclable|biodegradable|compostable|sustainable|eco[- ]friendly)|eco[- ]certified|climate[- ]positive|eliminates?\s+\d+%\s+of\s+waste|sustainable|sustainability|eco[- ]friendly|environmentally[- ]friendly|plastic[- ]free|bpa[- ]free|non[- ]toxic|earth[- ]friendly|planet[- ]friendly|low[- ]carbon|responsibly[- ]sourced|ethically[- ]sourced|recycled\s+materials?|biodegradable|compostable|reduces?\s+(?:plastic|carbon|waste|environmental)\s+(?:footprint|impact|waste)|dermatologist[- ]tested|hypoallergenic|paraben[- ]free|sulfate[- ]free|cruelty[- ]free|vegan(?:\s+formula|\s+skincare|\s+product)?|sensitive\s+skin|all\s+skin\s+types|safe\s+for\s+(?:daily\s+)?skin|clinically\s+tested|personal[- ]care|gentle\s+on\s+(?:the\s+)?skin|nourish(?:es|ing)?\s+(?:your\s+)?(?:skin|hair)|hydrat(?:es|ing)\s+(?:your\s+)?skin|chemical[- ]free|fragrance[- ]free|organic\s+(?:ingredients?|formula|skincare|cotton))\b/i;
+
+// Z163: Bare testimonial/UGC terms used ONLY when stripDirectMentions is enabled on customer-facing creative briefs / response replies
+const DIRECT_TESTIMONIAL_TERM_RE =
+  /\b(?:testimonials?|ugc|user[- ]generated\s+content|social[- ]?proof|endorsements?|(?:customer|user|client)\s+(?:reviews?|quotes?|stories))\b/i;
 
 // Z143 / Z141: Match ONLY genuine prohibition/disclaimer directive clauses (never generic "no" or "without" in claims!)
 const PROHIBITION_CLAUSE_RE =
@@ -28,17 +32,19 @@ export function stripProhibitionClauses(text) {
   return String(text || '').replace(PROHIBITION_CLAUSE_RE, ' ');
 }
 
-// Z137 / Z141: Deterministic sanitizer removing prohibited UGC/testimonial or leader/exclusive/unique claims from generated text.
-export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '') {
+// Z137 / Z141 / Z163: Deterministic sanitizer removing prohibited UGC/testimonial or leader/exclusive/exclusivity/unique claims from generated text.
+// Set { stripDirectMentions: true } for creative briefs & customer-facing response drafts so even negation mentions ("we don't use testimonials or exclusivity") are stripped cleanly.
+export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '', options = {}) {
   let out = String(text || '');
   if (!out.trim()) return out;
   const checkLeader = Boolean(brainFlags?.prohibitLeaderExclusiveClaims);
   const checkTesti = Boolean(brainFlags?.prohibitTestimonials);
+  const stripDirectMentions = Boolean(options?.stripDirectMentions);
   if (!checkLeader && !checkTesti) return out;
 
   const hasViolation = (s) => {
-    const scan = stripProhibitionClauses(s);
-    if (checkTesti && UNVERIFIED_TESTIMONIAL_RE.test(scan)) return true;
+    const scan = stripDirectMentions ? String(s || '') : stripProhibitionClauses(s);
+    if (checkTesti && (UNVERIFIED_TESTIMONIAL_RE.test(scan) || (stripDirectMentions && DIRECT_TESTIMONIAL_TERM_RE.test(scan)))) return true;
     if (checkLeader && UNVERIFIED_LEADER_EXCLUSIVE_RE.test(scan)) return true;
     return false;
   };
@@ -59,10 +65,13 @@ export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '') {
           if (checkLeader) {
             softened = softened
               .replace(new RegExp(UNVERIFIED_LEADER_EXCLUSIVE_RE.source, 'gi'), 'focused')
-              .replace(/\b(?:unique|uniquely|exclusive|exclusively|leader|proprietary|revolutionary|unparalleled|unmatched|unbeatable|leading)\b/gi, 'practical');
+              .replace(/\b(?:unique|uniquely|exclusive|exclusively|exclusivity|leader|proprietary|revolutionary|unparalleled|unmatched|unbeatable|leading)\b/gi, 'practical');
           }
           if (checkTesti) {
             softened = softened.replace(new RegExp(UNVERIFIED_TESTIMONIAL_RE.source, 'gi'), 'practical brand highlights');
+            if (stripDirectMentions) {
+              softened = softened.replace(new RegExp(DIRECT_TESTIMONIAL_TERM_RE.source, 'gi'), 'confirmed product details');
+            }
           }
           return hasViolation(softened) ? '' : softened.replace(/\s{2,}/g, ' ').trim();
         })
@@ -90,7 +99,7 @@ export function checkProhibitedObjectiveClaims(text) {
 }
 
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|unique|prohibited|unverified|miracle|guaranteed)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic)/i.test(
     String(warningText || '')
   );
 }
@@ -573,11 +582,11 @@ export async function evaluateQualityGate({
     }
   }
 
-  // Z149: Flag ungrounded financial-savings or environmental sustainability claims absent from confirmed Brand Brain facts
+  // Z149 / Z164: Flag ungrounded financial-savings, sustainability/environmental, or personal-care assertions absent from confirmed Brand Brain facts
   const moneyEnvMatch = claimScanText.match(UNVERIFIED_MONEY_ENV_CLAIM_RE);
   if (moneyEnvMatch && !confirmedCorpus.includes(moneyEnvMatch[0].toLowerCase())) {
     warnings.push(
-      `Unverified financial/environmental claim ("${moneyEnvMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or soften.`
+      `Unverified financial/environmental (sustainability/personal-care) claim ("${moneyEnvMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or soften.`
     );
   }
 

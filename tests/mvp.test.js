@@ -9876,3 +9876,161 @@ test('55. Run 36 QA fixes (TEST37): Z157 manual Edit Draft QA-blocks prohibited 
   assert.equal(procRes.data.summary.totalQueued, 1, 'Z161: totalQueued must match brand DB count');
   assert.equal(procRes.data.summary.totalHeld, 1, 'Z161: totalHeld must match brand DB count');
 });
+
+test('56. Run 37 QA fixes (TEST38): Z163/Z159 strip exclusivity/testimonials wording in creative briefs & response negation drafts without breaking Z143 QA directive allowance, Z164 flag ungrounded sustainability/personal-care assertions while passing confirmed facts, Z162 research gaps reflect actual Brain fact counts, Z145 OWNER-only DELETE /tenant enforces exact confirmName and deletes leftover test tenant', async () => {
+  const { sanitizeProhibitedClaims, evaluateQualityGate, isGroundingWarning } = await import('../src/services/qualityGateService.js');
+  const { executePermittedResearch } = await import('../src/services/researchService.js');
+  const uniq = `r37_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST38 Tenant ${uniq}`,
+      name: 'Run37 Owner',
+      email: `r37_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run37 Biz ${uniq}`,
+      brandName: `Run37Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const tenantName = reg.data.tenant.name;
+  createdTenantIds.push(tenantId);
+
+  // Z163 / Z159: stripDirectMentions strips "exclusivity" and negation phrases containing "testimonials"
+  const strictFlags = { prohibitLeaderExclusiveClaims: true, prohibitTestimonials: true };
+  const cleanedNegation = sanitizeProhibitedClaims(
+    'We never use testimonials or exclusivity in our messaging.',
+    strictFlags,
+    'We focus on confirmed product details.',
+    { stripDirectMentions: true }
+  );
+  assert.ok(!/\b(?:testimonials?|exclusivity|exclusive)\b/i.test(cleanedNegation), `Z163: Negation draft leaked prohibited word: ${cleanedNegation}`);
+  const cleanedBrief = sanitizeProhibitedClaims(
+    'Avoid testimonials-style shots and exclusivity badges.',
+    strictFlags,
+    'Clean product visual.',
+    { stripDirectMentions: true }
+  );
+  assert.ok(!/\b(?:testimonials?|exclusivity|exclusive)\b/i.test(cleanedBrief), `Z163: Creative brief leaked prohibited word: ${cleanedBrief}`);
+
+  // Z164: Ungrounded sustainability & personal-care assertions produce grounding warnings (holding L2/L3 auto-approve)
+  const ungroundedQa = await evaluateQualityGate({
+    tenantId,
+    businessId,
+    brandId,
+    objectType: 'CONTENT',
+    objectId: `z164_bad_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Daily Essentials',
+      coreCopy: 'Our sustainable plastic-free bottle is gentle on skin and dermatologist-tested for sensitive skin.',
+      cta: 'Explore options',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Our sustainable plastic-free bottle is gentle on skin and dermatologist-tested for sensitive skin.' }],
+    },
+  });
+  assert.ok(
+    ungroundedQa.warnings.some((w) => /sustainability|personal-care|dermatologist|sustainable|plastic-free/i.test(w) && isGroundingWarning(w)),
+    `Z164: Expected grounding warning for ungrounded sustainability/personal-care assertions, got: ${JSON.stringify(ungroundedQa.warnings)}`
+  );
+
+  // Confirm those exact terms in Brain facts -> no sustainability/personal-care warning
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'CLAIM',
+      key: 'z164_confirmed_specs',
+      title: 'Confirmed Material',
+      value: 'Our product is BPA-free and recyclable.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 1,
+    },
+  });
+  const confirmedQa = await evaluateQualityGate({
+    tenantId,
+    businessId,
+    brandId,
+    objectType: 'CONTENT',
+    objectId: `z164_ok_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Material Facts',
+      coreCopy: 'Our product is BPA-free and ready for daily commutes.',
+      cta: 'Explore options',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Our product is BPA-free and ready for daily commutes.' }],
+    },
+  });
+  assert.ok(
+    !confirmedQa.warnings.some((w) => /bpa-free/i.test(w)),
+    `Z164: Confirmed Brain fact "BPA-free" must not trigger unverified warning, got: ${JSON.stringify(confirmedQa.warnings)}`
+  );
+
+  // Z162: Research gap message truthfully reflects actual confirmed Brand Brain fact count (1 confirmed fact above)
+  const origOffline = process.env.LLM_OFFLINE_MODE;
+  process.env.LLM_OFFLINE_MODE = 'true';
+  try {
+    const rRes1 = await executePermittedResearch({
+      tenantId,
+      businessId,
+      brandId,
+      category: 'MARKET_INDUSTRY',
+      question: 'Internal synthesis check with confirmed fact',
+      userId: reg.data.user.id,
+    });
+    assert.ok(
+      rRes1.job.gaps.some((g) => /1 confirmed Brand Brain fact/i.test(g)),
+      `Z162: Gap must reflect 1 confirmed Brand Brain fact, got: ${JSON.stringify(rRes1.job.gaps)}`
+    );
+  } finally {
+    if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
+    else process.env.LLM_OFFLINE_MODE = origOffline;
+  }
+
+  // Z145: OWNER-only DELETE /tenant enforces role & exact confirmName, then deletes leftover test tenant cleanly
+  const viewerReg = await api('/team/members', {
+    method: 'POST',
+    token,
+    body: {
+      name: 'Run37 Viewer',
+      email: `r37_viewer_${uniq}@example.com`,
+      password: 'Password123!',
+      role: 'VIEWER',
+    },
+  });
+  assert.equal(viewerReg.status, 201);
+  const viewerLogin = await api('/auth/login', {
+    method: 'POST',
+    body: { email: `r37_viewer_${uniq}@example.com`, password: 'Password123!' },
+  });
+  const viewerDel = await api('/tenant', {
+    method: 'DELETE',
+    token: viewerLogin.data.token,
+    body: { confirmName: tenantName },
+  });
+  assert.equal(viewerDel.status, 403, 'Z145: Non-OWNER must get 403 on DELETE /tenant');
+
+  const wrongNameDel = await api('/tenant', {
+    method: 'DELETE',
+    token,
+    body: { confirmName: 'WRONG NAME' },
+  });
+  assert.equal(wrongNameDel.status, 400, 'Z145: Wrong confirmName must get 400 on DELETE /tenant');
+
+  const okDel = await api('/tenant', {
+    method: 'DELETE',
+    token,
+    body: { confirmName: tenantName },
+  });
+  assert.equal(okDel.status, 200, 'Z145: OWNER with exact confirmName must delete test tenant');
+  assert.equal(okDel.data.deleted, true);
+  assert.equal(await prisma.tenant.findUnique({ where: { id: tenantId } }), null);
+  const idx = createdTenantIds.indexOf(tenantId);
+  if (idx !== -1) createdTenantIds.splice(idx, 1);
+});
