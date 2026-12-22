@@ -12,9 +12,70 @@ const CRITICAL_GUARANTEE_RE =
 const WARNING_SUPERLATIVE_RE =
   /\b(?:#1\s+in\s+the\s+world|world'?s\s+best|best-in-class|number\s+one\s+choice|unrivaled)\b/i;
 
-// Z137: Unverified market-leader / exclusive / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
+// Z137 / Z141: Unverified market-leader / exclusive / unique / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
 export const UNVERIFIED_LEADER_EXCLUSIVE_RE =
-  /\b(?:market\s+leader|industry\s+leader|category\s+leader|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive\s+(?:formula|technology|patent|access|results|partner|offer|method|claim)|only\s+(?:brand|company|provider|solution)\s+(?:that|to)|#1\s+(?:rated|brand|choice|platform|in\s+the\s+world)|number\s+one\s+(?:brand|provider|choice))\b/i;
+  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive(?:ly)?\s+(?:formula|technology|patent|access|results|partner|offer|method|claim|solution|approach|design|system|blend|pricing|features?)|one[- ]of[- ]a[- ]kind|unique(?:ly)?\s+(?:formula|technology|solution|patented|approach|system|design|method|feature|benefit|advantage|offer|blend)|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|unmatched|unbeatable|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|#1\s+(?:rated|brand|choice|platform|in\s+the\s+world)|number\s+one\s+(?:brand|provider|choice))\b/i;
+
+// Z143: Explicit prohibition/disclaimer clauses (e.g., "Never use testimonials, UGC, or market leader claims.")
+// should never false-positive as violations during QA scanning.
+const PROHIBITION_CLAUSE_RE =
+  /\b(?:never|do\s+not|don'?t|avoid|without|no|prohibit(?:ed|s|ing)?|ban(?:ned|s|ning)?|forbid(?:den|s)?|must\s+not|should\s+not|not\s+(?:use|include|make|claim|solicit|publish|feature|share|promise))\b[^.;!\n]{0,180}/gi;
+
+export function stripProhibitionClauses(text) {
+  return String(text || '').replace(PROHIBITION_CLAUSE_RE, ' ');
+}
+
+// Z137 / Z141: Deterministic sanitizer removing prohibited UGC/testimonial or leader/exclusive/unique claims from generated text.
+export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '') {
+  let out = String(text || '');
+  if (!out.trim()) return out;
+  const checkLeader = Boolean(brainFlags?.prohibitLeaderExclusiveClaims);
+  const checkTesti = Boolean(brainFlags?.prohibitTestimonials);
+  if (!checkLeader && !checkTesti) return out;
+
+  const hasViolation = (s) => {
+    const scan = stripProhibitionClauses(s);
+    if (checkTesti && UNVERIFIED_TESTIMONIAL_RE.test(scan)) return true;
+    if (checkLeader && UNVERIFIED_LEADER_EXCLUSIVE_RE.test(scan)) return true;
+    return false;
+  };
+  if (!hasViolation(out)) return out;
+
+  // Replace offending sentences cleanly while keeping compliant surrounding text intact
+  const paragraphs = out.split(/\n{2,}/);
+  const cleanedParagraphs = paragraphs
+    .map((para) => {
+      const lines = para.split(/\n/);
+      const cleanedLines = lines
+        .map((line) => {
+          if (!hasViolation(line)) return line;
+          const sentences = line.split(/(?<=[.!?])\s+/);
+          const kept = sentences.filter((sent) => !hasViolation(sent));
+          if (kept.length > 0) return kept.join(' ').trim();
+          let softened = line;
+          if (checkLeader) {
+            softened = softened
+              .replace(new RegExp(UNVERIFIED_LEADER_EXCLUSIVE_RE.source, 'gi'), 'focused')
+              .replace(/\bunique\b/gi, 'thoughtful')
+              .replace(/\bexclusive\b/gi, 'dedicated')
+              .replace(/\bleading\b/gi, 'practical');
+          }
+          if (checkTesti) {
+            softened = softened.replace(new RegExp(UNVERIFIED_TESTIMONIAL_RE.source, 'gi'), 'practical brand highlights');
+          }
+          return hasViolation(softened) ? '' : softened.replace(/\s{2,}/g, ' ').trim();
+        })
+        .filter(Boolean);
+      return cleanedLines.join('\n').trim();
+    })
+    .filter(Boolean);
+
+  const result = cleanedParagraphs.join('\n\n').trim();
+  if (!result || hasViolation(result)) {
+    return fallback || '';
+  }
+  return result;
+}
 
 // Z85 / Z96 / Z137: Flag fabricated testimonials, UGC quotes, UGC solicitation, reviews, social proof, or survey stats not grounded in Brain facts
 export const UNVERIFIED_TESTIMONIAL_RE =
@@ -28,7 +89,7 @@ export function checkProhibitedObjectiveClaims(text) {
 }
 
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|prohibited|unverified|miracle|guaranteed)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|unique|prohibited|unverified|miracle|guaranteed)/i.test(
     String(warningText || '')
   );
 }
@@ -48,7 +109,7 @@ export function extractBrainProhibitedContentFlags({ brand = null, confirmedFact
       texts
     );
   const prohibitLeaderExclusiveClaims =
-    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+(?:use|make|claim)|don'?t\s+(?:use|make|claim)|ban\w*|forbid\w*)[^.\n]{0,140}\b(?:leader|leading|#1|number\s+one|exclusive|superlative|unverified\s+claims?|best[- ]in[- ]class)\b/i.test(
+    /(?:no|avoid|never|without|prohibit\w*|do\s+not\s+(?:use|make|claim)|don'?t\s+(?:use|make|claim)|ban\w*|forbid\w*)[^.\n]{0,140}\b(?:leader|leading|#1|number\s+one|exclusive|unique|one[- ]of[- ]a[- ]kind|superlative|unverified\s+claims?|best[- ]in[- ]class|only\s+brand|unmatched|unbeatable|most\s+trusted)\b/i.test(
       texts
     );
   return {
@@ -203,6 +264,7 @@ function collectObjectText(objectType, payload = {}) {
     push(payload.topic);
     push(payload.coreCopy);
     push(payload.cta);
+    push(payload.creativeBrief);
     push((payload.platformVariants || []).map((v) => `${v.copy || ''} ${v.cta || ''}`));
   } else {
     push(payload);
@@ -298,10 +360,17 @@ export async function evaluateQualityGate({
     .toLowerCase();
 
   const combinedText = collectObjectText(objectType, payload);
+  // Z143: Scan claim/testimonial rules on text with explicit prohibition clauses stripped
+  // so guidelines/risks/notes like "Never use testimonials, UGC, or market leader claims" do not false-positive.
+  const claimScanText = stripProhibitionClauses(combinedText);
   const exemptTerms = [
     brand?.name || '',
     ...normalizeStrings(brand?.keyMessages),
     ...(payload?.cta ? [String(payload.cta)] : []),
+    ...(payload?.topic ? [String(payload.topic)] : []),
+    'Option 1 — Hook',
+    'Option 2 — Value',
+    'Option 3 — Direct',
   ].filter(Boolean);
 
   // 1. Structural completeness & gibberish check by deliverable type (Z40 / Z66)
@@ -446,7 +515,7 @@ export async function evaluateQualityGate({
   }
 
   // 3. Unverified absolute/guarantee/miracle claim check (unless explicitly confirmed in Brand Brain approved claims)
-  const guaranteeMatches = combinedText.match(new RegExp(CRITICAL_GUARANTEE_RE.source, 'gi')) || [];
+  const guaranteeMatches = claimScanText.match(new RegExp(CRITICAL_GUARANTEE_RE.source, 'gi')) || [];
   const unverifiedGuarantees = Array.from(
     new Set(guaranteeMatches.filter((m) => !confirmedCorpus.includes(m.toLowerCase())))
   );
@@ -456,16 +525,16 @@ export async function evaluateQualityGate({
     );
   }
 
-  const superlativeMatch = combinedText.match(WARNING_SUPERLATIVE_RE);
+  const superlativeMatch = claimScanText.match(WARNING_SUPERLATIVE_RE);
   if (superlativeMatch && !confirmedCorpus.includes(superlativeMatch[0].toLowerCase())) {
     warnings.push(
       `Superlative "${superlativeMatch[0]}" is unverified in confirmed Brand Brain claims; consider softening or attaching proof.`
     );
   }
 
-  // Z85 / Z96 / Z137: Check testimonial / UGC / UGC-solicitation / leader-exclusive wording against Brand Brain facts & prohibited guidelines
+  // Z85 / Z96 / Z137 / Z141 / Z143: Check testimonial / UGC / UGC-solicitation / leader-exclusive-unique wording on claimScanText
   const brainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
-  const testimonialMatch = combinedText.match(UNVERIFIED_TESTIMONIAL_RE);
+  const testimonialMatch = claimScanText.match(UNVERIFIED_TESTIMONIAL_RE);
   if (testimonialMatch && !confirmedCorpus.includes(testimonialMatch[0].toLowerCase())) {
     if (brainFlags.prohibitTestimonials) {
       criticalIssues.push(
@@ -477,11 +546,11 @@ export async function evaluateQualityGate({
       );
     }
   }
-  const leaderMatch = combinedText.match(UNVERIFIED_LEADER_EXCLUSIVE_RE);
+  const leaderMatch = claimScanText.match(UNVERIFIED_LEADER_EXCLUSIVE_RE);
   if (leaderMatch && !confirmedCorpus.includes(leaderMatch[0].toLowerCase())) {
     if (brainFlags.prohibitLeaderExclusiveClaims) {
       criticalIssues.push(
-        `Brand Brain guideline prohibits unverified leader/exclusive/superlative claims, but deliverable contains "${leaderMatch[0]}".`
+        `Brand Brain guideline prohibits unverified leader/exclusive/unique/superlative claims, but deliverable contains "${leaderMatch[0]}".`
       );
     } else {
       warnings.push(

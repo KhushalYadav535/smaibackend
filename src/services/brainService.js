@@ -599,7 +599,8 @@ export async function ingestKnowledgeFile({
   }
   const truncatedText = extractedText.slice(0, 50000);
 
-  // Deduplicate identical file uploads within the same scope & origin so repeated uploads/attachments never pile up duplicates
+  // Deduplicate identical file uploads within the same scope & origin (filename+size OR matching non-trivial extracted text)
+  const trimmedText = truncatedText.trim();
   const existingDoc = await prisma.knowledgeDocument.findFirst({
     where: {
       tenantId,
@@ -608,14 +609,21 @@ export async function ingestKnowledgeFile({
       origin: resolvedOrigin,
       isReplaced: false,
       erasedAt: null,
-      originalFilename: file.originalname,
-      fileSize: file.size,
-      extractedText: truncatedText,
+      OR: [
+        { originalFilename: file.originalname, fileSize: file.size, extractedText: truncatedText },
+        ...(trimmedText.length >= 20 ? [{ extractedText: truncatedText }] : []),
+      ],
     },
     orderBy: { createdAt: 'desc' },
   });
   if (existingDoc) {
+    const matchedByFilename =
+      existingDoc.originalFilename === file.originalname && existingDoc.fileSize === file.size;
     Object.defineProperty(existingDoc, '_deduplicated', { value: true, enumerable: false });
+    Object.defineProperty(existingDoc, '_deduplicatedReason', {
+      value: matchedByFilename ? 'MATCHED_FILENAME_AND_CONTENT' : 'MATCHED_CONTENT',
+      enumerable: false,
+    });
     return existingDoc;
   }
 

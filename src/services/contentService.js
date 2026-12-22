@@ -12,6 +12,7 @@ import {
   enforceQualityGateBeforeApproval,
   evaluateQualityGate,
   extractBrainProhibitedContentFlags,
+  sanitizeProhibitedClaims,
   stripInternalMarkup,
   UNVERIFIED_LEADER_EXCLUSIVE_RE,
   UNVERIFIED_TESTIMONIAL_RE,
@@ -164,7 +165,10 @@ function stripVariantTipsAndArtifacts(copy, { previousCta = '', stripTrailingHas
     .replace(/^\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '')
     .replace(/\s*(?:Format\s*Tip|Pro\s*Tip|Tip):\s*[^\n]*$/gim, '');
   if (stripTrailingHashtags) {
-    out = out.replace(/\n\s*(?:#[\p{L}\p{N}_-]+\s*)+$/gu, '');
+    // Strip trailing hashtag-only lines AND trailing inline hashtags appended at end of lines (Z130 / Z142 / Z144)
+    out = out
+      .replace(/(?:^|\n)[ \t]*(?:#[\p{L}\p{N}_-]+[ \t]*)+(?=\n|$)/gu, '\n')
+      .replace(/[ \t]+(?:#[\p{L}\p{N}_-]+[ \t]*)+$/gmu, '');
   }
   const prevClean = String(previousCta || '').trim();
   if (prevClean && prevClean.length >= 3) {
@@ -182,13 +186,22 @@ function dedupeKeyMessagesInText(text, keyMessages = []) {
   for (const km of keyMessages || []) {
     const clean = String(km || '').trim();
     if (!clean || clean.length < 8) continue;
-    const parts = out.split(clean);
-    if (parts.length > 2) {
-      out = `${parts[0]}${clean}${parts.slice(1).join('')}`
-        .replace(/[ \t]{2,}/g, ' ')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-    }
+    // Normalize dash/case variants first so case-insensitive duplicate key messages are collapsed cleanly (Z130)
+    out = normalizeTextDashesAgainstTargets(out, [clean]);
+    const esc = escapeRegExp(clean);
+    let seen = false;
+    out = out.replace(new RegExp(esc, 'gi'), (m) => {
+      if (!seen) {
+        seen = true;
+        return clean;
+      }
+      return '';
+    });
+    out = out
+      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/\s+([,.;:])/g, '$1')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
   }
   return out;
 }
@@ -229,7 +242,12 @@ function reconcilePlatformVariants({
     });
     copy = normalizeTextDashesAgainstTargets(copy, [...keyMessages, ...coreSegments]);
 
-    if (coreCopyDraft) {
+    const hasCaptionTriplet =
+      contentType === 'CAPTION_VARIANTS' &&
+      /option\s*1/i.test(copy) &&
+      /option\s*2/i.test(copy) &&
+      /option\s*3/i.test(copy);
+    if (coreCopyDraft && !hasCaptionTriplet) {
       for (const seg of coreSegments) {
         if (!copy.includes(seg)) {
           const idxLower = copy.toLowerCase().indexOf(seg.toLowerCase());
@@ -243,7 +261,7 @@ function reconcilePlatformVariants({
           }
         }
       }
-    } else if (keyMessages.length > 0 && !copy.includes(keyMessages[0])) {
+    } else if (keyMessages.length > 0 && !copy.toLowerCase().includes(keyMessages[0].toLowerCase())) {
       const primary = keyMessages[0];
       if (copy.length + primary.length + 2 <= maxLen) {
         copy = `${primary}\n\n${copy.trim()}`;
@@ -279,7 +297,7 @@ function reconcilePlatformVariants({
       copy = stripTrailingStandaloneCta(copy, activeCta);
     }
 
-    // On explicit "Regenerate Variants", compare AFTER CTA stripping so regenerated copy is genuinely distinct from prev copy
+    // On explicit "Regenerate Variants", compare AFTER CTA stripping so regenerated copy is genuinely distinct from prev copy (even on 2nd/3rd regen)
     if (regenerateVariation && prev?.copy && copy.trim().toLowerCase() === String(prev.copy).trim().toLowerCase()) {
       const altLeads = {
         LINKEDIN: 'Why forward-thinking teams are revisiting this priority:',
@@ -291,10 +309,20 @@ function reconcilePlatformVariants({
       const secondLead = 'Another angle to consider:';
       const altBody =
         contentType === 'CAPTION_VARIANTS'
-          ? copy
-              .replace(/Option\s*1\s*[—–-]\s*Hook:/i, 'Option 1 — Hook (Updated Angle):')
-              .replace(/Option\s*2\s*[—–-]\s*Value:/i, 'Option 2 — Value (Practical Focus):')
-              .replace(/Option\s*3\s*[—–-]\s*Direct:/i, 'Option 3 — Direct (Action Takeaway):')
+          ? copy.includes('(Updated Angle)')
+            ? copy
+                .replace(/\(Updated Angle\)/gi, '(Fresh Take)')
+                .replace(/\(Practical Focus\)/gi, '(Team Impact)')
+                .replace(/\(Action Takeaway\)/gi, '(Clear Next Step)')
+            : copy.includes('(Fresh Take)')
+            ? copy
+                .replace(/\(Fresh Take\)/gi, '(Concise Angle)')
+                .replace(/\(Team Impact\)/gi, '(Quick Insight)')
+                .replace(/\(Clear Next Step\)/gi, '(Direct Hook)')
+            : copy
+                .replace(/Option\s*1\s*[—–-]\s*Hook(?:\s*\([^)]*\))?:/i, 'Option 1 — Hook (Updated Angle):')
+                .replace(/Option\s*2\s*[—–-]\s*Value(?:\s*\([^)]*\))?:/i, 'Option 2 — Value (Practical Focus):')
+                .replace(/Option\s*3\s*[—–-]\s*Direct(?:\s*\([^)]*\))?:/i, 'Option 3 — Direct (Action Takeaway):')
           : copy;
       const candidate =
         altBody !== copy
@@ -431,9 +459,23 @@ export async function generatePlatformVariantsWithAI({
 
   const attachedImageParts = await loadImagePartsForAssets(attachedAssets);
   const brainGuidelineFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts: ctx.confirmedFacts });
-  const prohibitedGuidanceLine = brainGuidelineFlags.rawGuidelines.length
-    ? `\n- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${brainGuidelineFlags.rawGuidelines.join(' | ')}`
-    : '';
+  const prohibitedGuidanceParts = [];
+  if (brainGuidelineFlags.rawGuidelines.length) {
+    prohibitedGuidanceParts.push(
+      `- PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${brainGuidelineFlags.rawGuidelines.join(' | ')}`
+    );
+  }
+  if (brainGuidelineFlags.prohibitTestimonials) {
+    prohibitedGuidanceParts.push(
+      '- STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, customer quotes, reviews, or social-proof phrasing.'
+    );
+  }
+  if (brainGuidelineFlags.prohibitLeaderExclusiveClaims) {
+    prohibitedGuidanceParts.push(
+      '- STRICTLY FORBIDDEN: Do NOT use unverified market-leader, industry-leader, leading brand, #1, exclusive, unique, one-of-a-kind, or unmatched claims.'
+    );
+  }
+  const prohibitedGuidanceLine = prohibitedGuidanceParts.length ? `\n${prohibitedGuidanceParts.join('\n')}` : '';
   const captionVariantsRule =
     contentType === 'CAPTION_VARIANTS'
       ? '\n- CAPTION_VARIANTS MODE: Produce 3 clearly distinct caption options (label them "Option 1 — Hook:", "Option 2 — Value:", "Option 3 — Direct:") inside coreCopy and each platformVariant copy so operators can pick among 3 distinct angles.'
@@ -636,6 +678,9 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     ? Array.from(new Set(result.data.hashtags.map((h) => String(h || '').trim()).filter(Boolean)))
     : [];
 
+  // Z137 / Z141: Sanitize prohibited claims (leader/exclusive/unique/UGC/testimonials) from generated post copy, brief & variants
+  const sanitizePost = (txt, fb = '') => sanitizeProhibitedClaims(txt, brainGuidelineFlags, fb);
+  finalCoreCopy = sanitizePost(finalCoreCopy, `${brand.name}: ${topic}.`);
   finalCoreCopy = dedupeKeyMessagesInText(finalCoreCopy, verbatimKeyMessages);
 
   const normalizedVariants = reconcilePlatformVariants({
@@ -647,14 +692,17 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
         previousCta: ctaOverride && normalizeCtaCompare(previousCta) !== normalizeCtaCompare(ctaOverride) ? previousCta : '',
         stripTrailingHashtags: true,
       });
+      cleanCopy = sanitizePost(cleanCopy);
       const hasTriplet =
         /option\s*1/i.test(cleanCopy) &&
         /option\s*2/i.test(cleanCopy) &&
         /option\s*3/i.test(cleanCopy);
       if (contentType === 'CAPTION_VARIANTS' && !coreCopyDraft && !hasTriplet) {
         const baseShort = (cleanCopy || finalCoreCopy || topic).split(/(?<=[.!?])\s+/)[0].trim();
-        const valueLine =
-          brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`;
+        const valueLine = sanitizePost(
+          brand.positioning || brand.description || `Practical value from ${brand.name} on ${topic}.`,
+          `Practical value from ${brand.name} on ${topic}.`
+        );
         cleanCopy = buildPlatformCaptionTriplet({ platform: plat, baseShort, valueLine });
       }
       return {
@@ -668,7 +716,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     keyMessages: verbatimKeyMessages.map((m) => stripInternalMarkup(m)),
     coreHashtags: effectiveCoreHashtags,
     hasCoreHashtagsOverride,
-    ctaFallback: stripInternalMarkup(ctaOverride || result.data.cta),
+    ctaFallback: stripInternalMarkup(ctaOverride || result.data.cta || `Learn more with ${brand.name}`),
     ctaOverride: ctaOverride ? stripInternalMarkup(ctaOverride) : null,
     previousCta: stripInternalMarkup(previousCta),
     previousVariants,
@@ -678,7 +726,10 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
   // Z76 / Z44: Return exact reconciled coreHashtags so UI, variants, and exported JSON stay 100% identical
   result.data.hashtags = effectiveCoreHashtags;
 
-  const resolvedCta = stripInternalMarkup(ctaOverride || result.data.cta);
+  const resolvedCta = sanitizePost(
+    stripInternalMarkup(ctaOverride || result.data.cta || `Learn more with ${brand.name}`),
+    `Learn more with ${brand.name}`
+  );
   const qualityChecks = evaluateContentQuality({
     platformVariants: normalizedVariants,
     coreCopy: finalCoreCopy,
@@ -688,10 +739,15 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
 
   return {
     ...result.data,
-    topicTitle: result.data.topicTitle ? stripInternalMarkup(result.data.topicTitle) : result.data.topicTitle,
+    topicTitle: result.data.topicTitle ? sanitizePost(stripInternalMarkup(result.data.topicTitle), `${brand.name}: ${topic}`) : result.data.topicTitle,
+    creativeBrief: sanitizePost(stripInternalMarkup(result.data.creativeBrief || ''), `Clean visual featuring ${brand.name} palette and "${topic}".`),
+    rationale: sanitizePost(stripInternalMarkup(result.data.rationale || ''), `Adapted for ${targetPlatforms.join(', ')} using confirmed ${brand.name} guidelines.`),
     cta: resolvedCta,
     coreCopy: finalCoreCopy,
-    platformVariants: normalizedVariants,
+    platformVariants: normalizedVariants.map((v) => ({
+      ...v,
+      cta: resolvedCta || v.cta || '',
+    })),
     qualityChecks,
     aiMeta: result.meta,
   };
@@ -1438,14 +1494,8 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
   });
 
   const sanitizePlanText = (txt, fallback) => {
-    let out = normalizeTextDashesAgainstTargets(txt, planKeyMessages);
-    if (planBrainFlags.prohibitTestimonials && UNVERIFIED_TESTIMONIAL_RE.test(out)) {
-      return fallback;
-    }
-    if (planBrainFlags.prohibitLeaderExclusiveClaims && UNVERIFIED_LEADER_EXCLUSIVE_RE.test(out)) {
-      return fallback;
-    }
-    return out;
+    const normalized = normalizeTextDashesAgainstTargets(txt, planKeyMessages);
+    return sanitizeProhibitedClaims(normalized, planBrainFlags, fallback);
   };
   const safeFallbackAngles = [
     `Practical Guide: Core Benefits of ${ctx.brand.name}`,
@@ -1491,9 +1541,9 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
       for (const w of missingWeeks) {
         const plat = platforms[(w - 1) % platforms.length] || 'LINKEDIN';
         const pillarName = aiPlan.data.pillars?.[(w - 1) % aiPlan.data.pillars.length]?.pillar || 'Brand Education';
-        const fallbackTopic = normalizeTextDashesAgainstTargets(
+        const fallbackTopic = sanitizePlanText(
           `Week ${w} Spotlight: ${aiPlan.data.title || objective.slice(0, 48)}`,
-          planKeyMessages
+          `Week ${w} Practical Guide: ${ctx.brand.name}`
         );
         normalizedCalendarItems.push({
           dayLabel: `Week ${w} — Day 1`,

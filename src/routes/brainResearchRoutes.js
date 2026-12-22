@@ -257,7 +257,15 @@ router.post(
       });
       return res.status(doc._deduplicated ? 200 : 201).json({
         document: doc,
-        ...(doc._deduplicated ? { deduplicated: true } : {}),
+        ...(doc._deduplicated
+          ? {
+              deduplicated: true,
+              deduplicatedReason: doc._deduplicatedReason || 'MATCHED_FILENAME_AND_CONTENT',
+              message: `Duplicate document detected: identical content already exists as "${doc.originalFilename}" — reused existing Brand Brain record without creating a duplicate.`,
+            }
+          : {
+              message: `Uploaded "${doc.originalFilename}" and extracted candidate facts for review.`,
+            }),
       });
     }
 
@@ -274,7 +282,15 @@ router.post(
       });
       return res.status(doc._deduplicated ? 200 : 201).json({
         document: doc,
-        ...(doc._deduplicated ? { deduplicated: true } : {}),
+        ...(doc._deduplicated
+          ? {
+              deduplicated: true,
+              deduplicatedReason: doc._deduplicatedReason || 'MATCHED_FILENAME_AND_CONTENT',
+              message: `Duplicate document detected: identical content already exists as "${doc.originalFilename}" — reused existing Brand Brain record without creating a duplicate.`,
+            }
+          : {
+              message: `Uploaded "${doc.originalFilename}" and extracted candidate facts for review.`,
+            }),
       });
     }
 

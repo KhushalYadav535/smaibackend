@@ -9288,3 +9288,190 @@ test('52. Run 32 QA fixes (TEST33): Z129/Z135 opt-out persists against reconcili
   assert.equal(deniedResearch.data.allowed, false);
   assert.ok(String(deniedResearch.data.job?.blockedReason || '').length > 10, 'Z139: Research denial must return explicit blockedReason');
 });
+
+test('53. Run 33 QA fixes (TEST34): Z143 prohibition phrasing does not false-positive QA, Z137/Z141 exclusive/unique/leader claims sanitized and blocked across brief/post/slot, Z130/Z142 CAPTION_VARIANTS regen v1->v2->v3 stays distinct with key message once and zero tips/trailing hashtags and passes submit QA, Z144 export matches variant copy/CTA/hashtags verbatim, Z140 Brain upload dedupe matches content under new filename with explicit message', async () => {
+  const uniq = `r33_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run33 ${uniq}`,
+      businessName: `Run33 Biz ${uniq}`,
+      brandName: `Run33 Brand ${uniq}`,
+      name: 'Run33 Owner',
+      email: `r33_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  const km = 'Durable refillable hydration systems designed for modern teams.';
+  await prisma.brand.update({ where: { id: brandId }, data: { keyMessages: [km] } });
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'z137_z141_rules',
+      title: 'Strict Copy Rules',
+      value: 'Never use testimonials, UGC, unique formula, exclusive technology, or market leader claims.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 0.95,
+    },
+  });
+
+  const { evaluateQualityGate, sanitizeProhibitedClaims, extractBrainProhibitedContentFlags } = await import('../src/services/qualityGateService.js');
+
+  // Z143: Prohibition phrasing inside deliverable text must NOT false-positive QA
+  const prohibitionQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z143_ok_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Brand Guardrail Reminder',
+      coreCopy: 'We build transparent workplace refill programs. Never use testimonials, UGC, or market leader claims when describing product specs.',
+      cta: 'Review brand specs',
+      platformVariants: [
+        {
+          platform: 'LINKEDIN',
+          copy: 'Transparent workplace refill programs. Do not make exclusive technology or unique formula promises without approved proof.',
+          cta: 'Review brand specs',
+        },
+      ],
+    },
+  });
+  assert.equal(prohibitionQa.passed, true, `Z143: Prohibition phrasing must not false-positive QA (issues: ${prohibitionQa.criticalIssues.join('; ')})`);
+
+  // Z137 / Z141: Actual unique/exclusive/leader claims MUST be blocked by QA (including inside creativeBrief) and sanitized cleanly
+  const badUniqueBriefQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z141_bad_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Product Spec Highlight',
+      coreCopy: 'Practical steel bottles built for daily office use.',
+      cta: 'Explore specs',
+      creativeBrief: 'Highlight our unique formula and exclusive technology as the market leader.',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Practical steel bottles built for daily office use.', cta: 'Explore specs' },
+      ],
+    },
+  });
+  assert.equal(badUniqueBriefQa.passed, false, 'Z137/Z141: QA must block unique/exclusive/leader claims in creativeBrief');
+
+  const flags = extractBrainProhibitedContentFlags({
+    confirmedFacts: [
+      { category: 'GUIDELINES', title: 'Rules', value: 'Never use testimonials, UGC, unique formula, exclusive technology, or market leader claims.' },
+    ],
+  });
+  assert.equal(flags.prohibitTestimonials, true);
+  assert.equal(flags.prohibitLeaderExclusiveClaims, true);
+  const sanitized = sanitizeProhibitedClaims(
+    'Our unique formula delivers exclusive technology as the market leader. Practical steel bottles built for offices.',
+    flags,
+    'Practical steel bottles built for offices.'
+  );
+  assert.ok(!/unique\s+formula|exclusive\s+technology|market\s+leader/i.test(sanitized), `Z141: Sanitizer missed prohibited phrase: ${sanitized}`);
+  assert.match(sanitized, /Practical steel bottles/i);
+
+  // Z130 / Z142 / Z144: CAPTION_VARIANTS regenerate v1 -> v2 -> v3 stays distinct, key message once, zero tips/hashtags in copy, passes submit QA, export verbatim
+  const cvRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Office Refill Checklist',
+      objective: 'Share three concise caption angles without unverified claims',
+      contentType: 'CAPTION_VARIANTS',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(cvRes.status, 201);
+  const cvId = cvRes.data.contentItem.id;
+  const v1 = cvRes.data.contentItem.versions.find((v) => v.version === 1);
+  const r2 = await api(`/content/${cvId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: v1.coreCopy, cta: 'Book a quick demo' },
+  });
+  assert.equal(r2.status, 200);
+  const v2 = r2.data.contentItem.versions.find((v) => v.version === 2);
+  const r3 = await api(`/content/${cvId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: v2.coreCopy, cta: 'Book a quick demo' },
+  });
+  assert.equal(r3.status, 200);
+  const v3 = r3.data.contentItem.versions.find((v) => v.version === 3);
+  for (const pv3 of v3.platformVariants) {
+    const pv1 = v1.platformVariants.find((p) => p.platform === pv3.platform);
+    const pv2 = v2.platformVariants.find((p) => p.platform === pv3.platform);
+    assert.notEqual(pv2.copy.trim(), pv1.copy.trim(), `Z130: ${pv3.platform} v2 must differ from v1`);
+    assert.notEqual(pv3.copy.trim(), pv2.copy.trim(), `Z130/Z142: ${pv3.platform} v3 must differ from v2`);
+    assert.equal(pv3.formatTip || '', '', 'Z130/Z142: No formatTip on CAPTION_VARIANTS');
+    assert.ok(!/(?:format\s*tip|pro\s*tip):/i.test(pv3.copy), 'Z130/Z142: No tip leaked inside copy');
+    assert.ok(!/[ \t]+#[a-zA-Z0-9_]+$/.test(pv3.copy), `Z142: Trailing hashtag leaked inside copy: ${pv3.copy}`);
+    assert.ok(pv3.copy.toLowerCase().split(km.toLowerCase()).length - 1 <= 1, `Z130: Key message duplicated in ${pv3.platform}`);
+  }
+  const submitV3 = await api(`/content/${cvId}/submit`, { method: 'POST', token });
+  assert.equal(submitV3.status, 200, `Z142: Regenerated CAPTION_VARIANTS v3 must pass submit QA (got ${submitV3.status}: ${JSON.stringify(submitV3.data)})`);
+  assert.equal(submitV3.data.status, 'IN_REVIEW');
+
+  // Approve v3 and verify export parity (Z144)
+  const appV3 = submitV3.data.approval;
+  const decV3 = await api(`/approvals/${appV3.id}/decision`, {
+    method: 'POST',
+    token,
+    body: { decision: 'APPROVED', comments: 'Approved v3 for export parity', advanceChain: false },
+  });
+  assert.equal(decV3.status, 200);
+  const expV3 = await api(`/content/${cvId}/export`, { token });
+  assert.equal(expV3.status, 200);
+  for (const expVar of expV3.data.exportPackage.platformVariants) {
+    const storedVar = v3.platformVariants.find((p) => p.platform === expVar.platform);
+    assert.equal(expVar.copy, storedVar.copy, `Z144: Export copy for ${expVar.platform} must match stored tile copy verbatim`);
+    assert.equal(expVar.cta, storedVar.cta, `Z144: Export CTA for ${expVar.platform} must match stored tile CTA verbatim`);
+    assert.deepEqual(expVar.hashtags, storedVar.hashtags, `Z144: Export hashtags for ${expVar.platform} must match stored tile hashtags verbatim`);
+  }
+
+  // Z140: Brain document upload dedupe detects identical content even under a renamed file & returns explicit message
+  const sampleBytes = Buffer.from(
+    `Key Message: ${km}\nPositioning: Stainless steel refill systems built for everyday office teams across North America.`,
+    'utf8'
+  );
+  const uploadFile = async (filename) => {
+    const fd = new FormData();
+    fd.append('file', new Blob([sampleBytes], { type: 'text/plain' }), filename);
+    fd.append('businessId', businessId);
+    fd.append('brandId', brandId);
+    fd.append('title', filename);
+    fd.append('origin', 'CLIENT_SUPPLIED');
+    const resp = await fetch(`${baseUrl}/knowledge/documents`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: fd,
+    });
+    return { status: resp.status, data: await resp.json() };
+  };
+  const up1 = await uploadFile('z140-original.txt');
+  assert.equal(up1.status, 201);
+  const up2 = await uploadFile('z140-renamed-copy.txt');
+  assert.equal(up2.status, 200, 'Z140: Renamed duplicate upload should return 200');
+  assert.equal(up2.data.deduplicated, true, 'Z140: Should flag deduplicated=true');
+  assert.equal(up2.data.deduplicatedReason, 'MATCHED_CONTENT');
+  assert.match(String(up2.data.message || ''), /duplicate/i, 'Z140: Explicit duplicate message required');
+  assert.equal(await prisma.knowledgeDocument.count({ where: { tenantId, brandId, erasedAt: null } }), 1, 'Z140: Only 1 document stored');
+});

@@ -643,7 +643,7 @@ router.get('/content/:contentId/export', async (req, res) => {
       platformVariants: (Array.isArray(targetVersion.platformVariants) ? targetVersion.platformVariants : []).map((v) => ({
         platform: v.platform,
         copy: v.copy,
-        cta: targetVersion.cta || v.cta || '',
+        cta: v.cta !== undefined && v.cta !== null && String(v.cta).trim() ? v.cta : targetVersion.cta || '',
         hashtags: Array.isArray(v.hashtags)
           ? v.hashtags
           : Array.isArray(targetVersion.hashtags)

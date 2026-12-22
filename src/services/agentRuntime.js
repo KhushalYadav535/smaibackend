@@ -18,7 +18,7 @@ import { generateDraftForInteraction } from './responseService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { resolveDeliveryChannels } from './marketingDeliveryService.js';
 import { getBrandContextPackage } from './brainService.js';
-import { extractBrainProhibitedContentFlags } from './qualityGateService.js';
+import { extractBrainProhibitedContentFlags, sanitizeProhibitedClaims } from './qualityGateService.js';
 
 function normalizeStrategyRawKeys(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -591,13 +591,25 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     const mergedAssumptions = Array.from(
       new Set([...(Array.isArray(rawStratData.assumptions) ? rawStratData.assumptions : []), ...movedAssumptions])
     );
+    const sanitizeStrat = (txt, fb = '') => sanitizeProhibitedClaims(txt, stratBrainFlags, fb);
     const polishedStratData = {
       ...rawStratData,
-      title: resolvedTitle,
-      executiveSummary: resolvedExecSummary,
-      positioning: resolvedPositioning,
-      valueProposition: resolvedValueProp,
-      objectives: finalObjectives,
+      title: sanitizeStrat(resolvedTitle, `${safeBrandName} Marketing Strategy`),
+      executiveSummary: sanitizeStrat(resolvedExecSummary, `Grounded marketing strategy for ${safeBrandName}.`),
+      positioning: sanitizeStrat(resolvedPositioning, brand.positioning || `Practical solution from ${safeBrandName}.`),
+      valueProposition: sanitizeStrat(resolvedValueProp, brand.description || `Clear value grounded in ${safeBrandName} confirmed facts.`),
+      objectives: finalObjectives.map((o) => sanitizeStrat(o)).filter(Boolean),
+      contentPillars: (Array.isArray(rawStratData.contentPillars) ? rawStratData.contentPillars : [])
+        .map((p) => sanitizeStrat(p, 'Brand Education'))
+        .filter(Boolean),
+      campaignOpportunities: (Array.isArray(rawStratData.campaignOpportunities) ? rawStratData.campaignOpportunities : [])
+        .map((o) => sanitizeStrat(o))
+        .filter(Boolean),
+      messagingPillars: (Array.isArray(rawStratData.messagingPillars) ? rawStratData.messagingPillars : []).map((mp) => ({
+        ...mp,
+        pillar: sanitizeStrat(mp?.pillar, 'Core Value'),
+        proofPoint: sanitizeStrat(mp?.proofPoint, `Grounded in confirmed ${safeBrandName} Brand Brain details.`),
+      })),
       assumptions: mergedAssumptions,
     };
 
@@ -872,17 +884,27 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       }
     }
 
+    const sanitizeCamp = (txt, fb = '') => sanitizeProhibitedClaims(txt, campBrainFlags, fb);
     const finalCampaignData = {
       ...aiRes.data,
-      name:
+      name: sanitizeCamp(
         ctx.requestedName ||
-        cleanCampaignName(aiRes.data.name, stratNameHint) ||
-        campaignNameFallback,
-      objective: cleanedCampObj,
-      coreMessage: resolvedCoreMessage,
+          cleanCampaignName(aiRes.data.name, stratNameHint) ||
+          campaignNameFallback,
+        `${safeBrandName} Campaign`
+      ),
+      objective: sanitizeCamp(cleanedCampObj, `Grow qualified inquiries for ${safeBrandName}.`),
+      coreMessage: sanitizeCamp(resolvedCoreMessage, brand.keyMessages?.[0] || brand.positioning || `Discover ${safeBrandName}.`),
       audience: (ctx.audience || '').trim() || (aiRes.data.audience || '').trim() || defaultAudience,
-      offerCta: (ctx.offerCta || '').trim() || (aiRes.data.offerCta || '').trim() || defaultOffer,
-      milestones: existingMilestones,
+      offerCta: sanitizeCamp((ctx.offerCta || '').trim() || (aiRes.data.offerCta || '').trim() || defaultOffer, 'Learn more'),
+      contentRequirements: (Array.isArray(aiRes.data.contentRequirements) ? aiRes.data.contentRequirements : [])
+        .map((r) => sanitizeCamp(r))
+        .filter(Boolean),
+      milestones: existingMilestones.map((m) => ({
+        ...m,
+        milestone: sanitizeCamp(m?.milestone, 'Review brief alignment and publish approved educational content'),
+      })),
+      rationale: sanitizeCamp(aiRes.data.rationale, `Aligned with confirmed ${safeBrandName} Brand Brain guidelines.`),
       optionalBudget: ctx.optionalBudget ?? undefined,
     };
 
