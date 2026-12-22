@@ -519,7 +519,7 @@ router.post('/content/:contentId/generate-variants', requireRole('OWNER', 'ADMIN
     updates: { platforms },
     versionPayload: {
       ...generated,
-      coreCopy: existingCoreCopy,
+      coreCopy: generated.coreCopy || existingCoreCopy,
     },
     forceNewVersion: true, // Z91: Regenerate Variants always creates a new version, never overwrites in place
     userId: req.auth.userId,

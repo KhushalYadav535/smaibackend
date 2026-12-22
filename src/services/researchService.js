@@ -91,9 +91,11 @@ function isCategoryPermitted(perm, category) {
   }
 }
 
-async function fetchPublicSnippet(rawUrl) {
+async function fetchPublicSnippetDetailed(rawUrl) {
   const check = validateSafePublicUrl(rawUrl);
-  if (!check.valid) return null;
+  if (!check.valid) {
+    return { ok: false, url: rawUrl, hostname: null, status: null, error: check.reason || 'Blocked URL' };
+  }
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8000);
@@ -102,7 +104,16 @@ async function fetchPublicSnippet(rawUrl) {
       headers: { 'User-Agent': 'SMManagementResearchBot/1.0' },
     });
     clearTimeout(timer);
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const statusLabel = res.statusText || (res.status === 404 ? 'Not Found' : 'Error');
+      return {
+        ok: false,
+        url: check.url,
+        hostname: check.hostname,
+        status: res.status,
+        error: `HTTP ${res.status} ${statusLabel}`.trim(),
+      };
+    }
     const html = await res.text();
     const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
     const title = titleMatch ? titleMatch[1].trim() : check.hostname;
@@ -113,10 +124,21 @@ async function fetchPublicSnippet(rawUrl) {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 2200);
-    return { url: check.url, hostname: check.hostname, title, excerpt: text };
-  } catch {
-    return null;
+    return { ok: true, snippet: { url: check.url, hostname: check.hostname, title, excerpt: text } };
+  } catch (err) {
+    return {
+      ok: false,
+      url: check.url,
+      hostname: check.hostname,
+      status: null,
+      error: err?.name === 'AbortError' ? 'Request timed out' : err?.message || 'Network error',
+    };
   }
+}
+
+async function fetchPublicSnippet(rawUrl) {
+  const res = await fetchPublicSnippetDetailed(rawUrl);
+  return res.ok ? res.snippet : null;
 }
 
 function decodeDuckDuckGoHref(rawHref) {
@@ -384,16 +406,76 @@ export async function executePermittedResearch({
     },
   });
 
-  // Fetch allowed URLs when supplied, AND run permitted live web search for broader/headline queries
+  // Fetch allowed URLs when supplied, tracking explicit HTTP errors (e.g. 404 Not Found) — Z160
   const fetchedSources = [];
+  const failedTargetUrls = [];
   const seenSourceUrls = new Set();
   for (const url of filteredUrls.slice(0, 3)) {
-    const snippet = await fetchPublicSnippet(url);
-    if (snippet && !seenSourceUrls.has(snippet.url)) {
-      seenSourceUrls.add(snippet.url);
-      fetchedSources.push(snippet);
+    const fetchRes = await fetchPublicSnippetDetailed(url);
+    if (fetchRes.ok && fetchRes.snippet && !seenSourceUrls.has(fetchRes.snippet.url)) {
+      seenSourceUrls.add(fetchRes.snippet.url);
+      fetchedSources.push(fetchRes.snippet);
+    } else if (!fetchRes.ok) {
+      failedTargetUrls.push(fetchRes);
     }
   }
+
+  // Z160: If ALL explicitly supplied target URLs failed (e.g. HTTP 404), record an explicit error finding & gap
+  // instead of silently discarding the 404 or substituting unrelated web search results.
+  if (filteredUrls.length > 0 && fetchedSources.length === 0 && failedTargetUrls.length > 0) {
+    const errorGaps = failedTargetUrls.map(
+      (u) => `Target URL ${u.url} could not be fetched (${u.error}).`
+    );
+    const errorFindings = [];
+    for (const u of failedTargetUrls) {
+      const fRec = await prisma.researchFinding.create({
+        data: {
+          tenantId,
+          brandId,
+          researchJobId: job.id,
+          claim: `Failed to fetch target URL (${u.error})`,
+          summary: `Request to ${u.url} returned ${u.error}; no page content could be extracted or verified.`,
+          sourceUrl: u.url,
+          sourceTitle: u.status ? `HTTP ${u.status} — Fetch Failed` : 'URL Fetch Failed',
+          publisher: u.hostname || u.url,
+          confidence: 'LOW',
+          limitations: [u.error, 'Verify the target URL is valid, live, and publicly reachable.'],
+          accessedAt: new Date(),
+          isVerified: false,
+        },
+      });
+      errorFindings.push(fRec);
+    }
+    const failedJob = await prisma.researchJob.update({
+      where: { id: job.id },
+      data: {
+        status: 'FAILED',
+        blockedReason: errorGaps.join(' '),
+        gaps: errorGaps,
+        recommendations: [
+          'Verify the target URL returns HTTP 200 and is publicly accessible.',
+          'Retry with a valid URL or run a broader query without a broken target URL.',
+        ],
+        completedAt: new Date(),
+      },
+      include: { findings: true },
+    });
+    await recordAudit({
+      tenantId,
+      businessId,
+      brandId,
+      actorId: userId,
+      actorType: userId ? 'USER' : 'AGENT',
+      action: 'RESEARCH_JOB_EXECUTED',
+      objectType: 'RESEARCH_JOB',
+      objectId: failedJob.id,
+      outcome: 'FAILED',
+      details: { category, findingsCount: errorFindings.length, failedUrls: failedTargetUrls.map((u) => ({ url: u.url, error: u.error })) },
+      correlationId,
+    });
+    return { allowed: true, job: failedJob, findings: errorFindings };
+  }
+
   const broadQuerySignals = /\b(headline|news|latest|today|recent|trend|industry|market|competitor)\b/i.test(question);
   if (
     (fetchedSources.length === 0 || (broadQuerySignals && fetchedSources.length < 3)) &&
@@ -589,11 +671,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     createdFindings.push(created);
   }
 
+  const partialErrorGaps = failedTargetUrls.map(
+    (u) => `Target URL ${u.url} could not be fetched (${u.error}).`
+  );
   const completedJob = await prisma.researchJob.update({
     where: { id: job.id },
     data: {
       status: 'COMPLETED',
-      gaps: (result.data.gaps || []).map(sanitizeCutoffDates),
+      gaps: Array.from(new Set([...partialErrorGaps, ...(result.data.gaps || []).map(sanitizeCutoffDates)])),
       recommendations: (result.data.recommendations || []).map(sanitizeCutoffDates),
       completedAt: new Date(),
     },

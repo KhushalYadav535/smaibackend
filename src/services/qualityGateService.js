@@ -14,7 +14,7 @@ const WARNING_SUPERLATIVE_RE =
 
 // Z137 / Z141: Unverified market-leader / exclusive / unique / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
 export const UNVERIFIED_LEADER_EXCLUSIVE_RE =
-  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive(?:ly)?|unique(?:ly)?|one[- ]of[- ]a[- ]kind|first[- ]of[- ]its[- ]kind|proprietary|unparalleled|unmatched|unbeatable|revolutionary|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|best[- ]in[- ]class|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|#1(?:\s+(?:rated|brand|choice|platform|in\s+the\s+world))?|number\s+one(?:\s+(?:brand|provider|choice))?)\b/i;
+  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|leader|exclusive(?:ly)?|unique(?:ly)?|one[- ]of[- ]a[- ]kind|first[- ]of[- ]its[- ]kind|proprietary|unparalleled|unmatched|unbeatable|revolutionary|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|best[- ]in[- ]class|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|#1(?:\s+(?:rated|brand|choice|platform|in\s+the\s+world))?|number\s+one(?:\s+(?:brand|provider|choice))?)\b/i;
 
 // Z149: Unverified money-savings / ROI or environmental/sustainability claims lacking Brand Brain support
 export const UNVERIFIED_MONEY_ENV_CLAIM_RE =
@@ -59,7 +59,7 @@ export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '') {
           if (checkLeader) {
             softened = softened
               .replace(new RegExp(UNVERIFIED_LEADER_EXCLUSIVE_RE.source, 'gi'), 'focused')
-              .replace(/\b(?:unique|uniquely|exclusive|exclusively|proprietary|revolutionary|unparalleled|unmatched|unbeatable|leading)\b/gi, 'practical');
+              .replace(/\b(?:unique|uniquely|exclusive|exclusively|leader|proprietary|revolutionary|unparalleled|unmatched|unbeatable|leading)\b/gi, 'practical');
           }
           if (checkTesti) {
             softened = softened.replace(new RegExp(UNVERIFIED_TESTIMONIAL_RE.source, 'gi'), 'practical brand highlights');
@@ -250,12 +250,23 @@ function collectObjectText(objectType, payload = {}) {
     push(payload.valueProposition);
     push(payload.objectives);
     push(payload.messagingPillars);
+    push(payload.audienceSegments);
+    push(payload.painPoints);
+    push(payload.channelRecommendations);
+    push(payload.contentPillars);
+    push(payload.campaignOpportunities);
+    push(payload.measurementFramework);
+    push(payload.rationale);
+    push(payload.priorities);
   } else if (objectType === 'CAMPAIGN') {
     push(payload.name);
     push(payload.objective);
     push(payload.audience);
     push(payload.coreMessage);
     push(payload.offerCta);
+    push(payload.contentRequirements);
+    push(payload.milestones);
+    push(payload.rationale);
   } else if (objectType === 'CONTENT_PLAN') {
     push(payload.title);
     push(payload.rationale);
@@ -265,8 +276,10 @@ function collectObjectText(objectType, payload = {}) {
     push(payload.topic);
     push(payload.coreCopy);
     push(payload.cta);
+    push(payload.hashtags);
     push(payload.creativeBrief);
-    push((payload.platformVariants || []).map((v) => `${v.copy || ''} ${v.cta || ''}`));
+    push(payload.rationale);
+    push((payload.platformVariants || []).map((v) => `${v.copy || ''} ${v.cta || ''} ${(v.hashtags || []).join(' ')}`));
   } else {
     push(payload);
   }

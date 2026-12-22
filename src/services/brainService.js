@@ -729,7 +729,8 @@ export async function ingestKnowledgeUrl({
     clearTimeout(timer);
 
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status}`);
+      const statusLabel = resp.statusText || (resp.status === 404 ? 'Not Found' : '');
+      throw new Error(`HTTP ${resp.status}${statusLabel ? ` ${statusLabel}` : ''}`);
     }
     const html = await resp.text();
     extractedText = stripHtmlToText(html);

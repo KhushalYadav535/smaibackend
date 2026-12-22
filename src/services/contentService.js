@@ -346,19 +346,19 @@ function reconcilePlatformVariants({
       copy = `${copy.slice(0, maxLen - 3)}...`;
     }
 
-    // Z37 / Z130 / Z138: Carry approved core hashtags verbatim onto variants without inventing unrelated tags (including empty override)
+    // Z37 / Z130 / Z138 / Z158: Carry approved core hashtags verbatim across ALL platform variants
+    // (never silently slice LinkedIn/etc. and drop tags like #Dec22 — emit a non-blocking QA warning instead).
     const cleanCoreTags = Array.isArray(coreHashtags)
       ? Array.from(new Set(coreHashtags.map((h) => String(h || '').trim()).filter(Boolean)))
       : [];
     const limitTags = PLATFORM_LIMITS[platform]?.maxHashtags || 5;
-    const syncedHashtags =
-      hasCoreHashtagsOverride
-        ? cleanCoreTags.slice(0, limitTags)
-        : cleanCoreTags.length > 0
-        ? cleanCoreTags.slice(0, limitTags)
-        : Array.isArray(found?.hashtags)
-        ? found.hashtags.slice(0, limitTags)
-        : [];
+    const syncedHashtags = hasCoreHashtagsOverride
+      ? cleanCoreTags
+      : cleanCoreTags.length > 0
+      ? cleanCoreTags
+      : Array.isArray(found?.hashtags)
+      ? found.hashtags.slice(0, limitTags)
+      : [];
 
     return {
       platform,
@@ -384,6 +384,15 @@ export function evaluateContentQuality({ platformVariants = [], coreCopy = '', c
           ? `${variant.platform} copy is ${len}/${limit} chars.`
           : `${variant.platform} copy exceeds ${limit} chars (${len} chars); trim before ready export.`,
     });
+    const maxTags = PLATFORM_LIMITS[variant.platform]?.maxHashtags || 5;
+    const tagCount = Array.isArray(variant.hashtags) ? variant.hashtags.length : 0;
+    if (tagCount > maxTags) {
+      checks.push({
+        check: `hashtag_count_${variant.platform}`,
+        status: 'WARN',
+        detail: `${variant.platform} has ${tagCount} hashtags (recommended max ${maxTags}); all core hashtags kept verbatim for parity.`,
+      });
+    }
   }
 
   checks.push({
@@ -1122,10 +1131,36 @@ export async function updateContentRecord({
       objectType: 'CONTENT',
       objectId: item.id,
       objectVersion: targetVersion,
-      payload: { topic: updates.topic ?? item.topic, coreCopy, cta, platformVariants },
+      payload: {
+        topic: updates.topic ?? item.topic,
+        coreCopy,
+        cta,
+        hashtags,
+        creativeBrief,
+        rationale,
+        platformVariants,
+      },
     });
   } catch {
-    qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+    qa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED', criticalIssues: ['QA checks could not be completed.'] };
+  }
+
+  // Z157 (P0): Manual Edit Draft must QA-block prohibited claims (testimonials/UGC/unique/exclusive/leader/guarantees/third-party leakage)
+  // the same way generation/submission does — never persist prohibited copy silently.
+  if (!qa.passed) {
+    const issues = Array.isArray(qa.criticalIssues) ? qa.criticalIssues : [];
+    const hasProhibitedClaim =
+      qa.qualityGateStatus === 'VERIFICATION_FAILED' ||
+      issues.some((iss) =>
+        /prohibits|unsupported or prohibited|testimonial|ugc|social proof|leader|exclusive|unique|superlative|third-party reference|unsafe instruction|internal markup/i.test(
+          String(iss || '')
+        )
+      );
+    if (hasProhibitedClaim) {
+      throw new ValidationError(
+        `Edit Draft blocked by Quality Gate: ${issues.join(' | ') || 'QA checks could not be completed.'}`
+      );
+    }
   }
 
   let withdrawnApprovalIds = [];

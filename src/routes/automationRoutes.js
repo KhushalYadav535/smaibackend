@@ -184,8 +184,13 @@ router.post('/publish-queue/:jobId/cancel', requireRole('OWNER', 'ADMIN', 'OPERA
 });
 
 router.post('/publish-queue/process-now', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
+  const brandId = typeof req.body?.brandId === 'string' && req.body.brandId.trim() ? req.body.brandId.trim() : null;
+  if (brandId) {
+    await assertBrandScope(req.auth.tenantId, brandId, req.auth.userId, req.auth.role);
+  }
   const summary = await processPublishQueue({
     tenantId: req.auth.tenantId,
+    brandId,
     correlationId: req.correlationId,
   });
   res.json({ summary });

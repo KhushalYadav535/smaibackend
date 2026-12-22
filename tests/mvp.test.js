@@ -9649,3 +9649,230 @@ test('54. Run 34 QA fixes (TEST35): Z137/Z141 "no ... exclusive/unique" claim is
   assert.equal((await prisma.publishJob.findUnique({ where: { id: jobKill.id } })).status, 'QUEUED');
   assert.equal((await prisma.publishJob.findUnique({ where: { id: jobOther.id } })).status, 'HELD');
 });
+
+test('55. Run 36 QA fixes (TEST37): Z157 manual Edit Draft QA-blocks prohibited testimonial/UGC/unique/exclusive/leader copy and variants strip leader, Z158 6+ core hashtags keep full parity across LinkedIn/Instagram/export including #Dec22, Z159 strategy/response guideline leakage of unique value / exclusively / leader is blocked and sanitized, Z160 research & URL ingest 404 emit explicit error finding/gap, Z161 process-now returns authoritative brand-scoped totals', async () => {
+  const { sanitizeProhibitedClaims, evaluateQualityGate } = await import('../src/services/qualityGateService.js');
+  const { evaluateContentQuality } = await import('../src/services/contentService.js');
+  const { executePermittedResearch } = await import('../src/services/researchService.js');
+  const { ingestKnowledgeUrl } = await import('../src/services/brainService.js');
+  const uniq = `r36_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run36 Tenant ${uniq}`,
+      name: 'Run36 Owner',
+      email: `r36_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run36 Biz ${uniq}`,
+      brandName: `Run36Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  // Add Brain GUIDELINE prohibiting testimonials, UGC, leader, exclusive, unique claims
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'z157_z159_rules',
+      title: 'Strict Copy Rules',
+      value: 'Never use testimonials, UGC, market leader, leader, exclusive, or unique claims.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 1,
+    },
+  });
+
+  // Z157 + Z159: Sanitizer strips standalone "leader", "unique value", and "exclusively"
+  const strictFlags = { prohibitLeaderExclusiveClaims: true, prohibitTestimonials: true };
+  const sanitizedLeader = sanitizeProhibitedClaims('We are the leader delivering unique value exclusively for you.', strictFlags, 'Practical hydration tools.');
+  assert.ok(!/\b(?:leader|unique|exclusively)\b/i.test(sanitizedLeader), `Z157/Z159: Sanitizer leaked prohibited word: ${sanitizedLeader}`);
+
+  // Z157: Create a clean draft first
+  const sixTags = [`#Run36${uniq}`, '#Refill', '#Reuse', '#Bottle', '#Daily', '#Dec22'];
+  const createRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Daily Refill Launch',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      coreCopy: 'Clean refillable bottle designed for daily commutes.',
+      cta: 'Explore the lineup',
+      hashtags: sixTags,
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'LinkedIn angle: Clean refillable bottle designed for daily commutes.', cta: 'Explore the lineup', hashtags: sixTags, formatTip: '' },
+        { platform: 'INSTAGRAM', copy: 'Instagram angle: Clean refillable bottle designed for daily commutes.', cta: 'Explore the lineup', hashtags: sixTags, formatTip: '' },
+      ],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(createRes.status, 201);
+  const contentId = createRes.data.contentItem.id;
+
+  // Z157: Manual Edit Draft with prohibited copy MUST be blocked (422) and preserve clean copy
+  for (const badText of [
+    'Our leader bottle gives every commuter unique hydration results.',
+    'Exclusive launch offer built with what our users are saying in 5-star reviews.',
+    'Built with UGC from happy customers for your desk.',
+  ]) {
+    const badPatch = await api(`/content/${contentId}`, {
+      method: 'PATCH',
+      token,
+      body: { coreCopy: badText, expectedVersion: 1, syncVariantsFromCore: false },
+    });
+    assert.equal(badPatch.status, 400, `Z157: Expected 400 blocking manual Edit Draft "${badText}", got ${badPatch.status}`);
+    assert.match(String(badPatch.data?.error?.message || badPatch.data?.message || badPatch.data?.error || ''), /Quality Gate/i, 'Z157: Block error must name Quality Gate');
+  }
+  const afterBlocked = await api(`/content/${contentId}`, { token });
+  assert.equal(afterBlocked.data.contentItem.versions[0].coreCopy, 'Clean refillable bottle designed for daily commutes.');
+
+  // Z157: Regenerate Variants strips "leader" when present in an older pre-fix DB version
+  await prisma.contentVersion.updateMany({
+    where: { contentItemId: contentId, version: 1 },
+    data: { coreCopy: 'We are the leader in daily refillable bottles.' },
+  });
+  const regenRes = await api(`/content/${contentId}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { platforms: ['LINKEDIN', 'INSTAGRAM'] },
+  });
+  assert.equal(regenRes.status, 200, `Z157: Regenerate variants failed: ${JSON.stringify(regenRes.data)}`);
+  const regenVer = regenRes.data.contentItem.versions[0];
+  assert.ok(!/\bleader\b/i.test(regenVer.coreCopy), `Z157: coreCopy still has "leader": ${regenVer.coreCopy}`);
+  for (const pv of regenVer.platformVariants) {
+    assert.ok(!/\bleader\b/i.test(pv.copy), `Z157: ${pv.platform} variant still has "leader": ${pv.copy}`);
+  }
+
+  // Z158: All 6 core hashtags (incl. #Dec22) survive verbatim on LINKEDIN, INSTAGRAM, and Export JSON
+  const syncRes = await api(`/content/${contentId}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      coreCopy: 'Clean refillable bottle designed for every desk and commute.',
+      cta: 'Explore the lineup',
+      hashtags: sixTags,
+      syncVariantsFromCore: true,
+      expectedVersion: regenVer.version,
+    },
+  });
+  assert.equal(syncRes.status, 200);
+  const syncedVer = syncRes.data.contentItem.versions[0];
+  const liVar = syncedVer.platformVariants.find((v) => v.platform === 'LINKEDIN');
+  const igVar = syncedVer.platformVariants.find((v) => v.platform === 'INSTAGRAM');
+  assert.deepEqual(syncedVer.hashtags, sixTags, 'Z158: Core hashtags must keep all 6 tags including #Dec22');
+  assert.deepEqual(liVar.hashtags, sixTags, 'Z158: LINKEDIN must keep all 6 tags including #Dec22');
+  assert.deepEqual(igVar.hashtags, sixTags, 'Z158: INSTAGRAM must keep all 6 tags including #Dec22');
+  const qcList = evaluateContentQuality({ platformVariants: syncedVer.platformVariants, coreCopy: syncedVer.coreCopy, cta: syncedVer.cta, brand: {} });
+  assert.ok(qcList.some((c) => c.check === 'hashtag_count_LINKEDIN' && c.status === 'WARN'), 'Z158: Must warn on >5 LinkedIn hashtags instead of dropping');
+
+  await prisma.contentVersion.updateMany({ where: { contentItemId: contentId, version: syncedVer.version }, data: { status: 'APPROVED' } });
+  await prisma.contentItem.update({ where: { id: contentId }, data: { status: 'APPROVED' } });
+  const expRes = await api(`/content/${contentId}/export?version=${syncedVer.version}`, { token });
+  assert.equal(expRes.status, 200);
+  assert.deepEqual(expRes.data.exportPackage.hashtags, sixTags);
+  assert.deepEqual(expRes.data.exportPackage.platformVariants.find((v) => v.platform === 'LINKEDIN').hashtags, sixTags);
+
+  // Z159: Strategy QA gate catches "unique value" and "exclusively" in channelRecommendations/rationale
+  const badStratQa = await evaluateQualityGate({
+    tenantId,
+    businessId,
+    brandId,
+    objectType: 'STRATEGY',
+    objectId: `z159_strat_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      positioning: 'Practical refillable bottles for daily use.',
+      executiveSummary: 'Grounded plan for daily office commuters.',
+      objectives: ['Grow steady engagement across organic channels.'],
+      channelRecommendations: [{ channel: 'LINKEDIN', role: 'Primary', rationale: 'Highlights unique value built exclusively for teams.' }],
+    },
+  });
+  assert.equal(badStratQa.passed, false, 'Z159: Strategy QA must catch "unique value" / "exclusively" in channelRecommendations');
+
+  // Z160: Research job and URL ingest against HTTP 404 surface explicit error finding & gap
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('z160-missing-404')) {
+      return new Response('Not Found', { status: 404, statusText: 'Not Found' });
+    }
+    return origFetch(url, opts);
+  };
+  try {
+    const url404 = 'https://example.com/z160-missing-404';
+    const rJob = await executePermittedResearch({
+      tenantId,
+      businessId,
+      brandId,
+      category: 'GENERAL_WEB',
+      question: 'Inspect missing page',
+      targetUrls: [url404],
+      userId: reg.data.user.id,
+    });
+    assert.equal(rJob.job.status, 'FAILED', 'Z160: Research job with only 404 target URL must fail explicitly');
+    assert.ok(rJob.job.gaps.some((g) => /404/i.test(g)), 'Z160: Research job gaps must cite HTTP 404');
+    assert.ok(rJob.findings.some((f) => /404/i.test(f.claim) && f.sourceUrl === url404), 'Z160: Research job findings must record explicit 404 finding');
+
+    const kDoc = await ingestKnowledgeUrl({
+      tenantId,
+      businessId,
+      brandId,
+      url: url404,
+      title: 'Missing 404 Test',
+      userId: reg.data.user.id,
+    });
+    assert.equal(kDoc.extractionStatus, 'FAILED', 'Z160: URL ingest 404 must be FAILED');
+    assert.match(String(kDoc.errorMessage || ''), /HTTP 404 Not Found/i, 'Z160: URL ingest errorMessage must explicitly mention HTTP 404 Not Found');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Z161: process-now scoped to brandId returns authoritative queue totals matching DB
+  await prisma.publishJob.createMany({
+    data: [
+      {
+        tenantId,
+        businessId,
+        brandId,
+        contentItemId: contentId,
+        contentVersion: syncedVer.version,
+        platform: 'LINKEDIN',
+        payloadSnapshot: { text: 'Future post' },
+        idempotencyKey: `z161_q_${uniq}`,
+        status: 'QUEUED',
+        publishAt: new Date(Date.now() + 86400_000),
+      },
+      {
+        tenantId,
+        businessId,
+        brandId,
+        contentItemId: contentId,
+        contentVersion: syncedVer.version,
+        platform: 'INSTAGRAM',
+        payloadSnapshot: { text: 'Held post' },
+        idempotencyKey: `z161_h_${uniq}`,
+        status: 'HELD',
+        holdReason: 'Manual hold',
+        publishAt: new Date(Date.now() - 60_000),
+      },
+    ],
+  });
+  const procRes = await api('/publish-queue/process-now', {
+    method: 'POST',
+    token,
+    body: { brandId },
+  });
+  assert.equal(procRes.status, 200);
+  assert.equal(procRes.data.summary.checked, 0);
+  assert.equal(procRes.data.summary.dueRemaining, 0);
+  assert.equal(procRes.data.summary.totalQueued, 1, 'Z161: totalQueued must match brand DB count');
+  assert.equal(procRes.data.summary.totalHeld, 1, 'Z161: totalHeld must match brand DB count');
+});

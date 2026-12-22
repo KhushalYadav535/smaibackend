@@ -341,7 +341,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
     const systemPrompt = `You are the Marketing Strategist specialist agent.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.${stratProhibitedNote}
 ${stratBrainFlags.prohibitTestimonials ? 'STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, user quotes, customer stories, reviews, or social-proof pillars/opportunities.' : ''}
-${stratBrainFlags.prohibitLeaderExclusiveClaims ? 'STRICTLY FORBIDDEN: Do NOT claim market leader, industry leader, leading brand, #1, or exclusive/unverified superlatives.' : ''}
+${stratBrainFlags.prohibitLeaderExclusiveClaims ? 'STRICTLY FORBIDDEN: Do NOT claim or use words like "market leader", "industry leader", "leading brand", "leader", "#1", "exclusive", "exclusively", "unique", "uniquely", "unique value", or unverified superlatives anywhere in ANY field (title, executiveSummary, positioning, valueProposition, objectives, rationale, channelRecommendations, audienceSegments, painPoints, assumptions, risks, priorities, measurementFramework).' : ''}
 Make the strategy "title" specific, complete, and cleanly worded (40-100 chars, ending on a complete word — never cut off mid-word or ellipsis).
 Write polished, measurable, outcome-oriented "objectives" bullets (8-20 words each) — synthesize the strategic goals in fresh professional language naming "${brand.name}" cleanly, NEVER restate or lightly paraphrase raw user prompt text or raw "strategicGoal" verbatim into objectives[0], while ALWAYS preserving exact brand names and product identifiers verbatim (never strip tokens like "TEST9" or "TEST11").
 When attachedDocuments or attachedAssets are supplied, explicitly reference their filename/title, key facts, and visual creative direction inside channelRecommendations and campaignOpportunities.
@@ -599,6 +599,21 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       positioning: sanitizeStrat(resolvedPositioning, brand.positioning || `Practical solution from ${safeBrandName}.`),
       valueProposition: sanitizeStrat(resolvedValueProp, brand.description || `Clear value grounded in ${safeBrandName} confirmed facts.`),
       objectives: finalObjectives.map((o) => sanitizeStrat(o)).filter(Boolean),
+      audienceSegments: (Array.isArray(rawStratData.audienceSegments) ? rawStratData.audienceSegments : []).map((seg) => ({
+        ...seg,
+        segment: sanitizeStrat(seg?.segment, 'Primary Audience'),
+        painPoints: (Array.isArray(seg?.painPoints) ? seg.painPoints : [])
+          .map((pp) => sanitizeStrat(pp))
+          .filter(Boolean),
+      })),
+      painPoints: (Array.isArray(rawStratData.painPoints) ? rawStratData.painPoints : [])
+        .map((pp) => sanitizeStrat(pp))
+        .filter(Boolean),
+      channelRecommendations: (Array.isArray(rawStratData.channelRecommendations) ? rawStratData.channelRecommendations : []).map((ch) => ({
+        ...ch,
+        role: sanitizeStrat(ch?.role, 'Primary organic channel'),
+        rationale: sanitizeStrat(ch?.rationale, `Matches ${safeBrandName}'s confirmed audience profile.`),
+      })),
       contentPillars: (Array.isArray(rawStratData.contentPillars) ? rawStratData.contentPillars : [])
         .map((p) => sanitizeStrat(p, 'Brand Education'))
         .filter(Boolean),
@@ -610,7 +625,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         pillar: sanitizeStrat(mp?.pillar, 'Core Value'),
         proofPoint: sanitizeStrat(mp?.proofPoint, `Grounded in confirmed ${safeBrandName} Brand Brain details.`),
       })),
-      assumptions: mergedAssumptions,
+      measurementFramework: (Array.isArray(rawStratData.measurementFramework) ? rawStratData.measurementFramework : []).map((mf) => ({
+        ...mf,
+        kpi: sanitizeStrat(mf?.kpi, 'Engagement Rate'),
+        targetGuidance: sanitizeStrat(mf?.targetGuidance, 'Track baseline over first 30 days.'),
+      })),
+      rationale: sanitizeStrat(rawStratData.rationale, `Built around confirmed ${safeBrandName} Brand Brain facts.`),
+      assumptions: mergedAssumptions.map((a) => sanitizeStrat(a)).filter(Boolean),
+      risks: (Array.isArray(rawStratData.risks) ? rawStratData.risks : [])
+        .map((r) => sanitizeStrat(r))
+        .filter(Boolean),
+      priorities: (Array.isArray(rawStratData.priorities) ? rawStratData.priorities : [])
+        .map((p) => sanitizeStrat(p))
+        .filter(Boolean),
     };
 
     const isOfflineOrDegraded =
@@ -618,7 +645,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       aiRes.meta?.provider === 'deterministic-fallback' ||
       aiRes.meta?.modelUsed === 'offline-heuristic';
     const qualityChecks = [
-      { check: 'scope_isolation', status: 'PASS', detail: `Scoped exclusively to ${brand.name}.` },
+      { check: 'scope_isolation', status: 'PASS', detail: `Scoped strictly to ${brand.name}.` },
       { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
       { check: 'human_approval_gate', status: 'PASS', detail: 'Submitted for human review before activation.' },
       ...(isOfflineOrDegraded

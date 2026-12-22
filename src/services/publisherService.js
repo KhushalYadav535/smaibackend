@@ -227,10 +227,14 @@ export async function evaluatePrePublishGate({ job, now = new Date() }) {
  * Processes due jobs from PublishJob queue with rate limits, exponential backoff, dead-letter alerts,
  * and publish-exactly-once external-ID check before retry (§3).
  */
-export async function processPublishQueue({ tenantId = null, limit = 10, now = new Date(), correlationId = null } = {}) {
+export async function processPublishQueue({ tenantId = null, brandId = null, limit = 10, now = new Date(), correlationId = null } = {}) {
+  const scopeWhere = {
+    ...(tenantId ? { tenantId } : {}),
+    ...(brandId ? { brandId } : {}),
+  };
   const candidates = await prisma.publishJob.findMany({
     where: {
-      ...(tenantId ? { tenantId } : {}),
+      ...scopeWhere,
       status: 'QUEUED',
       publishAt: { lte: now },
       OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }],
@@ -411,5 +415,29 @@ export async function processPublishQueue({ tenantId = null, limit = 10, now = n
     }
   }
 
-  return summary;
+  // Z161: Attach authoritative post-run queue totals scoped to tenant (or brand) so UI messaging always matches the table.
+  const [groupedCounts, dueRemaining] = await Promise.all([
+    prisma.publishJob.groupBy({
+      by: ['status'],
+      where: scopeWhere,
+      _count: { _all: true },
+    }),
+    prisma.publishJob.count({
+      where: {
+        ...scopeWhere,
+        status: 'QUEUED',
+        publishAt: { lte: now },
+        OR: [{ nextRetryAt: null }, { nextRetryAt: { lte: now } }],
+      },
+    }),
+  ]);
+  const countByStatus = Object.fromEntries(groupedCounts.map((g) => [g.status, g._count._all]));
+  return {
+    ...summary,
+    dueRemaining,
+    totalQueued: countByStatus.QUEUED || 0,
+    totalHeld: countByStatus.HELD || 0,
+    totalFailed: countByStatus.FAILED || 0,
+    totalPublished: countByStatus.PUBLISHED || 0,
+  };
 }
