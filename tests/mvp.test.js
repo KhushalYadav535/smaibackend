@@ -10391,3 +10391,95 @@ test('58. Run 39 QA fixes (TEST40): Z172 empty/whitespace Create Business return
   assert.equal(okRestore.status, 200, 'Z174: Previously activated v2 must restore cleanly');
   assert.equal(okRestore.data.skill.activeVersionNumber, 2);
 });
+
+test('59. Run 40 QA fixes (TEST41): Z178 proactive Approve & Execute ends EXECUTED and late Dismiss returns 409 without overwriting, Z175 duplicate social profile per brand/platform/handle blocked with 409 (@-normalized & case-insensitive), Z177 approve returns authoritative pendingProposalsCount & digest', async () => {
+  const uniq = `r40_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST41 Tenant ${uniq}`,
+      name: 'Run40 Owner',
+      email: `r40_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run40 Biz ${uniq}`,
+      brandName: `Run40Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  // Z175: Duplicate social profile per brand/platform/handle blocked with 409 (case-insensitive, with/without @)
+  const sa1 = await api(`/brands/${brandId}/social-accounts`, {
+    method: 'POST',
+    token,
+    body: { platform: 'LINKEDIN', displayName: 'Run40 LI', accountHandle: '@Run40Handle' },
+  });
+  assert.equal(sa1.status, 201);
+  const saDup = await api(`/brands/${brandId}/social-accounts`, {
+    method: 'POST',
+    token,
+    body: { platform: 'LINKEDIN', displayName: 'Run40 LI Dup', accountHandle: 'run40handle' },
+  });
+  assert.equal(saDup.status, 409, `Z175: Expected 409 on duplicate social profile, got ${saDup.status}`);
+  assert.match(JSON.stringify(saDup.data), /already attached/i);
+  // Same handle on a different platform is still allowed
+  const saIg = await api(`/brands/${brandId}/social-accounts`, {
+    method: 'POST',
+    token,
+    body: { platform: 'INSTAGRAM', displayName: 'Run40 IG', accountHandle: '@Run40Handle' },
+  });
+  assert.equal(saIg.status, 201, 'Z175: Same handle on a different platform should succeed');
+
+  // Z178 + Z177: Proactive Approve & Execute ends EXECUTED, returns synced digest & pendingProposalsCount, and blocks late Dismiss (409)
+  const sig = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalType: 'CONTENT_GAP',
+      severity: 'INFO',
+      title: 'Z178 Signal',
+      summary: 'Proactive draft test',
+      dedupeKey: `z178_sig_${uniq}`,
+      status: 'PROPOSED',
+    },
+  });
+  const prop = await prisma.proactiveProposal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalId: sig.id,
+      actionType: 'DRAFT_POST',
+      triggerSummary: 'Z178 Proposal',
+      suggestedAction: 'Share a practical educational tip aligned with confirmed brand details.',
+      rationale: 'Keep cadence steady.',
+      expectedImpact: 'Consistent weekly presence.',
+      confidence: 0.9,
+      status: 'PROPOSED',
+      prewrittenDraft: {
+        topic: 'Weekly Practical Tip',
+        platforms: ['LINKEDIN'],
+        coreCopy: 'A clear, grounded weekly tip tailored for teams following Run40Brand updates.',
+        cta: 'Learn more',
+        hashtags: ['#WeeklyTip'],
+      },
+    },
+  });
+  const appRes = await api(`/proactive/proposals/${prop.id}/approve`, { method: 'POST', token });
+  assert.equal(appRes.status, 200);
+  assert.equal(appRes.data.executed, true);
+  assert.equal(appRes.data.proposal.status, 'EXECUTED', `Z178: Expected EXECUTED, got ${appRes.data.proposal.status}`);
+  assert.equal(appRes.data.signalStatus, 'EXECUTED');
+  assert.equal(appRes.data.pendingProposalsCount, 0, 'Z177: pendingProposalsCount must drop to 0');
+  assert.equal(appRes.data.digest?.stats?.pendingProposals, 0, 'Z177: Returned digest must match pendingProposals=0');
+
+  const lateDismiss = await api(`/proactive/proposals/${prop.id}/dismiss`, { method: 'POST', token });
+  assert.equal(lateDismiss.status, 409, `Z178: Late dismiss on EXECUTED proposal must return 409, got ${lateDismiss.status}`);
+  const freshProp = await prisma.proactiveProposal.findUnique({ where: { id: prop.id } });
+  assert.equal(freshProp.status, 'EXECUTED', 'Z178: Proposal status must remain EXECUTED');
+});

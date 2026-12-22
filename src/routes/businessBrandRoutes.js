@@ -490,14 +490,35 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
     })
     .parse(req.body);
 
+  const trimmedHandle = input.accountHandle.trim();
+  const bareHandle = trimmedHandle.replace(/^@+/, '');
+  const handleCandidates = Array.from(
+    new Set([trimmedHandle, bareHandle, bareHandle ? `@${bareHandle}` : ''].filter(Boolean))
+  );
+  // Z175 (P2): Block duplicate social profile attachment per brand + platform + handle (case-insensitive, @-normalized).
+  const existingProfile = await prisma.socialAccount.findFirst({
+    where: {
+      tenantId: req.auth.tenantId,
+      brandId: brand.id,
+      platform: input.platform,
+      accountHandle: { in: handleCandidates, mode: 'insensitive' },
+    },
+    select: { id: true, accountHandle: true },
+  });
+  if (existingProfile) {
+    throw new ConflictError(
+      `A ${input.platform} profile for "${existingProfile.accountHandle}" is already attached to this brand.`
+    );
+  }
+
   const account = await prisma.socialAccount.create({
     data: {
       tenantId: req.auth.tenantId,
       businessId: brand.businessId,
       brandId: brand.id,
       platform: input.platform,
-      accountHandle: input.accountHandle,
-      displayName: input.displayName,
+      accountHandle: trimmedHandle,
+      displayName: input.displayName.trim(),
       status: 'CONNECTED',
       encryptedToken: input.accessToken ? encryptSecret(input.accessToken) : null,
       encryptedRefreshToken: input.refreshToken ? encryptSecret(input.refreshToken) : null,

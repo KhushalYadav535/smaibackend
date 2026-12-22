@@ -376,7 +376,7 @@ export async function executeProactiveProposal({ tenantId, proposalId, userId = 
     include: { brand: true, signal: true },
   });
   if (!proposal) return { executed: false, reason: 'Proposal not found.' };
-  if (['APPROVED', 'AUTO_EXECUTED', 'DISMISSED'].includes(proposal.status)) {
+  if (['APPROVED', 'EXECUTED', 'AUTO_EXECUTED', 'DISMISSED'].includes(proposal.status)) {
     return { executed: false, proposal, reason: 'Proposal already processed.' };
   }
 
@@ -460,7 +460,7 @@ export async function executeProactiveProposal({ tenantId, proposalId, userId = 
   const updated = await prisma.proactiveProposal.update({
     where: { id: proposal.id },
     data: {
-      status: autoMode ? 'AUTO_EXECUTED' : 'APPROVED',
+      status: autoMode ? 'AUTO_EXECUTED' : 'EXECUTED',
       executedContentId,
       executedWorkflowId,
       decidedById: userId,

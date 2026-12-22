@@ -28,7 +28,7 @@ import {
   executeProactiveProposal,
   runProactiveSensingForBrand,
 } from '../services/proactiveService.js';
-import { NotFoundError } from '../utils/errors.js';
+import { ConflictError, NotFoundError } from '../utils/errors.js';
 
 const router = Router();
 
@@ -457,8 +457,8 @@ router.post('/brands/:brandId/proactive/sense', requireRole('OWNER', 'ADMIN', 'O
     brandId: brand.id,
     correlationId: req.correlationId,
   });
-  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: brand.id }).catch(() => {});
-  res.json(result);
+  const digest = await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: brand.id }).catch(() => null);
+  res.json({ ...result, digest });
 });
 
 router.post('/proactive/proposals/:proposalId/approve', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
@@ -474,8 +474,16 @@ router.post('/proactive/proposals/:proposalId/approve', requireRole('OWNER', 'AD
     autoMode: false,
     correlationId: req.correlationId,
   });
-  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => {});
-  res.json(result);
+  const digest = await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => null);
+  const pendingProposalsCount = await prisma.proactiveProposal.count({
+    where: { tenantId: req.auth.tenantId, brandId: existing.brandId, status: 'PROPOSED' },
+  });
+  res.json({
+    ...result,
+    signalStatus: result.executed ? 'EXECUTED' : undefined,
+    pendingProposalsCount,
+    digest,
+  });
 });
 
 router.post('/proactive/proposals/:proposalId/dismiss', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
@@ -484,10 +492,17 @@ router.post('/proactive/proposals/:proposalId/dismiss', requireRole('OWNER', 'AD
   });
   if (!existing) throw new NotFoundError('Proactive proposal not found.');
   await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
-  const proposal = await prisma.proactiveProposal.update({
-    where: { id: existing.id },
-    data: { status: 'DISMISSED', decidedById: req.auth.userId, decidedAt: new Date() },
-  });
+  // Z178: Never allow a stray/late dismiss call to flip an already EXECUTED/APPROVED proposal to DISMISSED.
+  if (['APPROVED', 'EXECUTED', 'AUTO_EXECUTED'].includes(existing.status)) {
+    throw new ConflictError(`Cannot dismiss proposal because it was already executed (status: ${existing.status}).`);
+  }
+  const proposal =
+    existing.status === 'DISMISSED'
+      ? existing
+      : await prisma.proactiveProposal.update({
+          where: { id: existing.id },
+          data: { status: 'DISMISSED', decidedById: req.auth.userId, decidedAt: new Date() },
+        });
   await prisma.proactiveSignal.update({ where: { id: existing.signalId }, data: { status: 'DISMISSED' } });
   const digest = await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => null);
   const pendingProposalsCount = await prisma.proactiveProposal.count({
