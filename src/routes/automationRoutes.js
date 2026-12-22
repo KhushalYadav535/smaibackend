@@ -114,7 +114,26 @@ router.get('/brands/:brandId/publish-queue', async (req, res) => {
     orderBy: { createdAt: 'desc' },
     take: 50,
   });
-  res.json({ jobs });
+  const count = (status) => jobs.filter((j) => j.status === status).length;
+  const queued = count('QUEUED');
+  const publishing = count('PUBLISHING');
+  const held = count('HELD');
+  const failed = count('FAILED');
+  const published = count('PUBLISHED');
+  const cancelled = count('CANCELLED');
+  res.json({
+    jobs,
+    counts: {
+      queued,
+      publishing,
+      held,
+      failed,
+      published,
+      cancelled,
+      activeTotal: queued + publishing + held + failed,
+      nonCancelledTotal: queued + publishing + held + failed + published,
+    },
+  });
 });
 
 router.post('/publish-queue', requireRole('OWNER', 'ADMIN', 'OPERATOR', 'APPROVER'), async (req, res) => {
@@ -470,8 +489,11 @@ router.post('/proactive/proposals/:proposalId/dismiss', requireRole('OWNER', 'AD
     data: { status: 'DISMISSED', decidedById: req.auth.userId, decidedAt: new Date() },
   });
   await prisma.proactiveSignal.update({ where: { id: existing.signalId }, data: { status: 'DISMISSED' } });
-  await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => {});
-  res.json({ proposal });
+  const digest = await generateDailyDigest({ tenantId: req.auth.tenantId, brandId: existing.brandId }).catch(() => null);
+  const pendingProposalsCount = await prisma.proactiveProposal.count({
+    where: { tenantId: req.auth.tenantId, brandId: existing.brandId, status: 'PROPOSED' },
+  });
+  res.json({ proposal, signalStatus: 'DISMISSED', pendingProposalsCount, digest });
 });
 
 export default router;

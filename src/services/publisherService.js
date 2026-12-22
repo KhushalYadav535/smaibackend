@@ -91,6 +91,15 @@ export async function enqueuePublishJob({
 
   const mediaUrls = (item.assets || []).map((a) => buildPublicAssetUrl(a)).filter(Boolean);
 
+  const resolvedPublishAt = publishAt
+    ? new Date(publishAt)
+    : item.scheduledFor
+    ? new Date(item.scheduledFor)
+    : new Date();
+  if (Number.isNaN(resolvedPublishAt.getTime())) {
+    throw new ValidationError('Invalid publishAt scheduled date.');
+  }
+
   const job = await prisma.publishJob.create({
     data: {
       tenantId,
@@ -109,7 +118,7 @@ export async function enqueuePublishJob({
         platformVariants: targetVer.platformVariants || [],
       },
       mediaUrls,
-      publishAt: publishAt ? new Date(publishAt) : new Date(),
+      publishAt: resolvedPublishAt,
       idempotencyKey: resolvedIdemKey,
       status: 'QUEUED',
       createdById: userId,
@@ -432,12 +441,23 @@ export async function processPublishQueue({ tenantId = null, brandId = null, lim
     }),
   ]);
   const countByStatus = Object.fromEntries(groupedCounts.map((g) => [g.status, g._count._all]));
+  const totalQueued = countByStatus.QUEUED || 0;
+  const totalPublishing = countByStatus.PUBLISHING || 0;
+  const totalHeld = countByStatus.HELD || 0;
+  const totalFailed = countByStatus.FAILED || 0;
+  const totalPublished = countByStatus.PUBLISHED || 0;
+  const totalCancelled = countByStatus.CANCELLED || 0;
   return {
     ...summary,
     dueRemaining,
-    totalQueued: countByStatus.QUEUED || 0,
-    totalHeld: countByStatus.HELD || 0,
-    totalFailed: countByStatus.FAILED || 0,
-    totalPublished: countByStatus.PUBLISHED || 0,
+    totalQueued,
+    totalPublishing,
+    totalHeld,
+    totalFailed,
+    totalPublished,
+    totalCancelled,
+    // Z169: Authoritative non-cancelled active count
+    activeTotal: totalQueued + totalPublishing + totalHeld + totalFailed,
+    nonCancelledTotal: totalQueued + totalPublishing + totalHeld + totalFailed + totalPublished,
   };
 }

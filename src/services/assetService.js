@@ -6,6 +6,13 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { env } from '../config/env.js';
 import { generateStructured } from './llmGateway.js';
+import { getBrandContextPackage } from './brainService.js';
+import {
+  detectCategoryDrift,
+  extractBrainProhibitedContentFlags,
+  sanitizeProhibitedClaims,
+  UNVERIFIED_MONEY_ENV_CLAIM_RE,
+} from './qualityGateService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { recordAudit } from './auditService.js';
 import { sha256Buffer, signAssetUrl, validateFileSignature } from '../utils/crypto.js';
@@ -604,32 +611,66 @@ export async function generateBrandVisualCardAsset({
     }
   }
 
-  const [brand, skill] = await Promise.all([
-    prisma.brand.findFirst({ where: { id: brandId, tenantId } }),
+  const [brandCtx, skill] = await Promise.all([
+    getBrandContextPackage({ tenantId, businessId, brandId }),
     resolveActiveSkillInstructions({ code: 'creative_concept_generation', tenantId, businessId, brandId }),
   ]);
+  const brand = brandCtx?.brand;
   if (!brand) throw new NotFoundError('Brand not found.');
+  const confirmedFacts = Array.isArray(brandCtx?.confirmedFacts) ? brandCtx.confirmedFacts : [];
+  const imgBrainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
+  const claimFacts = confirmedFacts.filter(
+    (f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`)
+  );
+  const confirmedCorpus = [
+    brand.name || '',
+    brand.description || '',
+    brand.positioning || '',
+    ...(Array.isArray(brand.approvedClaims) ? brand.approvedClaims : []),
+    ...(Array.isArray(brand.offersPricing) ? brand.offersPricing : []),
+    ...(Array.isArray(brand.keyMessages) ? brand.keyMessages : []),
+    ...claimFacts.map((f) => `${f.title || ''} ${f.value || ''}`),
+  ]
+    .join(' ')
+    .toLowerCase();
 
   const resolvedContextSubtext = String(subtext || brand.positioning || brand.description || '').trim();
+  const imgGuidelinesNote = imgBrainFlags.rawGuidelines.length
+    ? `\nPROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${imgBrainFlags.rawGuidelines.join(' | ')}`
+    : '';
+  const imgProhibitLine = [
+    imgBrainFlags.prohibitTestimonials ? 'Do NOT depict or mention testimonials, UGC, star ratings, or customer quote badges.' : '',
+    imgBrainFlags.prohibitLeaderExclusiveClaims ? 'Do NOT depict or mention #1, market-leader, exclusive, exclusivity, or unique badges.' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   const conceptRes = await generateStructured({
     capability: 'content',
     systemPrompt: `You are the Creative Agent for "${brand.name}".
-${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
+${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}${imgGuidelinesNote}
 Generate concrete visual direction, an image-generation prompt, complete SVG card headline/subtext, CTA text, and accessible alt text.
-STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concise complete sentences up to 150 chars) using ONLY complete words that NEVER truncate mid-word or end with "..." / "…". Return JSON only.`,
+STRICT GROUNDING RULES:
+- Ground imagePrompt, visualDirection, cardHeadline, cardSubtext, and altText STRICTLY in "${brand.name}"'s confirmedFacts, description, positioning, and topicHeadline.
+- NEVER invent unrelated product categories (e.g., skincare/serum/cosmetics, bottles, coffee, supplements, apparel, software dashboards) not present in Brand Brain.
+- NEVER assert or depict unverified sustainability/environmental badges (eco-friendly, plastic-free, carbon-neutral, recyclable) or personal-care claims (dermatologist-tested, hypoallergenic, gentle on skin) unless explicitly confirmed in Brand Brain facts.
+${imgProhibitLine ? `- ${imgProhibitLine}\n` : ''}- Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concise complete sentences up to 150 chars) using ONLY complete words that NEVER truncate mid-word or end with "..." / "…". Return JSON only.`,
     userPrompt: JSON.stringify({
       brandName: brand.name,
+      description: brand.description || '',
+      positioning: brand.positioning || '',
       toneOfVoice: brand.toneOfVoice,
       visualGuidelines: brand.visualGuidelines,
+      approvedClaims: brand.approvedClaims || [],
+      confirmedFacts: claimFacts.slice(0, 12).map((f) => `${f.title}: ${f.value}`),
       topicHeadline: headline,
       contextSubtext: resolvedContextSubtext,
     }),
     schema: CreativeConceptSchema,
-    temperature: 0.45,
+    temperature: 0.35,
     offlineFallback: () => ({
-      visualDirection: `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent and crisp slate typography.`,
-      imagePrompt: `Minimalist sunlit product & editorial brand visual for ${brand.name} highlighting "${String(headline).slice(0, 60)}"`,
+      visualDirection: `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent and crisp slate typography grounded in ${brand.name}.`,
+      imagePrompt: `Minimalist studio editorial visual strictly representing ${brand.name}${brand.description ? ` (${String(brand.description).slice(0, 90)})` : ''} highlighting "${String(headline).slice(0, 60)}"`,
       cardHeadline: sanitizeCardHeadline(headline, headline, brand.name),
       cardSubtext: sanitizeCardSubtext('', resolvedContextSubtext),
       ctaText: 'Learn More',
@@ -638,8 +679,49 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
   });
 
   const c = conceptRes.data;
-  const resolvedHeadline = sanitizeCardHeadline(c.cardHeadline, normalizedHeadline, brand.name);
-  const resolvedSubtext = sanitizeCardSubtext(c.cardSubtext, resolvedContextSubtext);
+  const fallbackImgPrompt = `Minimalist editorial studio visual strictly for ${brand.name} highlighting "${String(headline).slice(0, 60)}".`;
+  const groundedImagePrompt = sanitizeProhibitedClaims(c.imagePrompt, imgBrainFlags, fallbackImgPrompt, {
+    stripDirectMentions: true,
+  });
+  const groundedVisualDirection = sanitizeProhibitedClaims(
+    c.visualDirection,
+    imgBrainFlags,
+    `Light editorial card using ${brand.visualGuidelines?.primaryColor || '#4F46E5'} accent.`,
+    { stripDirectMentions: true }
+  );
+  const resolvedHeadline = sanitizeProhibitedClaims(
+    sanitizeCardHeadline(c.cardHeadline, normalizedHeadline, brand.name),
+    imgBrainFlags,
+    sanitizeCardHeadline(normalizedHeadline, brand.name, brand.name),
+    { stripDirectMentions: true }
+  );
+  const resolvedSubtext = sanitizeProhibitedClaims(
+    sanitizeCardSubtext(c.cardSubtext, resolvedContextSubtext),
+    imgBrainFlags,
+    '',
+    { stripDirectMentions: true }
+  );
+  const groundedAltText = sanitizeProhibitedClaims(
+    c.altText,
+    imgBrainFlags,
+    `${brand.name} concept graphic: ${String(headline).slice(0, 60)}`,
+    { stripDirectMentions: true }
+  );
+  const conceptScanText = `${groundedImagePrompt}\n${groundedVisualDirection}\n${resolvedHeadline}\n${resolvedSubtext}\n${groundedAltText}`;
+  const qaWarnings = [];
+  const driftHits = detectCategoryDrift(conceptScanText, confirmedCorpus);
+  if (driftHits.length > 0) {
+    qaWarnings.push(
+      `Possible category drift in AI visual concept (${driftHits.map((d) => `"${d}"`).join(', ')}) — not found in confirmed Brand Brain facts.`
+    );
+  }
+  const conceptMoneyEnv = conceptScanText.match(UNVERIFIED_MONEY_ENV_CLAIM_RE);
+  if (conceptMoneyEnv && !confirmedCorpus.includes(conceptMoneyEnv[0].toLowerCase())) {
+    qaWarnings.push(
+      `Unverified financial/environmental (sustainability/personal-care) wording ("${conceptMoneyEnv[0]}") in AI visual concept — not present in confirmed Brand Brain facts.`
+    );
+  }
+  const groundingStatus = qaWarnings.length > 0 ? 'WARNING' : 'GROUNDED';
   const rawAccent = String(brand.visualGuidelines?.primaryColor || '#4F46E5').trim();
   const accent = /^#[0-9a-fA-F]{3,8}$/.test(rawAccent) ? rawAccent : '#4F46E5';
 
@@ -709,7 +791,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
               messages: [
                 {
                   role: 'user',
-                  content: `Create a clean, high-craft square social media visual for "${brand.name}" (primary accent color ${accent}). Art direction: ${c.imagePrompt}. Clean studio lighting, modern minimal editorial composition. CRITICAL: ZERO text, NO words, NO letters, NO numbers, NO typography, NO watermarks, NO logos inside the image.`,
+                  content: `Create a clean, high-craft square social media visual for "${brand.name}" (primary accent color ${accent}). Art direction: ${groundedImagePrompt}. Clean studio lighting, modern minimal editorial composition. CRITICAL: ZERO text, NO words, NO letters, NO numbers, NO typography, NO watermarks, NO logos inside the image. Stay strictly faithful to ${brand.name}'s confirmed product/service category.`,
                 },
               ],
             }),
@@ -750,7 +832,7 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
             },
             body: JSON.stringify({
               model: modelId,
-              prompt: c.imagePrompt,
+              prompt: groundedImagePrompt,
               size: '1024x1024',
               response_format: 'b64_json',
             }),
@@ -835,13 +917,15 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
           provider: rasterProvider,
           renderMode: 'REAL_IMAGE_MODEL',
           isTemplatePreview: false,
-          visualDirection: c.visualDirection,
-          imagePrompt: c.imagePrompt,
-          altText: c.altText,
-          captionSuggestion: resolvedSubtext || c.visualDirection,
+          visualDirection: groundedVisualDirection,
+          imagePrompt: groundedImagePrompt,
+          altText: groundedAltText,
+          captionSuggestion: resolvedSubtext || groundedVisualDirection,
           rawHeadline: normalizedHeadline,
           headline: resolvedHeadline,
           subtext: resolvedSubtext,
+          groundingStatus,
+          qaWarnings,
           confirmed: false,
         },
         uploadedById: userId,
@@ -921,10 +1005,10 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
     isTemplatePreview: true,
     degradedReason: imageGenDegradedReason,
     promptVersion: skill ? `v${skill.version}` : '1.0',
-    visualDirection: c.visualDirection,
-    imagePrompt: c.imagePrompt,
-    altText: c.altText,
-    captionSuggestion: resolvedSubtext || c.visualDirection,
+    visualDirection: groundedVisualDirection,
+    imagePrompt: groundedImagePrompt,
+    altText: groundedAltText,
+    captionSuggestion: resolvedSubtext || groundedVisualDirection,
     rawHeadline: normalizedHeadline,
     headline: safeHeadline,
     subtext: safeSubtext,
@@ -932,6 +1016,8 @@ STRICT RULE: Write "cardHeadline" (up to 90 chars) and "cardSubtext" (1-2 concis
     accentColor: accent,
     ctaText: safeCta,
     svgContent,
+    groundingStatus,
+    qaWarnings,
     confirmed: false,
   };
 

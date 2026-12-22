@@ -10034,3 +10034,254 @@ test('56. Run 37 QA fixes (TEST38): Z163/Z159 strip exclusivity/testimonials wor
   const idx = createdTenantIds.indexOf(tenantId);
   if (idx !== -1) createdTenantIds.splice(idx, 1);
 });
+
+test('57. Run 38 QA fixes (TEST39): Z165 queue job honors content scheduledFor date, Z167 strategy manual-edit save QA-blocks prohibited/gibberish copy synchronously without mutating version, Z166/Z164 AI creative concept grounds in Brain facts & flags category drift warning, Z168 export signedUrl is absolute URL, Z169 queue counts exclude CANCELLED, Z170 proactive dismiss returns authoritative pendingProposalsCount & digest', async () => {
+  const { detectCategoryDrift, isGroundingWarning } = await import('../src/services/qualityGateService.js');
+  const { generateBrandVisualCardAsset } = await import('../src/services/assetService.js');
+  const uniq = `r38_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST39 Tenant ${uniq}`,
+      name: 'Run38 Owner',
+      email: `r38_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run38 Biz ${uniq}`,
+      brandName: `Run38Ledger${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Seed strict Brand Brain facts for a B2B accounting brand (NOT skincare/bottles)
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Cloud bookkeeping tools for small accounting teams.',
+      positioning: 'Clear monthly reconciliation workflows for finance operators.',
+    },
+  });
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'z167_rules',
+      title: 'Strict Copy Guidelines',
+      value: 'Never use testimonials, UGC, market leader, leader, exclusive, exclusivity, or unique claims.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 1,
+    },
+  });
+
+  // Z165: Content scheduledFor date is honoured in POST /publish-queue even when publishAt is omitted
+  const futureIso = '2027-01-15T00:00:00.000Z';
+  const postRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Monthly Close Checklist',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+      coreCopy: 'Simple monthly reconciliation steps for busy accounting teams.',
+      cta: 'Read the checklist',
+      scheduledFor: '2027-01-15',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Simple monthly reconciliation steps for busy accounting teams.', cta: 'Read the checklist', hashtags: ['#Accounting'], formatTip: '' },
+        { platform: 'INSTAGRAM', copy: 'Quick reconciliation checklist for small finance teams.', cta: 'Read the checklist', hashtags: ['#Accounting'], formatTip: '' },
+      ],
+      submitForApproval: false,
+    },
+  });
+  assert.equal(postRes.status, 201);
+  const contentId = postRes.data.contentItem.id;
+  await prisma.contentVersion.updateMany({ where: { contentItemId: contentId }, data: { status: 'APPROVED' } });
+  await prisma.contentItem.update({ where: { id: contentId }, data: { status: 'APPROVED' } });
+
+  const qLi = await api('/publish-queue', {
+    method: 'POST',
+    token,
+    body: { contentItemId: contentId, contentVersion: 1, platform: 'LINKEDIN' },
+  });
+  assert.equal(qLi.status, 201);
+  assert.equal(
+    new Date(qLi.data.job.publishAt).toISOString().slice(0, 10),
+    '2027-01-15',
+    'Z165: publishAt must inherit content scheduledFor date (2027-01-15)'
+  );
+
+  // Z169: Create and cancel second job -> queue GET counts & process-now totals exclude CANCELLED
+  const qIg = await api('/publish-queue', {
+    method: 'POST',
+    token,
+    body: { contentItemId: contentId, contentVersion: 1, platform: 'INSTAGRAM' },
+  });
+  assert.equal(qIg.status, 201);
+  const cancelRes = await api(`/publish-queue/${qIg.data.job.id}/cancel`, { method: 'POST', token });
+  assert.equal(cancelRes.status, 200);
+  const qList = await api(`/brands/${brandId}/publish-queue`, { token });
+  assert.equal(qList.status, 200);
+  assert.equal(qList.data.counts.cancelled, 1);
+  assert.equal(qList.data.counts.queued, 1);
+  assert.equal(qList.data.counts.nonCancelledTotal, 1, 'Z169: nonCancelledTotal must exclude CANCELLED');
+  const procRes = await api('/publish-queue/process-now', { method: 'POST', token, body: { brandId } });
+  assert.equal(procRes.status, 200);
+  assert.equal(procRes.data.summary.checked, 0, 'Z165: Future-dated job (2027-01-15) must not run as due today');
+  assert.equal(procRes.data.summary.totalCancelled, 1);
+  assert.equal(procRes.data.summary.activeTotal, 1, 'Z169: activeTotal must exclude CANCELLED');
+  assert.equal(procRes.data.summary.nonCancelledTotal, 1, 'Z169: process-now nonCancelledTotal must exclude CANCELLED');
+
+  // Z167: Strategy manual-edit save synchronously blocks prohibited claims & gibberish without mutating DB
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Q1 Bookkeeping Strategy',
+    userId,
+    versionPayload: {
+      executiveSummary: 'Grounded monthly close plan for small accounting teams.',
+      positioning: 'Clear reconciliation workflows for finance operators.',
+      valueProposition: 'Steady close processes built for small teams.',
+      objectives: ['Publish consistent monthly close guides across LinkedIn.'],
+    },
+    submitForApproval: false,
+  });
+  const badStratPatch = await api(`/strategies/${strat.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      positioning: 'We are the exclusive market leader with unique guaranteed cure results.',
+      expectedVersion: 1,
+    },
+  });
+  assert.equal(badStratPatch.status, 400, `Z167: Expected 400 blocking prohibited strategy manual edit, got ${badStratPatch.status}`);
+  assert.match(String(badStratPatch.data?.error?.message || badStratPatch.data?.message || ''), /Quality Gate/i);
+
+  const junkStratPatch = await api(`/strategies/${strat.id}`, {
+    method: 'PATCH',
+    token,
+    body: {
+      positioning: 'asdf qwer zxcv hjkl',
+      expectedVersion: 1,
+    },
+  });
+  assert.equal(junkStratPatch.status, 400, `Z167: Expected 400 blocking gibberish strategy manual edit, got ${junkStratPatch.status}`);
+  const stratAfter = await prisma.marketingStrategy.findUnique({
+    where: { id: strat.id },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  assert.equal(stratAfter.currentVersion, 1);
+  assert.equal(stratAfter.versions[0].positioning, 'Clear reconciliation workflows for finance operators.');
+
+  // Z166 / Z164: Category drift helper flags unrelated product verticals & creative concept grounds in Brain facts
+  const drift = detectCategoryDrift(
+    'Minimalist studio shot of a glowing skincare serum bottle',
+    'cloud bookkeeping tools for small accounting teams'
+  );
+  assert.ok(drift.includes('skincare') && drift.includes('serum'), `Z166: Expected skincare/serum drift, got ${JSON.stringify(drift)}`);
+  assert.equal(isGroundingWarning('Possible category drift detected ("skincare") — verify alignment.'), true);
+
+  const origOffline = process.env.LLM_OFFLINE_MODE;
+  process.env.LLM_OFFLINE_MODE = 'true';
+  let concept;
+  try {
+    concept = await generateBrandVisualCardAsset({
+      tenantId,
+      businessId,
+      brandId,
+      contentItemId: contentId,
+      headline: 'Monthly Close Checklist',
+      subtext: 'Clear reconciliation workflows for finance operators.',
+      userId,
+    });
+  } finally {
+    if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
+    else process.env.LLM_OFFLINE_MODE = origOffline;
+  }
+  assert.ok(concept?.id);
+  assert.equal(concept.aiMetadata?.groundingStatus, 'GROUNDED');
+  assert.ok(
+    /bookkeeping|accounting|reconciliation/i.test(concept.aiMetadata?.imagePrompt || ''),
+    `Z166: Offline fallback imagePrompt must reflect Brand Brain description, got: ${concept.aiMetadata?.imagePrompt}`
+  );
+
+  // Z168: Export JSON signedUrl is ALWAYS an absolute http(s) URL (never relative /api/v1/assets/...)
+  const expRes = await api(`/content/${contentId}/export?version=1`, { token });
+  assert.equal(expRes.status, 200);
+  assert.ok(expRes.data.exportPackage.assets.length >= 1, 'Z168: Expected attached concept asset in export');
+  for (const a of expRes.data.exportPackage.assets) {
+    assert.match(String(a.signedUrl || ''), /^https?:\/\//i, `Z168: Export signedUrl must be absolute URL, got: ${a.signedUrl}`);
+  }
+
+  // Z170: Proactive dismiss returns authoritative proposal, signalStatus, pendingProposalsCount, and updated digest
+  const sig = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalType: 'CONTENT_GAP',
+      severity: 'INFO',
+      title: 'Z170 Signal',
+      summary: 'Test gap signal',
+      dedupeKey: `z170_sig_${uniq}`,
+      status: 'PROPOSED',
+    },
+  });
+  const prop1 = await prisma.proactiveProposal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalId: sig.id,
+      actionType: 'DRAFT_POST',
+      triggerSummary: 'Z170 Proposal 1',
+      suggestedAction: 'Draft a grounded monthly close checklist post.',
+      rationale: 'Test rationale',
+      expectedImpact: 'Maintain consistent weekly education cadence.',
+      confidence: 0.9,
+      status: 'PROPOSED',
+    },
+  });
+  const sig2 = await prisma.proactiveSignal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalType: 'CONTENT_GAP',
+      severity: 'INFO',
+      title: 'Z170 Signal 2',
+      summary: 'Test gap signal 2',
+      dedupeKey: `z170_sig2_${uniq}`,
+      status: 'PROPOSED',
+    },
+  });
+  await prisma.proactiveProposal.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      signalId: sig2.id,
+      actionType: 'DRAFT_POST',
+      triggerSummary: 'Z170 Proposal 2',
+      suggestedAction: 'Draft a grounded reconciliation tip post.',
+      rationale: 'Test rationale 2',
+      expectedImpact: 'Support accounting team engagement.',
+      confidence: 0.9,
+      status: 'PROPOSED',
+    },
+  });
+  const disRes = await api(`/proactive/proposals/${prop1.id}/dismiss`, { method: 'POST', token });
+  assert.equal(disRes.status, 200);
+  assert.equal(disRes.data.proposal.status, 'DISMISSED');
+  assert.equal(disRes.data.signalStatus, 'DISMISSED');
+  assert.equal(disRes.data.pendingProposalsCount, 1, 'Z170: Dismiss must return exact remaining pending count (1)');
+  assert.equal(disRes.data.digest?.stats?.pendingProposals, 1, 'Z170: Returned digest stats must immediately match remaining pending count (1)');
+});

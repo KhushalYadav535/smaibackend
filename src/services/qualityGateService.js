@@ -98,8 +98,59 @@ export function checkProhibitedObjectiveClaims(text) {
   return m ? m[0] : null;
 }
 
+// Z166 / Z164: Detect ungrounded product-category drift (e.g., depicting skincare/cosmetics/bottles/supplements absent from Brand Brain).
+const CATEGORY_DRIFT_TERMS = [
+  'skincare',
+  'serum',
+  'lotion',
+  'moisturizer',
+  'cleanser',
+  'cosmetics',
+  'makeup',
+  'lipstick',
+  'shampoo',
+  'conditioner',
+  'haircare',
+  'perfume',
+  'fragrance',
+  'personal-care',
+  'personal care',
+  'reusable bottle',
+  'water bottle',
+  'tumbler',
+  'thermos',
+  'coffee beans',
+  'espresso',
+  'protein powder',
+  'supplement',
+  'vitamins',
+  'sneakers',
+  'hoodie',
+  'sofa',
+  'mattress',
+  'dashboard software',
+];
+
+export function detectCategoryDrift(text, confirmedCorpus = '') {
+  const hay = String(text || '').toLowerCase();
+  const corpus = String(confirmedCorpus || '').toLowerCase();
+  if (!hay.trim() || !corpus.trim()) return [];
+  const drifted = [];
+  for (const term of CATEGORY_DRIFT_TERMS) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\\-/g, '[- ]');
+    const re = new RegExp(`\\b${escaped}s?\\b`, 'i');
+    if (re.test(hay)) {
+      const stem = term.replace(/s$/, '');
+      if (!corpus.includes(term) && !corpus.includes(stem) && !re.test(corpus)) {
+        drifted.push(term);
+      }
+    }
+  }
+  return Array.from(new Set(drifted));
+}
+
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic|category\s+drift)/i.test(
     String(warningText || '')
   );
 }
@@ -587,6 +638,14 @@ export async function evaluateQualityGate({
   if (moneyEnvMatch && !confirmedCorpus.includes(moneyEnvMatch[0].toLowerCase())) {
     warnings.push(
       `Unverified financial/environmental (sustainability/personal-care) claim ("${moneyEnvMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or soften.`
+    );
+  }
+
+  // Z166: Detect cross-category drift in deliverables (e.g., skincare/cosmetics/coffee/bottles absent from Brand Brain)
+  const driftHits = detectCategoryDrift(claimScanText, confirmedCorpus);
+  if (driftHits.length > 0) {
+    warnings.push(
+      `Possible category drift detected (${driftHits.map((d) => `"${d}"`).join(', ')}) — verify alignment with confirmed Brand Brain facts.`
     );
   }
 

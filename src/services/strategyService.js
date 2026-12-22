@@ -3,7 +3,7 @@ import { createApprovalRequest } from './approvalService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
 import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
-import { ConflictError, NotFoundError } from '../utils/errors.js';
+import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export async function createStrategyRecord({
   tenantId,
@@ -229,7 +229,25 @@ export async function updateStrategyRecord({
       payload: { title: title ?? strategy.title, ...mergedData },
     });
   } catch {
-    editQa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED' };
+    editQa = { passed: false, qualityGateStatus: 'VERIFICATION_FAILED', criticalIssues: ['QA checks could not be completed.'] };
+  }
+
+  // Z167 (P1): Strategy manual-edit save must QA-block prohibited claims, junk/gibberish, guarantees, or third-party leakage
+  // synchronously (matching Z157 content edit protection) — never persist failing edits or propagate NEEDS_REVIEW from blocked saves.
+  if (!editQa.passed) {
+    const issues = Array.isArray(editQa.criticalIssues) ? editQa.criticalIssues : [];
+    const shouldBlock =
+      editQa.qualityGateStatus === 'VERIFICATION_FAILED' ||
+      issues.some((iss) =>
+        /prohibits|unsupported or prohibited|testimonial|ugc|social proof|leader|exclusive|exclusivity|unique|superlative|third-party reference|unsafe instruction|internal markup|gibberish|keyboard-mash|repetitive filler|too short|missing/i.test(
+          String(iss || '')
+        )
+      );
+    if (shouldBlock) {
+      throw new ValidationError(
+        `Edit Strategy blocked by Quality Gate: ${issues.join(' | ') || 'QA checks could not be completed.'}`
+      );
+    }
   }
 
   const updated = await prisma.$transaction(async (tx) => {

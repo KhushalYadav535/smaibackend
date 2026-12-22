@@ -654,12 +654,29 @@ router.get('/content/:contentId/export', async (req, res) => {
       hashtags: targetVersion.hashtags,
       cta: targetVersion.cta,
       creativeBrief: targetVersion.creativeBrief,
-      assets: item.assets.map((a) => ({
-        id: a.id,
-        filename: a.originalFilename,
-        mimeType: a.mimeType,
-        signedUrl: serializeAsset(a).signedUrl,
-      })),
+      assets: item.assets.map((a) => {
+        const serialized = serializeAsset(a);
+        const reqHost = req.get('x-forwarded-host') || req.get('host') || '';
+        const reqProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+        let absoluteSignedUrl = serialized.publicUrl || serialized.signedUrl;
+        if (
+          absoluteSignedUrl &&
+          /^http:\/\/localhost/i.test(absoluteSignedUrl) &&
+          reqHost &&
+          !/^localhost/i.test(reqHost)
+        ) {
+          absoluteSignedUrl = `${reqProto}://${reqHost}${serialized.signedUrl}`;
+        }
+        if (absoluteSignedUrl && !/^https?:\/\//i.test(absoluteSignedUrl) && reqHost) {
+          absoluteSignedUrl = `${reqProto}://${reqHost}${absoluteSignedUrl.startsWith('/') ? '' : '/'}${absoluteSignedUrl}`;
+        }
+        return {
+          id: a.id,
+          filename: a.originalFilename,
+          mimeType: a.mimeType,
+          signedUrl: absoluteSignedUrl,
+        };
+      }),
     },
   });
 });
