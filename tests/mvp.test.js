@@ -10604,3 +10604,293 @@ test('60. Run 41 QA fixes (TEST42): Z180 strategy sustainability/citation ground
   assert.equal(eraseRes.data.erased, true);
   assert.equal(await prisma.brainFact.count({ where: { tenantId, brandId } }), 0, 'Z183: Facts must be deleted on hard-erase');
 });
+
+test('61. Run 42 QA fixes (TEST43): Z180 strategy filters irrelevant/unverified research citations & logs research_relevance_filter WARN, Z187 AI visual QA warnings hold L2 auto-approve, manual approve & export until acknowledged, Z185 research gaps use exact confirmed Brand Brain fact count (>4, excluding archived/third-party/unconfirmed agency)', async () => {
+  const { executePermittedResearch } = await import('../src/services/researchService.js');
+  const { extractAssetQaWarnings, isGroundingWarning } = await import('../src/services/qualityGateService.js');
+  const uniq = `r42_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST43 Tenant ${uniq}`,
+      name: 'Run42 Owner',
+      email: `r42_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run42 Biz ${uniq}`,
+      brandName: `Run42Ops${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Update brand description so topical tokens are clear ("scheduling", "logistics", "dispatch")
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: {
+      description: 'Field scheduling and dispatch logistics software for small service teams.',
+      positioning: 'Simple dispatch coordination for local operators.',
+      preferredChannels: ['LINKEDIN'],
+      autonomyLevel: 'L2_AUTO_APPROVE',
+      autonomyOverride: true,
+    },
+  });
+
+  // Z185: Seed 6 eligible confirmed facts (> take: 4 cap!) + 3 ineligible facts (archived, THIRD_PARTY_REFERENCE, unconfirmed AGENCY_GENERATED)
+  for (let i = 1; i <= 6; i += 1) {
+    await prisma.brainFact.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        scopeType: 'BRAND',
+        category: 'PROFILE',
+        key: `z185_ok_${i}`,
+        title: `Verified Dispatch Fact ${i}`,
+        value: `Field scheduling metric detail ${i} for logistics operators.`,
+        origin: 'CLIENT_SUPPLIED',
+        provenance: 'USER_CONFIRMED',
+        isArchived: false,
+        confidence: 0.95,
+      },
+    });
+  }
+  await prisma.brainFact.createMany({
+    data: [
+      {
+        tenantId,
+        businessId,
+        brandId,
+        scopeType: 'BRAND',
+        category: 'PROFILE',
+        key: 'z185_archived',
+        title: 'Archived Fact',
+        value: 'Should never be counted.',
+        origin: 'CLIENT_SUPPLIED',
+        provenance: 'USER_CONFIRMED',
+        isArchived: true,
+        confidence: 0.9,
+      },
+      {
+        tenantId,
+        businessId,
+        brandId,
+        scopeType: 'BRAND',
+        category: 'PROFILE',
+        key: 'z185_third_party',
+        title: 'Third-Party Competitor Fact',
+        value: 'Competitor reference only.',
+        origin: 'THIRD_PARTY_REFERENCE',
+        provenance: 'SOURCE_VERIFIED',
+        isArchived: false,
+        confidence: 0.85,
+      },
+      {
+        tenantId,
+        businessId,
+        brandId,
+        scopeType: 'BRAND',
+        category: 'PROFILE',
+        key: 'z185_agency_unconfirmed',
+        title: 'Unconfirmed Agency Note',
+        value: 'Generated note not user confirmed.',
+        origin: 'AGENCY_GENERATED',
+        provenance: 'SOURCE_VERIFIED',
+        isArchived: false,
+        confidence: 0.75,
+      },
+    ],
+  });
+
+  const origOffline = process.env.LLM_OFFLINE_MODE;
+  process.env.LLM_OFFLINE_MODE = 'true';
+  try {
+    // Z185 verification: exact count must be 6 (not capped at 4, not inflated to 9)
+    const rRes = await executePermittedResearch({
+      tenantId,
+      businessId,
+      brandId,
+      category: 'MARKET_INDUSTRY',
+      question: 'Internal logistics synthesis check',
+      userId,
+    });
+    assert.ok(
+      rRes.job.gaps.some((g) => /6 confirmed Brand Brain fact/i.test(g)),
+      `Z185: Gap must report exact 6 confirmed Brand Brain facts, got: ${JSON.stringify(rRes.job.gaps)}`
+    );
+
+    // Z180 verification: strategist task excludes unverified & irrelevant external citations and logs research_relevance_filter WARN
+    const wf = await prisma.workflow.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        title: `Z180 Strategy WF ${uniq}`,
+        objective: 'Grow inbound demos for dispatch logistics software',
+        intent: 'STRATEGY_CREATION',
+        status: 'RUNNING',
+        createdById: userId,
+      },
+    });
+    const task = await prisma.workflowTask.create({
+      data: {
+        tenantId,
+        workflowId: wf.id,
+        stepOrder: 2,
+        weight: 50,
+        assignedCapability: 'marketing_strategist',
+        objective: 'Grow inbound demos for dispatch logistics software',
+        expectedOutputSchema: 'MARKETING_STRATEGY',
+        contextPackage: {},
+        status: 'RUNNING',
+      },
+    });
+    const envOut = await executeSpecialistTask({
+      task,
+      workflow: wf,
+      upstreamOutputs: [
+        {
+          deliverable_type: 'RESEARCH_REPORT',
+          deliverable: {
+            findings: [
+              {
+                claim: 'Dispatch scheduling improves field crew utilization.',
+                summary: 'Logistics operators cut idle travel time with better scheduling.',
+                sourceUrl: 'https://verified-logistics-z180.example/report',
+                sourceTitle: 'Logistics Benchmarks',
+                isVerified: true,
+                confidence: 'HIGH',
+                limitations: [],
+              },
+              {
+                claim: 'Organic lawn mulch boosts spring gardens.',
+                summary: 'Home gardening tips for backyard tomato beds.',
+                sourceUrl: 'https://irrelevant-gardening-z180.example/mulch',
+                sourceTitle: 'Backyard Gardening Weekly',
+                isVerified: true,
+                confidence: 'MEDIUM',
+                limitations: ['Low topical overlap with the exact query terms; verify relevance before citing.'],
+              },
+              {
+                claim: 'Unverified external forecast claims skincare boom.',
+                summary: 'Unverified cosmetic industry note.',
+                sourceUrl: 'https://unverified-skincare-z180.example/news',
+                sourceTitle: 'Unverified Blog',
+                isVerified: false,
+                confidence: 'LOW',
+                limitations: [],
+              },
+            ],
+          },
+        },
+      ],
+    });
+    assert.equal(envOut.status, 'SUCCEEDED');
+    assert.ok(
+      envOut.evidence_refs.some((ref) => ref.includes('verified-logistics-z180.example')),
+      `Z180: Relevant verified citation should be retained, got: ${JSON.stringify(envOut.evidence_refs)}`
+    );
+    assert.ok(
+      !envOut.evidence_refs.some((ref) => /irrelevant-gardening-z180|unverified-skincare-z180/i.test(ref)),
+      `Z180: Irrelevant/unverified citations must be excluded, got: ${JSON.stringify(envOut.evidence_refs)}`
+    );
+    assert.ok(
+      envOut.quality_checks.some((qc) => qc.check === 'research_relevance_filter' && qc.status === 'WARN' && /2 /.test(qc.detail)),
+      `Z180: Expected research_relevance_filter WARN noting 2 excluded citations, got: ${JSON.stringify(envOut.quality_checks)}`
+    );
+
+    // Z187 verification: AI visual QA warning holds L2 auto-approve, manual approve & export until explicitly acknowledged
+    assert.equal(isGroundingWarning('Visual asset QA warning (card.png): category drift'), true);
+    const createdPost = await api(`/brands/${brandId}/content`, {
+      method: 'POST',
+      token,
+      body: {
+        generateWithAi: false,
+        topic: 'Dispatch Checklist Post',
+        platforms: ['LINKEDIN'],
+        coreCopy: 'Use practical field scheduling checklists to coordinate dispatch teams faster.',
+        cta: 'Book a walkthrough',
+        platformVariants: [
+          {
+            platform: 'LINKEDIN',
+            copy: 'Use practical field scheduling checklists to coordinate dispatch teams faster.',
+            cta: 'Book a walkthrough',
+            hashtags: ['#Logistics'],
+            formatTip: '',
+          },
+        ],
+        submitForApproval: false,
+      },
+    });
+    assert.equal(createdPost.status, 201);
+    const contentId = createdPost.data.contentItem.id;
+    const flaggedAsset = await prisma.creativeAsset.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        contentItemId: contentId,
+        storageKey: `test/z187_${uniq}.png`,
+        originalFilename: `z187-flagged-${uniq}.png`,
+        mimeType: 'image/png',
+        sizeBytes: 128,
+        checksum: `chk_z187_${uniq}`,
+        source: 'AI_GENERATED',
+        aiMetadata: {
+          renderMode: 'REAL_IMAGE_MODEL',
+          groundingStatus: 'WARNING',
+          qaWarnings: ['Possible category drift detected ("skincare")'],
+        },
+        uploadedById: userId,
+      },
+    });
+    assert.equal(extractAssetQaWarnings([flaggedAsset]).length, 1);
+
+    // Submit at L2_AUTO_APPROVE -> must NOT auto-approve; QA status must be NEEDS_REVIEW
+    const submitRes = await api(`/content/${contentId}/submit`, { method: 'POST', token });
+    assert.equal(submitRes.status, 200);
+    assert.equal(submitRes.data.status, 'IN_REVIEW', 'Z187: Visual QA warning must hold L2 auto-approve');
+    assert.equal(submitRes.data.autonomy?.autoApproved, false);
+    assert.equal(submitRes.data.autonomy?.routedToHumanReview, true);
+    assert.equal(submitRes.data.qualityGate?.status, 'NEEDS_REVIEW');
+    assert.ok(
+      (submitRes.data.qualityGate?.warnings || []).some((w) => /Visual asset QA warning/i.test(w)),
+      `Z187: Expected Visual asset QA warning in submit response, got: ${JSON.stringify(submitRes.data.qualityGate?.warnings)}`
+    );
+    const approvalId = submitRes.data.approval.id;
+
+    // Human approve without acknowledgement -> HTTP 400 held
+    const blockedApprove = await api(`/approvals/${approvalId}/decision`, {
+      method: 'POST',
+      token,
+      body: { decision: 'APPROVED', comments: 'Looks fine' },
+    });
+    assert.equal(blockedApprove.status, 400, `Z187: Unacknowledged approve must be held, got ${blockedApprove.status}`);
+    assert.match(String(blockedApprove.data?.error?.message || ''), /visual QA warning/i);
+
+    // Human approve WITH explicit acknowledgement -> HTTP 200
+    const ackApprove = await api(`/approvals/${approvalId}/decision`, {
+      method: 'POST',
+      token,
+      body: { decision: 'APPROVED', acknowledgeVisualWarnings: true, comments: 'Approved after reviewing visual warning.' },
+    });
+    assert.equal(ackApprove.status, 200);
+
+    // Export WITHOUT acknowledgement -> HTTP 400 held
+    const blockedExport = await api(`/content/${contentId}/export`, { token });
+    assert.equal(blockedExport.status, 400, `Z187: Unacknowledged export must be held, got ${blockedExport.status}`);
+    assert.match(String(blockedExport.data?.error?.message || ''), /visual QA warning/i);
+
+    // Export WITH acknowledgeVisualWarnings=true -> HTTP 200
+    const ackExport = await api(`/content/${contentId}/export?acknowledgeVisualWarnings=true`, { token });
+    assert.equal(ackExport.status, 200);
+    assert.ok(ackExport.data.exportPackage);
+  } finally {
+    if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
+    else process.env.LLM_OFFLINE_MODE = origOffline;
+  }
+});

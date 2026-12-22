@@ -319,9 +319,60 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
   }
 
   if (task.assignedCapability === 'marketing_strategist') {
-    const researchSummary = upstreamOutputs
+    const rawResearchFindings = upstreamOutputs
       .filter((o) => o.deliverable_type === 'RESEARCH_REPORT')
       .flatMap((o) => o.deliverable?.findings || []);
+
+    // Z180: Exclude unverified external citations or low-overlap research findings so irrelevant citations never pollute strategy output or grounding corpus.
+    const stratStopwords = new Set([
+      'about', 'across', 'after', 'also', 'always', 'among', 'analysis', 'audience', 'based',
+      'best', 'brand', 'brands', 'build', 'business', 'campaign', 'campaigns', 'channel',
+      'channels', 'client', 'clients', 'company', 'content', 'core', 'create', 'data',
+      'digital', 'draft', 'drive', 'engagement', 'fact', 'facts', 'focus', 'from', 'general',
+      'goal', 'goals', 'growth', 'guideline', 'guidelines', 'help', 'industry', 'insights',
+      'into', 'launch', 'lead', 'leads', 'market', 'marketing', 'messaging', 'more', 'most',
+      'need', 'never', 'only', 'organic', 'other', 'overview', 'plan', 'planning', 'platform',
+      'platforms', 'positioning', 'post', 'posts', 'primary', 'product', 'products', 'qualified',
+      'report', 'research', 'results', 'review', 'search', 'segment', 'should', 'social',
+      'source', 'sources', 'strategy', 'strategic', 'support', 'target', 'that', 'their',
+      'them', 'then', 'there', 'these', 'this', 'through', 'time', 'using', 'value', 'verified',
+      'what', 'when', 'where', 'which', 'while', 'with', 'without', 'work', 'your',
+    ]);
+    const topicCorpusTokens = new Set(
+      [
+        brand.name || '',
+        brand.description || '',
+        brand.positioning || '',
+        brand.marketingGoal || '',
+        task.objective || '',
+        ...(Array.isArray(brand.targetAudience) ? brand.targetAudience : []),
+        ...confirmedFacts
+          .filter((f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`))
+          .map((f) => `${f?.title || ''} ${f?.value || ''}`),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((tok) => tok.length >= 4 && !stratStopwords.has(tok))
+    );
+    const researchSummary = [];
+    let excludedResearchCount = 0;
+    for (const r of rawResearchFindings) {
+      const url = String(r?.sourceUrl || '').trim();
+      const isExternal = /^https?:\/\//i.test(url);
+      const limText = Array.isArray(r?.limitations) ? r.limitations.join(' ') : String(r?.limitations || '');
+      const hasLowOverlapLimitation = /low\s+topical\s+overlap/i.test(limText);
+      const findingText = `${r?.claim || ''} ${r?.summary || ''} ${r?.sourceTitle || ''}`.toLowerCase();
+      const sharesTopicToken =
+        topicCorpusTokens.size === 0 ||
+        Array.from(topicCorpusTokens).some((tok) => findingText.includes(tok));
+      if (hasLowOverlapLimitation || (isExternal && r?.isVerified === false) || (isExternal && !sharesTopicToken)) {
+        excludedResearchCount += 1;
+        continue;
+      }
+      researchSummary.push(r);
+    }
 
     const activeSkill = await resolveActiveSkillInstructions({
       code: task.skillCode || 'positioning_and_messaging',
@@ -609,7 +660,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       ...(Array.isArray(brand.keyMessages) ? brand.keyMessages : []),
       ...stratClaimFacts.map((f) => `${f.title || ''} ${f.value || ''}`),
       ...(ctx.attachedDocuments || []).map((d) => `${d.title || ''} ${d.excerpt || ''}`),
-      ...researchSummary.map((r) => `${r.claim || ''} ${r.summary || ''} ${r.sourceUrl || ''}`),
+      ...researchSummary
+        .filter((r) => r?.isVerified === true)
+        .map((r) => `${r.claim || ''} ${r.summary || ''} ${r.sourceUrl || ''}`),
     ]
       .join(' ')
       .toLowerCase();
@@ -675,6 +728,15 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       { check: 'scope_isolation', status: 'PASS', detail: `Scoped strictly to ${brand.name}.` },
       { check: 'evidence_and_assumptions', status: 'PASS', detail: 'Rationale, assumptions, and risks documented.' },
       { check: 'human_approval_gate', status: 'PASS', detail: 'Submitted for human review before activation.' },
+      ...(excludedResearchCount > 0
+        ? [
+            {
+              check: 'research_relevance_filter',
+              status: 'WARN',
+              detail: `Excluded ${excludedResearchCount} low-relevance or unverified research citation(s) from strategy grounding.`,
+            },
+          ]
+        : []),
       ...(isOfflineOrDegraded
         ? [
             {

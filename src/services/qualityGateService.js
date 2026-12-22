@@ -150,9 +150,30 @@ export function detectCategoryDrift(text, confirmedCorpus = '') {
 }
 
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic|category\s+drift|citation\s+url|unverified\s+citation)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic|category\s+drift|citation\s+url|unverified\s+citation|visual\s+asset\s+qa|visual\s+grounding)/i.test(
     String(warningText || '')
   );
+}
+
+// Z187: Extract QA grounding warnings from attached creative assets (e.g., AI visual category drift or unverified cues).
+export function extractAssetQaWarnings(assets = []) {
+  const warnings = [];
+  for (const a of Array.isArray(assets) ? assets : []) {
+    const meta = a?.aiMetadata && typeof a.aiMetadata === 'object' ? a.aiMetadata : null;
+    if (!meta) continue;
+    const assetWarnings = Array.isArray(meta.qaWarnings)
+      ? meta.qaWarnings.map((w) => String(w || '').trim()).filter(Boolean)
+      : [];
+    if (meta.groundingStatus === 'WARNING' || assetWarnings.length > 0) {
+      const label = a.originalFilename || a.id || 'attached asset';
+      const reason =
+        assetWarnings.length > 0
+          ? assetWarnings.join(' ')
+          : 'Flagged by visual grounding QA check.';
+      warnings.push(`Visual asset QA warning (${label}): ${reason}`);
+    }
+  }
+  return warnings;
 }
 
 // Z180: Strip sentences containing ungrounded financial/sustainability/environmental/personal-care claims absent from confirmed Brain facts.

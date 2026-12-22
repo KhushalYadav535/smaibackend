@@ -1,6 +1,7 @@
 import { prisma } from '../config/db.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { enqueueNextStageInTransaction, kickDispatchedWorkflow } from './marketingDeliveryService.js';
+import { extractAssetQaWarnings } from './qualityGateService.js';
 import { ConflictError, ForbiddenError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export async function resolveApprovalNotifications({ tenantId, brandId = null, approvalIds = [], title = null }) {
@@ -145,6 +146,7 @@ export async function decideApproval({
   comments = '',
   activateStrategy = true,
   advanceChain = true,
+  acknowledgeVisualWarnings = false,
   correlationId = null,
 }) {
   if (!['OWNER', 'ADMIN', 'APPROVER'].includes(userRole)) {
@@ -315,9 +317,23 @@ export async function decideApproval({
     } else if (approval.objectType === 'CONTENT') {
       const content = await tx.contentItem.findFirst({
         where: { id: approval.objectId, tenantId },
+        include: { assets: true },
       });
       if (!content || content.currentVersion !== approval.objectVersion) {
         throw new ConflictError('Content version changed before approval could complete.');
+      }
+      // Z187: Hold approval when attached AI creative carries unresolved visual QA warnings unless explicitly acknowledged.
+      if (decision === 'APPROVED') {
+        const assetWarnings = extractAssetQaWarnings(content.assets || []);
+        const commentAcknowledged = /(?:acknowledge|override|reviewed\s+warning|approved\s+despite|accepted\s+warning)/i.test(
+          String(comments || '')
+        );
+        if (assetWarnings.length > 0 && !acknowledgeVisualWarnings && !commentAcknowledged) {
+          throw new ValidationError(
+            `Approval held due to AI visual QA warning(s): ${assetWarnings.join(' | ')}. Replace the flagged asset or acknowledge the warning explicitly before approving.`,
+            assetWarnings
+          );
+        }
       }
       const nextStatus =
         decision === 'APPROVED'

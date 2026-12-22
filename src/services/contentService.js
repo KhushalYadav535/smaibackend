@@ -11,6 +11,7 @@ import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
 import {
   enforceQualityGateBeforeApproval,
   evaluateQualityGate,
+  extractAssetQaWarnings,
   extractBrainProhibitedContentFlags,
   sanitizeProhibitedClaims,
   stripInternalMarkup,
@@ -1281,7 +1282,7 @@ export async function updateContentRecord({
 export async function submitContentForApproval({ tenantId, contentId, userId, correlationId }) {
   const item = await prisma.contentItem.findFirst({
     where: { id: contentId, tenantId },
-    include: { versions: { orderBy: { version: 'desc' }, take: 1 } },
+    include: { versions: { orderBy: { version: 'desc' }, take: 1 }, assets: true },
   });
   if (!item) throw new NotFoundError('Content item not found.');
   if (['APPROVED', 'READY'].includes(item.status)) {
@@ -1304,11 +1305,36 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     },
   });
 
+  // Z187: Merge AI visual QA warnings from attached creative assets and hold version as NEEDS_REVIEW.
+  const assetWarnings = extractAssetQaWarnings(item.assets || []);
+  const combinedWarnings = [...(qa.warnings || []), ...assetWarnings];
+  const resolvedQaStatus =
+    assetWarnings.length > 0 && qa.qualityGateStatus === 'PASSED'
+      ? 'NEEDS_REVIEW'
+      : qa.qualityGateStatus;
+  let qaCheckId = qa.check?.id || null;
+  if (assetWarnings.length > 0) {
+    const visualQaRecord = await prisma.qualityGateCheck.create({
+      data: {
+        tenantId,
+        brandId: item.brandId,
+        objectType: 'CONTENT',
+        objectId: String(item.id),
+        objectVersion: Number(item.currentVersion) || 1,
+        passed: true,
+        criticalIssues: [],
+        warnings: combinedWarnings,
+        verifierVersion: qa.check?.verifierVersion || 'qa_gate_v2.0',
+      },
+    });
+    qaCheckId = visualQaRecord.id;
+  }
+
   await prisma.$transaction([
     prisma.contentItem.update({ where: { id: item.id }, data: { status: 'IN_REVIEW' } }),
     prisma.contentVersion.updateMany({
       where: { contentItemId: item.id, version: item.currentVersion },
-      data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus },
+      data: { status: 'IN_REVIEW', qualityGateStatus: resolvedQaStatus },
     }),
   ]);
 
@@ -1320,7 +1346,9 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     objectId: item.id,
     objectVersion: item.currentVersion,
     title: `Content: ${item.topic}`,
-    summary: `Version ${item.currentVersion} for ${(item.platforms || []).join(', ')}`,
+    summary: `Version ${item.currentVersion} for ${(item.platforms || []).join(', ')}${
+      assetWarnings.length > 0 ? ' — Visual QA warning requires review' : ''
+    }`,
     workflowId: item.sourceWorkflowId,
     requestedById: userId,
     correlationId,
@@ -1347,9 +1375,9 @@ export async function submitContentForApproval({ tenantId, contentId, userId, co
     autonomy: autonomyResult,
     qualityGate: {
       passed: qa.passed,
-      status: qa.qualityGateStatus,
-      warnings: qa.warnings || [],
-      checkId: qa.check?.id || null,
+      status: resolvedQaStatus,
+      warnings: combinedWarnings,
+      checkId: qaCheckId,
     },
   };
 }

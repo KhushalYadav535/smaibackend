@@ -241,6 +241,7 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
           comments: input.comments || `Batch ${input.decision.toLowerCase()} decision.`,
           activateStrategy: input.activateStrategy ?? true,
           advanceChain: shouldAdvanceChain,
+          acknowledgeVisualWarnings: input.acknowledgeVisualWarnings ?? false,
           correlationId: req.correlationId,
         });
         results.push({
@@ -282,6 +283,7 @@ router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'AP
       comments: z.string().optional(),
       activateStrategy: z.boolean().optional(),
       advanceChain: z.boolean().optional(),
+      acknowledgeVisualWarnings: z.boolean().optional(),
     })
     .parse(req.body);
 
@@ -294,6 +296,7 @@ router.post('/approvals/:approvalId/decision', requireRole('OWNER', 'ADMIN', 'AP
     comments: input.comments || '',
     activateStrategy: input.activateStrategy ?? true,
     advanceChain: input.advanceChain ?? true,
+    acknowledgeVisualWarnings: input.acknowledgeVisualWarnings ?? false,
     correlationId: req.correlationId,
   });
 

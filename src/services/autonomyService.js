@@ -2,7 +2,7 @@ import { prisma } from '../config/db.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { resolveApprovalNotifications } from './approvalService.js';
 import { enqueuePublishJob } from './publisherService.js';
-import { evaluateQualityGate, isGroundingWarning } from './qualityGateService.js';
+import { evaluateQualityGate, extractAssetQaWarnings, isGroundingWarning } from './qualityGateService.js';
 
 const LADDER = ['L1_ASSIST', 'L2_AUTO_APPROVE', 'L3_AUTO_PUBLISH', 'L4_FULL_LOOP'];
 const PROMOTION_COOLDOWN_MS = 24 * 60 * 60 * 1000; // Z80: 24h cooldown after any manual or automated level change
@@ -411,7 +411,7 @@ export async function maybeAutoApproveContentAtAutonomy({
     prisma.brand.findUnique({ where: { id: brandId } }),
     prisma.contentItem.findUnique({
       where: { id: contentItemId },
-      include: { versions: { where: { version: contentVersion }, take: 1 } },
+      include: { versions: { where: { version: contentVersion }, take: 1 }, assets: true },
     }),
   ]);
   if (!tenant || !brand || !item || tenant.killSwitchActive || brand.killSwitchActive) {
@@ -435,15 +435,16 @@ export async function maybeAutoApproveContentAtAutonomy({
   if (!qa.passed) {
     return { autoApproved: false, routedToHumanReview: true, reason: 'QA gate blocked auto-approval.' };
   }
-  // Z96: Never L2/L3 auto-approve content carrying grounding, testimonial, UGC, social-proof, or prohibited-claim warnings
-  const groundingWarnings = (qa.warnings || []).filter(isGroundingWarning);
+  // Z96 / Z187: Never L2/L3 auto-approve content carrying grounding, testimonial, UGC, social-proof, prohibited-claim, or AI visual QA warnings
+  const assetWarnings = extractAssetQaWarnings(item.assets || []);
+  const groundingWarnings = [...(qa.warnings || []).filter(isGroundingWarning), ...assetWarnings];
   if (groundingWarnings.length > 0) {
     await recordAudit({
       tenantId,
       businessId: item.businessId,
       brandId,
       actorType: 'SYSTEM',
-      action: 'CONTENT_AUTO_APPROVE_HELD_FOR_GROUNDING',
+      action: assetWarnings.length > 0 ? 'CONTENT_AUTO_APPROVE_HELD_FOR_VISUAL_QA' : 'CONTENT_AUTO_APPROVE_HELD_FOR_GROUNDING',
       objectType: 'CONTENT',
       objectId: item.id,
       objectVersion: ver.version,
