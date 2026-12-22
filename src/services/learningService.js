@@ -728,6 +728,17 @@ export async function rollbackSkillVersion({ tenantId, skillId, targetVersion, u
   const target = skill.versions.find((v) => v.version === Number(targetVersion));
   if (!target) throw new NotFoundError(`Skill version v${targetVersion} not found.`);
 
+  // Z174 (P2): Only previously approved/activated skill versions (or seeded v1 baseline) may be restored or rolled back.
+  const isPreviouslyApproved =
+    target.status === 'ACTIVE' ||
+    Boolean(target.activatedAt) ||
+    (target.version === 1 && Boolean(target.evalDetails?.seededBaseline));
+  if (!isPreviouslyApproved) {
+    throw new ValidationError(
+      `Skill version v${target.version} (status: ${target.status}) has not been approved/activated and cannot be restored. Complete evaluation and human approval first.`
+    );
+  }
+
   const previousVer = skill.activeVersionNumber;
   const relatedProposals = await prisma.improvementProposal.findMany({
     where: { tenantId, skillId: skill.id },

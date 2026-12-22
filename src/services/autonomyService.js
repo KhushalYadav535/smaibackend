@@ -254,20 +254,42 @@ export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDay
     }
   }
 
-  const evalRecord = await prisma.autonomyEvaluation.create({
-    data: {
-      tenantId,
-      brandId,
-      fromLevel: brand.autonomyLevel,
-      toLevel,
-      action,
-      qaPassRate,
-      avgEditDistance,
-      complaintRate,
-      windowDays,
-      reason,
-    },
-  });
+  // Z173: Dedupe consecutive identical HOLD evaluation entries within 24h so repeated scheduled checks do not spam identical rows.
+  let evalRecord = null;
+  if (action === 'HOLD') {
+    const latestEval = await prisma.autonomyEvaluation.findFirst({
+      where: { tenantId, brandId },
+      orderBy: { createdAt: 'desc' },
+    });
+    const isDuplicateHold =
+      latestEval &&
+      latestEval.action === 'HOLD' &&
+      latestEval.fromLevel === brand.autonomyLevel &&
+      latestEval.toLevel === toLevel &&
+      latestEval.reason === reason &&
+      Number(latestEval.qaPassRate) === Number(qaPassRate) &&
+      Number(latestEval.complaintRate) === Number(complaintRate) &&
+      Date.now() - new Date(latestEval.createdAt).getTime() < 24 * 60 * 60 * 1000;
+    if (isDuplicateHold) {
+      evalRecord = latestEval;
+    }
+  }
+  if (!evalRecord) {
+    evalRecord = await prisma.autonomyEvaluation.create({
+      data: {
+        tenantId,
+        brandId,
+        fromLevel: brand.autonomyLevel,
+        toLevel,
+        action,
+        qaPassRate,
+        avgEditDistance,
+        complaintRate,
+        windowDays,
+        reason,
+      },
+    });
+  }
 
   if (applyChange && action !== 'HOLD' && toLevel !== brand.autonomyLevel && (!brand.autonomyOverride || action === 'DEMOTE')) {
     await prisma.brand.update({

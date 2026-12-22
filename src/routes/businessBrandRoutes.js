@@ -34,7 +34,11 @@ function writeIdemCreate(key, payload) {
 }
 
 const BusinessSchema = z.object({
-  name: z.string().min(2).max(140),
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Business name is required (at least 2 characters).')
+    .max(140, 'Business name must be 140 characters or fewer.'),
   description: z.string().optional(),
   industry: z.string().optional(),
   subIndustry: z.string().optional(),

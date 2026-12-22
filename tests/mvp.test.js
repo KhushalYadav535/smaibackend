@@ -10285,3 +10285,109 @@ test('57. Run 38 QA fixes (TEST39): Z165 queue job honors content scheduledFor d
   assert.equal(disRes.data.pendingProposalsCount, 1, 'Z170: Dismiss must return exact remaining pending count (1)');
   assert.equal(disRes.data.digest?.stats?.pendingProposals, 1, 'Z170: Returned digest stats must immediately match remaining pending count (1)');
 });
+
+test('58. Run 39 QA fixes (TEST40): Z172 empty/whitespace Create Business returns explicit validation error, Z173 consecutive identical HOLD autonomy evaluations dedupe within 24h, Z174 skill Restore/Rollback rejects unapproved DRAFT/REJECTED versions and allows previously activated versions', async () => {
+  const { evaluateBrandAutonomyLadder } = await import('../src/services/autonomyService.js');
+  const uniq = `r39_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST40 Tenant ${uniq}`,
+      name: 'Run39 Owner',
+      email: `r39_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run39 Biz ${uniq}`,
+      brandName: `Run39Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const brandId = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  // Z172: Empty and whitespace-only Create Business rejected cleanly with explicit message
+  const emptyBiz = await api('/businesses', { method: 'POST', token, body: { name: '   ' } });
+  assert.equal(emptyBiz.status, 400, `Z172: Expected 400 for whitespace business name, got ${emptyBiz.status}`);
+  assert.match(JSON.stringify(emptyBiz.data), /Business name is required/i, 'Z172: Expected explicit business name validation message');
+
+  // Z173: Consecutive identical HOLD evaluations dedupe within 24h (only 1 row stored)
+  const ev1 = await evaluateBrandAutonomyLadder({ tenantId, brandId, applyChange: false, allowPromote: false });
+  const ev2 = await evaluateBrandAutonomyLadder({ tenantId, brandId, applyChange: false, allowPromote: false });
+  assert.equal(ev1.evaluation.action, 'HOLD');
+  assert.equal(ev2.evaluation.action, 'HOLD');
+  assert.equal(ev1.evaluation.id, ev2.evaluation.id, 'Z173: Second identical HOLD evaluation within 24h must reuse latest HOLD row');
+  const holdRows = await prisma.autonomyEvaluation.findMany({ where: { tenantId, brandId, action: 'HOLD' } });
+  assert.equal(holdRows.length, 1, 'Z173: Expected exactly 1 HOLD evaluation row after repeat check');
+
+  // Z174: Restore/Rollback rejects unapproved DRAFT/REJECTED/unactivated skill versions, allows previously activated versions
+  const skill = await prisma.skillDefinition.create({
+    data: {
+      tenantId,
+      code: `z174_skill_${uniq}`,
+      name: 'Z174 Test Skill',
+      description: 'Test skill for restore guard',
+      ownerAgentCode: 'content_creator',
+      scope: 'BRAND',
+      activeVersionNumber: 1,
+    },
+  });
+  await prisma.skillVersion.createMany({
+    data: [
+      {
+        skillId: skill.id,
+        version: 1,
+        instructions: 'Approved v1 baseline instructions.',
+        status: 'ACTIVE',
+        activatedAt: new Date(Date.now() - 60_000),
+        evalDetails: { seededBaseline: true },
+      },
+      {
+        skillId: skill.id,
+        version: 2,
+        instructions: 'Previously activated v2 instructions.',
+        status: 'ROLLED_BACK',
+        activatedAt: new Date(Date.now() - 30_000),
+      },
+      {
+        skillId: skill.id,
+        version: 3,
+        instructions: 'Unapproved draft v3 instructions.',
+        status: 'DRAFT',
+        activatedAt: null,
+      },
+      {
+        skillId: skill.id,
+        version: 4,
+        instructions: 'Rejected v4 instructions.',
+        status: 'REJECTED',
+        activatedAt: null,
+      },
+      {
+        skillId: skill.id,
+        version: 5,
+        instructions: 'Evaluated but never human-approved v5 instructions.',
+        status: 'APPROVED',
+        activatedAt: null,
+      },
+    ],
+  });
+
+  for (const badVer of [3, 4, 5]) {
+    const badRestore = await api(`/learning/skills/${skill.id}/rollback`, {
+      method: 'POST',
+      token,
+      body: { targetVersion: badVer },
+    });
+    assert.equal(badRestore.status, 400, `Z174: Expected 400 blocking restore of unapproved v${badVer}, got ${badRestore.status}`);
+    assert.match(JSON.stringify(badRestore.data), /not been approved\/activated/i);
+  }
+
+  const okRestore = await api(`/learning/skills/${skill.id}/rollback`, {
+    method: 'POST',
+    token,
+    body: { targetVersion: 2 },
+  });
+  assert.equal(okRestore.status, 200, 'Z174: Previously activated v2 must restore cleanly');
+  assert.equal(okRestore.data.skill.activeVersionNumber, 2);
+});
