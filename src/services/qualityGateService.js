@@ -14,12 +14,15 @@ const WARNING_SUPERLATIVE_RE =
 
 // Z137 / Z141: Unverified market-leader / exclusive / unique / #1 claims (block when prohibited by Brain GUIDELINES, warn otherwise)
 export const UNVERIFIED_LEADER_EXCLUSIVE_RE =
-  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive(?:ly)?\s+(?:formula|technology|patent|access|results|partner|offer|method|claim|solution|approach|design|system|blend|pricing|features?)|one[- ]of[- ]a[- ]kind|unique(?:ly)?\s+(?:formula|technology|solution|patented|approach|system|design|method|feature|benefit|advantage|offer|blend)|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|unmatched|unbeatable|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|#1\s+(?:rated|brand|choice|platform|in\s+the\s+world)|number\s+one\s+(?:brand|provider|choice))\b/i;
+  /\b(?:market\s+leader|industry\s+leader|category\s+leader|industry[- ]leading|market[- ]leading|leading\s+(?:brand|provider|platform|company|solution|choice)|exclusive(?:ly)?|unique(?:ly)?|one[- ]of[- ]a[- ]kind|first[- ]of[- ]its[- ]kind|proprietary|unparalleled|unmatched|unbeatable|revolutionary|industry[- ]first|most\s+trusted\s+(?:brand|company|provider|platform)|best[- ]in[- ]class|only\s+(?:brand|company|provider|solution|product)\s+(?:that|to|with)|#1(?:\s+(?:rated|brand|choice|platform|in\s+the\s+world))?|number\s+one(?:\s+(?:brand|provider|choice))?)\b/i;
 
-// Z143: Explicit prohibition/disclaimer clauses (e.g., "Never use testimonials, UGC, or market leader claims.")
-// should never false-positive as violations during QA scanning.
+// Z149: Unverified money-savings / ROI or environmental/sustainability claims lacking Brand Brain support
+export const UNVERIFIED_MONEY_ENV_CLAIM_RE =
+  /\b(?:save\s+(?:up\s+to\s+)?(?:\$\d[\d,.]*|\d+%)|saves?\s+(?:thousands|\$\d[\d,.]*|\d+%|\d[\d,.]*\s+(?:plastic\s+)?bottles?)|cut\s+costs?\s+by\s+\d+%|reduce\s+(?:spend|costs?|waste|emissions?)\s+by\s+\d+%|pay(?:s)?\s+for\s+itself\s+in\s+\d+|carbon[- ]neutral|net[- ]zero|zero[- ]emission(?:s)?|zero[- ]waste|100%\s+(?:recyclable|biodegradable|compostable|sustainable|eco[- ]friendly)|eco[- ]certified|climate[- ]positive|eliminates?\s+\d+%\s+of\s+waste)\b/i;
+
+// Z143 / Z141: Match ONLY genuine prohibition/disclaimer directive clauses (never generic "no" or "without" in claims!)
 const PROHIBITION_CLAUSE_RE =
-  /\b(?:never|do\s+not|don'?t|avoid|without|no|prohibit(?:ed|s|ing)?|ban(?:ned|s|ning)?|forbid(?:den|s)?|must\s+not|should\s+not|not\s+(?:use|include|make|claim|solicit|publish|feature|share|promise))\b[^.;!\n]{0,180}/gi;
+  /\b(?:never\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|do\s+not\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|don'?t\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|avoid\s+(?:using|including|making|claiming|soliciting|publishing|featuring|unverified)|prohibit(?:ed|s)?\s+(?:from\s+)?(?:using|including|making|claiming)|must\s+not\s+(?:use|include|make|claim|solicit)|should\s+not\s+(?:use|include|make|claim|solicit)|forbidden\s+to\s+(?:use|include|make|claim))\b[^.;!\n]{0,180}/gi;
 
 export function stripProhibitionClauses(text) {
   return String(text || '').replace(PROHIBITION_CLAUSE_RE, ' ');
@@ -56,9 +59,7 @@ export function sanitizeProhibitedClaims(text, brainFlags = {}, fallback = '') {
           if (checkLeader) {
             softened = softened
               .replace(new RegExp(UNVERIFIED_LEADER_EXCLUSIVE_RE.source, 'gi'), 'focused')
-              .replace(/\bunique\b/gi, 'thoughtful')
-              .replace(/\bexclusive\b/gi, 'dedicated')
-              .replace(/\bleading\b/gi, 'practical');
+              .replace(/\b(?:unique|uniquely|exclusive|exclusively|proprietary|revolutionary|unparalleled|unmatched|unbeatable|leading)\b/gi, 'practical');
           }
           if (checkTesti) {
             softened = softened.replace(new RegExp(UNVERIFIED_TESTIMONIAL_RE.source, 'gi'), 'practical brand highlights');
@@ -557,6 +558,14 @@ export async function evaluateQualityGate({
         `Unverified leader/exclusive claim ("${leaderMatch[0]}") is not present in confirmed Brand Brain approved claims — attach proof or soften.`
       );
     }
+  }
+
+  // Z149: Flag ungrounded financial-savings or environmental sustainability claims absent from confirmed Brand Brain facts
+  const moneyEnvMatch = claimScanText.match(UNVERIFIED_MONEY_ENV_CLAIM_RE);
+  if (moneyEnvMatch && !confirmedCorpus.includes(moneyEnvMatch[0].toLowerCase())) {
+    warnings.push(
+      `Unverified financial/environmental claim ("${moneyEnvMatch[0]}") is not present in confirmed Brand Brain facts — confirm proof or soften.`
+    );
   }
 
   // 4. Third-party reference leakage check (flag if deliverable copies a unique marker claim verbatim from competitor/third-party upload without framing)

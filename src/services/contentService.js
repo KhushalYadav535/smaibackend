@@ -15,6 +15,7 @@ import {
   sanitizeProhibitedClaims,
   stripInternalMarkup,
   UNVERIFIED_LEADER_EXCLUSIVE_RE,
+  UNVERIFIED_MONEY_ENV_CLAIM_RE,
   UNVERIFIED_TESTIMONIAL_RE,
 } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
@@ -247,7 +248,7 @@ function reconcilePlatformVariants({
       /option\s*1/i.test(copy) &&
       /option\s*2/i.test(copy) &&
       /option\s*3/i.test(copy);
-    if (coreCopyDraft && !hasCaptionTriplet) {
+    if (coreCopyDraft && !hasCaptionTriplet && !regenerateVariation) {
       for (const seg of coreSegments) {
         if (!copy.includes(seg)) {
           const idxLower = copy.toLowerCase().indexOf(seg.toLowerCase());
@@ -723,6 +724,38 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     regenerateVariation,
   });
 
+  // Z137 / Z141: Re-sanitize every finalized variant copy AFTER reconciliation (catches anything reintroduced from drafts/keyMessages)
+  // Z130 / Z153: Deterministically guarantee platform-distinct copy (e.g. LINKEDIN !== INSTAGRAM) on regeneration
+  const seenVariantCopies = new Map();
+  const distinctLeads = {
+    LINKEDIN: 'For teams evaluating this priority:',
+    INSTAGRAM: 'Quick spotlight worth saving:',
+    FACEBOOK: 'A practical breakdown for everyday use:',
+    X: 'Quick take:',
+  };
+  const finalizedVariants = normalizedVariants.map((v) => {
+    let copy = sanitizePost(v.copy, `${brand.name}: ${topic}.`);
+    const key = copy.trim().toLowerCase();
+    if (seenVariantCopies.has(key)) {
+      const platLead = distinctLeads[v.platform] || `${v.platform} angle:`;
+      const maxLen = PLATFORM_LIMITS[v.platform]?.maxChars || 3000;
+      const alt = copy.startsWith(platLead) ? `${v.platform} perspective:\n\n${copy.slice(platLead.length).trim()}` : `${platLead}\n\n${copy}`;
+      if (alt.length <= maxLen && alt.trim().toLowerCase() !== key) {
+        copy = alt;
+      } else if (v.platform === 'X') {
+        copy = `${platLead} ${copy}`.slice(0, maxLen).trim();
+      }
+    }
+    copy = dedupeKeyMessagesInText(copy, verbatimKeyMessages);
+    seenVariantCopies.set(copy.trim().toLowerCase(), v.platform);
+    return {
+      ...v,
+      copy,
+      cta: sanitizePost(stripInternalMarkup(ctaOverride || result.data.cta || v.cta || `Learn more with ${brand.name}`), `Learn more with ${brand.name}`),
+      formatTip: '',
+    };
+  });
+
   // Z76 / Z44: Return exact reconciled coreHashtags so UI, variants, and exported JSON stay 100% identical
   result.data.hashtags = effectiveCoreHashtags;
 
@@ -731,7 +764,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     `Learn more with ${brand.name}`
   );
   const qualityChecks = evaluateContentQuality({
-    platformVariants: normalizedVariants,
+    platformVariants: finalizedVariants,
     coreCopy: finalCoreCopy,
     cta: resolvedCta,
     brand,
@@ -744,10 +777,7 @@ ${regenerateVariation ? '- REGENERATION MODE: previousVariants are supplied. Rew
     rationale: sanitizePost(stripInternalMarkup(result.data.rationale || ''), `Adapted for ${targetPlatforms.join(', ')} using confirmed ${brand.name} guidelines.`),
     cta: resolvedCta,
     coreCopy: finalCoreCopy,
-    platformVariants: normalizedVariants.map((v) => ({
-      ...v,
-      cta: resolvedCta || v.cta || '',
-    })),
+    platformVariants: finalizedVariants,
     qualityChecks,
     aiMeta: result.meta,
   };
@@ -1406,8 +1436,10 @@ export async function createContentPlanWithAI({
     ? '\n- STRICTLY FORBIDDEN: Do NOT propose testimonials, UGC, UGC solicitation ("share your story/photo/tag us"), user quotes, "What Our Users Say", customer spotlights, reviews, or social-proof slots.'
     : '\n- Do NOT invent customer testimonials, UGC quotes, fake reviews, or unverified social-proof claims unless confirmed in Brand Brain.';
   const planLeaderBan = planBrainFlags.prohibitLeaderExclusiveClaims
-    ? '\n- STRICTLY FORBIDDEN: Do NOT use unverified leader/exclusive claims ("market leader", "industry leader", "leading brand", "exclusive", "#1", "only brand") anywhere in titles, pillars, rationale, or slot topics.'
-    : '\n- Do NOT invent unverified market-leader, "#1", or exclusive product claims not confirmed in Brand Brain.';
+    ? '\n- STRICTLY FORBIDDEN: Do NOT use unverified leader/exclusive/unique claims ("market leader", "industry leader", "leading brand", "exclusive", "unique", "#1", "only brand") anywhere in titles, pillars, rationale, or slot topics.'
+    : '\n- Do NOT invent unverified market-leader, "#1", unique, or exclusive product claims not confirmed in Brand Brain.';
+  const planMoneyEnvBan =
+    '\n- Do NOT invent financial savings (e.g., "save $X", "cut costs by X%") or environmental/sustainability claims (e.g., "carbon-neutral", "zero-waste", "100% recyclable", "saves X plastic bottles") unless explicitly confirmed in Brand Brain facts.';
 
   const aiPlan = await generateStructured({
     capability: 'content',
@@ -1415,7 +1447,7 @@ export async function createContentPlanWithAI({
 ${pillarSkill ? `Pillar Skill (v${pillarSkill.version}): ${pillarSkill.instructions}` : ''}
 ${calSkill ? `Calendar Skill (v${calSkill.version}): ${calSkill.instructions}` : ''}
 Build a practical ${effectiveWeeks}-week multi-platform editorial content plan tailored strictly to the supplied "objective" with at least ${targetSlots} concrete calendarItems spread evenly across Week 1 through Week ${effectiveWeeks} (${cadencePerWeek} posts/week).
-STRICT RULES:${planProhibitedLine}${planTestimonialBan}${planLeaderBan}
+STRICT RULES:${planProhibitedLine}${planTestimonialBan}${planLeaderBan}${planMoneyEnvBan}
 - Give this plan a distinct title naming the objective theme (e.g. "${ctx.brand.name}: <Theme> (${effectiveWeeks}-Week Plan)") that differs from "existingPlanTitles".
 - Every calendarItem "topic" MUST be a unique, specific, publishable post angle focused on the supplied objective — NEVER repeat topics listed in "previousTopics" or generic filler.
 - Whenever verbatimKeyMessages are supplied, quote any Key Message CHARACTER-FOR-CHARACTER using exact ASCII hyphens '-' (NEVER substitute en-dash '–' or em-dash '—').
@@ -1447,7 +1479,7 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
       const pillars = isCareSeries
         ? [
             { pillar: 'Daily Bottle Care & Longevity', purpose: `Teach easy cleaning & care routines`, formats: ['CAROUSEL', 'SHORT_VIDEO_SCRIPT'] },
-            { pillar: 'Sustainability Habits', purpose: `Connect daily care habits to zero-waste impact`, formats: ['SINGLE_IMAGE', 'TEXT_POST'] },
+            { pillar: 'Practical Maintenance Habits', purpose: `Connect daily care habits to longer product lifespan`, formats: ['SINGLE_IMAGE', 'TEXT_POST'] },
           ]
         : [
             { pillar: `${focusPhrase} Education`, purpose: `Actionable guidance tailored to ${focusPhrase}`, formats: ['CAROUSEL', 'TEXT_POST'] },
@@ -1493,9 +1525,26 @@ Return JSON matching EXACTLY: { title, cadencePerWeek, pillars: [{ pillar, purpo
     },
   });
 
+  const groundedPlanCorpus = [
+    ctx.brand?.description || '',
+    ctx.brand?.positioning || '',
+    ...(Array.isArray(ctx.brand?.approvedClaims) ? ctx.brand.approvedClaims : []),
+    ...(Array.isArray(ctx.brand?.keyMessages) ? ctx.brand.keyMessages : []),
+    ...(ctx.confirmedFacts || [])
+      .filter((f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`))
+      .map((f) => `${f.title} ${f.value}`),
+  ]
+    .join(' ')
+    .toLowerCase();
   const sanitizePlanText = (txt, fallback) => {
     const normalized = normalizeTextDashesAgainstTargets(txt, planKeyMessages);
-    return sanitizeProhibitedClaims(normalized, planBrainFlags, fallback);
+    let out = sanitizeProhibitedClaims(normalized, planBrainFlags, fallback);
+    // Z149: Do not allow ungrounded money-savings or environmental claims in generated plan slots
+    const envMatch = out.match(UNVERIFIED_MONEY_ENV_CLAIM_RE);
+    if (envMatch && !groundedPlanCorpus.includes(envMatch[0].toLowerCase())) {
+      out = fallback;
+    }
+    return out;
   };
   const safeFallbackAngles = [
     `Practical Guide: Core Benefits of ${ctx.brand.name}`,

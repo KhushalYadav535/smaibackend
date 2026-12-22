@@ -275,16 +275,36 @@ router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
-  // Z87: Immediately transition QUEUED jobs to HELD so HELD count updates right away
+  // Z87 / Z150: Immediately transition QUEUED jobs to HELD on halt, and un-hold kill-switch HELD jobs back to QUEUED on resume
+  // (only when tenant kill switch is not active; jobs held for QA/other reasons remain HELD).
   let heldCount = 0;
+  let unheldCount = 0;
+  let stillHeldCount = 0;
   if (input.active) {
     const held = await prisma.publishJob.updateMany({
       where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'QUEUED' },
       data: { status: 'HELD', holdReason: `Held by emergency brand kill switch: ${input.reason || 'Paused by operator'}` },
     });
     heldCount = held.count;
+  } else {
+    const tenantRec = await prisma.tenant.findUnique({ where: { id: req.auth.tenantId }, select: { killSwitchActive: true } });
+    if (!tenantRec?.killSwitchActive) {
+      const unheld = await prisma.publishJob.updateMany({
+        where: {
+          tenantId: req.auth.tenantId,
+          brandId: brand.id,
+          status: 'HELD',
+          holdReason: { startsWith: 'Held by emergency brand kill switch' },
+        },
+        data: { status: 'QUEUED', holdReason: null },
+      });
+      unheldCount = unheld.count;
+    }
+    stillHeldCount = await prisma.publishJob.count({
+      where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'HELD' },
+    });
   }
-  res.json({ brand: updated, heldCount });
+  res.json({ brand: updated, heldCount, unheldCount, stillHeldCount });
 });
 
 router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
@@ -297,14 +317,38 @@ router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, re
     correlationId: req.correlationId,
   });
   let heldCount = 0;
+  let unheldCount = 0;
+  let stillHeldCount = 0;
   if (input.active) {
     const held = await prisma.publishJob.updateMany({
       where: { tenantId: req.auth.tenantId, status: 'QUEUED' },
       data: { status: 'HELD', holdReason: `Held by tenant-wide emergency kill switch: ${input.reason || 'Paused globally'}` },
     });
     heldCount = held.count;
+  } else {
+    const activeBrandIds = (
+      await prisma.brand.findMany({
+        where: { tenantId: req.auth.tenantId, killSwitchActive: false },
+        select: { id: true },
+      })
+    ).map((b) => b.id);
+    if (activeBrandIds.length > 0) {
+      const unheld = await prisma.publishJob.updateMany({
+        where: {
+          tenantId: req.auth.tenantId,
+          brandId: { in: activeBrandIds },
+          status: 'HELD',
+          holdReason: { startsWith: 'Held by tenant-wide emergency kill switch' },
+        },
+        data: { status: 'QUEUED', holdReason: null },
+      });
+      unheldCount = unheld.count;
+    }
+    stillHeldCount = await prisma.publishJob.count({
+      where: { tenantId: req.auth.tenantId, status: 'HELD' },
+    });
   }
-  res.json({ tenant, heldCount });
+  res.json({ tenant, heldCount, unheldCount, stillHeldCount });
 });
 
 router.get('/brands/:brandId/daily-digest', async (req, res) => {

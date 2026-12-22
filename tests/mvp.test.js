@@ -9475,3 +9475,177 @@ test('53. Run 33 QA fixes (TEST34): Z143 prohibition phrasing does not false-pos
   assert.match(String(up2.data.message || ''), /duplicate/i, 'Z140: Explicit duplicate message required');
   assert.equal(await prisma.knowledgeDocument.count({ where: { tenantId, brandId, erasedAt: null } }), 1, 'Z140: Only 1 document stored');
 });
+
+test('54. Run 34 QA fixes (TEST35): Z137/Z141 "no ... exclusive/unique" claim is NOT blinded by prohibition regex and is sanitized/blocked, Z130/Z153 regenerated variants stay platform-distinct (LI!=IG) with zero formatTip, Z149 ungrounded money/env claims flagged in QA and absent from fallback plans, Z147 daily-digest generate returns digest, Z150 kill-switch resume un-holds kill-switch HELD jobs while leaving other HELD jobs untouched', async () => {
+  const uniq = `r34_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Run34 ${uniq}`,
+      businessName: `Run34 Biz ${uniq}`,
+      brandName: `Run34 Brand ${uniq}`,
+      name: 'Run34 Owner',
+      email: `r34_owner_${uniq}@example.com`,
+      password: 'Password123!',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  createdTenantIds.push(tenantId);
+
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'GUIDELINES',
+      key: 'z137_z141_strict',
+      title: 'Copy Restrictions',
+      value: 'Never use testimonials, UGC, unique, exclusive, or market leader claims.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 0.95,
+    },
+  });
+
+  const { evaluateQualityGate, sanitizeProhibitedClaims, extractBrainProhibitedContentFlags } = await import('../src/services/qualityGateService.js');
+
+  // Z137 / Z141: "with no hassle, our exclusive bottle is unique" MUST NOT be blinded by prohibition regex!
+  const maskedClaimQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z141_no_mask_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Steel Bottle Guide',
+      coreCopy: 'With no plastic waste, our exclusive bottle is unique and unmatched for offices.',
+      cta: 'View specs',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'With no hassle, our exclusive bottle is unique.', cta: 'View specs' },
+      ],
+    },
+  });
+  assert.equal(maskedClaimQa.passed, false, 'Z137/Z141: "no ..." inside claim must never blind QA to exclusive/unique violations');
+
+  // Z143 regression guard: genuine prohibition directive still passes QA
+  const directiveQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT',
+    objectId: `z143_guard_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      topic: 'Editorial Note',
+      coreCopy: 'Share clear bottle dimensions. Never use testimonials, UGC, or market leader claims.',
+      cta: 'View specs',
+      platformVariants: [
+        { platform: 'LINKEDIN', copy: 'Clear dimensions only. Do not claim exclusive or unique specs without proof.', cta: 'View specs' },
+      ],
+    },
+  });
+  assert.equal(directiveQa.passed, true, `Z143 guard failed: ${directiveQa.criticalIssues.join('; ')}`);
+
+  // Sanitizer catches standalone exclusive/unique even after "no ..."
+  const flags = extractBrainProhibitedContentFlags({
+    confirmedFacts: [{ category: 'GUIDELINES', title: 'Rules', value: 'Never use testimonials, UGC, unique, exclusive, or market leader claims.' }],
+  });
+  const cleaned = sanitizeProhibitedClaims('With no hassle, our exclusive bottle is unique. Steel bottles built for teams.', flags, 'Steel bottles built for teams.');
+  assert.ok(!/\b(?:exclusive|unique)\b/i.test(cleaned), `Z141: Sanitizer missed standalone exclusive/unique: ${cleaned}`);
+
+  // Z149: Ungrounded money/env claims emit QA warning when absent from Brain
+  const envQa = await evaluateQualityGate({
+    tenantId,
+    brandId,
+    businessId,
+    objectType: 'CONTENT_PLAN',
+    objectId: `z149_plan_${uniq}`,
+    objectVersion: 1,
+    payload: {
+      title: 'Office Bottle Plan',
+      rationale: 'Weekly educational slots',
+      calendarItems: [{ dayLabel: 'Week 1', platform: 'LINKEDIN', topic: 'How offices cut costs by 40% with carbon-neutral zero-waste bottles' }],
+    },
+  });
+  assert.ok(envQa.warnings.some((w) => /financial\/environmental/i.test(w)), 'Z149: Expected grounding warning for unverified money/env claim');
+
+  // Z130 / Z153: Regenerated standard post variants are platform-distinct (LI != IG) and have empty formatTip
+  const postRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: true,
+      topic: 'Practical Steel Bottle Care',
+      objective: 'Help office managers maintain bottles',
+      contentType: 'SINGLE_IMAGE',
+      platforms: ['LINKEDIN', 'INSTAGRAM'],
+    },
+  });
+  assert.equal(postRes.status, 201);
+  const pid = postRes.data.contentItem.id;
+  const pv1 = postRes.data.contentItem.versions[0];
+  const regen = await api(`/content/${pid}/generate-variants`, {
+    method: 'POST',
+    token,
+    body: { coreCopy: pv1.coreCopy, cta: 'Read the care guide' },
+  });
+  assert.equal(regen.status, 200);
+  const pv2 = regen.data.contentItem.versions.find((v) => v.version === regen.data.contentItem.currentVersion);
+  const li = pv2.platformVariants.find((v) => v.platform === 'LINKEDIN');
+  const ig = pv2.platformVariants.find((v) => v.platform === 'INSTAGRAM');
+  assert.ok(li && ig);
+  assert.notEqual(li.copy.trim(), ig.copy.trim(), 'Z130/Z153: Regenerated LINKEDIN and INSTAGRAM copy must differ');
+  assert.equal(li.formatTip || '', '', 'Z153: No formatTip on campaign/standard tiles');
+  assert.equal(ig.formatTip || '', '', 'Z153: No formatTip on campaign/standard tiles');
+
+  // Z147: Morning Briefing Generate Now returns persisted digest
+  const digRes = await api(`/brands/${brandId}/daily-digest/generate`, { method: 'POST', token });
+  assert.equal(digRes.status, 201);
+  assert.ok(digRes.data.digest?.id && digRes.data.digest?.summary, 'Z147: Digest endpoint must return generated digest');
+
+  // Z150: Kill switch halt -> HELD, resume un-holds kill-switch HELD jobs back to QUEUED while preserving unrelated HELD jobs
+  const jobKill = await prisma.publishJob.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      contentItemId: pid,
+      contentVersion: 1,
+      platform: 'LINKEDIN',
+      payloadSnapshot: { copy: 'Test post' },
+      idempotencyKey: `z150_ks_${uniq}`,
+      status: 'QUEUED',
+      publishAt: new Date(Date.now() + 3600 * 1000),
+    },
+  });
+  const jobOther = await prisma.publishJob.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      contentItemId: pid,
+      contentVersion: 1,
+      platform: 'INSTAGRAM',
+      payloadSnapshot: { copy: 'Test post' },
+      idempotencyKey: `z150_other_${uniq}`,
+      status: 'HELD',
+      holdReason: 'Held by QA claim check',
+      publishAt: new Date(Date.now() + 3600 * 1000),
+    },
+  });
+  const haltRes = await api(`/brands/${brandId}/kill-switch`, { method: 'POST', token, body: { active: true, reason: 'Drill' } });
+  assert.equal(haltRes.status, 200);
+  assert.equal(haltRes.data.heldCount, 1);
+  const resumeRes = await api(`/brands/${brandId}/kill-switch`, { method: 'POST', token, body: { active: false } });
+  assert.equal(resumeRes.status, 200);
+  assert.equal(resumeRes.data.unheldCount, 1, 'Z150: Resume must un-hold kill-switch HELD job');
+  assert.equal(resumeRes.data.stillHeldCount, 1, 'Z150: Unrelated HELD job stays HELD');
+  assert.equal((await prisma.publishJob.findUnique({ where: { id: jobKill.id } })).status, 'QUEUED');
+  assert.equal((await prisma.publishJob.findUnique({ where: { id: jobOther.id } })).status, 'HELD');
+});
