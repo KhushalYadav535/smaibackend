@@ -577,16 +577,17 @@ router.delete('/tenant/retention/erase-brand/:brandId', authenticate, requireRol
       if (v.storageKey) unlinkTasks.push(fsMod.unlink(pathMod.join(env.storageDir, v.storageKey)).catch(() => {}));
     }
   }
-  await Promise.allSettled(unlinkTasks);
-
-  await prisma.$transaction(
-    async (tx) => {
-      await tx.knowledgeDocument.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
-      await tx.creativeAsset.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
-      await tx.brainFact.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
-    },
-    { maxWait: 10000, timeout: 30000 }
-  );
+  await Promise.all([
+    Promise.allSettled(unlinkTasks),
+    prisma.$transaction(
+      async (tx) => {
+        await tx.knowledgeDocument.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+        await tx.creativeAsset.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+        await tx.brainFact.deleteMany({ where: { tenantId: req.auth.tenantId, brandId: brand.id } });
+      },
+      { maxWait: 10000, timeout: 30000 }
+    ),
+  ]);
 
   await recordAudit({
     tenantId: req.auth.tenantId,

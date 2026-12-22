@@ -10483,3 +10483,124 @@ test('59. Run 40 QA fixes (TEST41): Z178 proactive Approve & Execute ends EXECUT
   const freshProp = await prisma.proactiveProposal.findUnique({ where: { id: prop.id } });
   assert.equal(freshProp.status, 'EXECUTED', 'Z178: Proposal status must remain EXECUTED');
 });
+
+test('60. Run 41 QA fixes (TEST42): Z180 strategy sustainability/citation grounding strips unconfirmed claims and holds strategy QA as NEEDS_REVIEW, Z181 kill-switch stores and returns entered halt reason verbatim on brand/tenant & held jobs, Z183 brand hard-erase deletes documents/assets/facts promptly', async () => {
+  const { stripUngroundedSustainabilityClaims, isGroundingWarning } = await import('../src/services/qualityGateService.js');
+  const uniq = `r41_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST42 Tenant ${uniq}`,
+      name: 'Run41 Owner',
+      email: `r41_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run41 Biz ${uniq}`,
+      brandName: `Run41Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Z180: Strip ungrounded sustainability claims; preserve confirmed claims
+  const stripped = stripUngroundedSustainabilityClaims(
+    'Our carbon-neutral plastic-free product saves 500 plastic bottles. Practical onboarding helps teams move faster.',
+    'practical onboarding software for small teams',
+    'Grounded strategy.'
+  );
+  assert.ok(!/carbon-neutral|plastic-free|500 plastic bottles/i.test(stripped), `Z180: Unconfirmed sustainability sentence leaked: ${stripped}`);
+  assert.match(stripped, /Practical onboarding/i);
+
+  // Z180: Strategy with ungrounded sustainability claim + fabricated citation URL holds QA as NEEDS_REVIEW with grounding_hold check
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Q1 Growth Strategy',
+    userId,
+    versionPayload: {
+      executiveSummary: 'Our carbon-neutral zero-waste rollout cited at https://fake-source-z180.example/report supports growth.',
+      positioning: 'Practical workflow tools for small operations teams.',
+      valueProposition: 'Clear visibility across recurring tasks.',
+      objectives: ['Publish consistent educational guides on LinkedIn.'],
+      evidenceRefs: [],
+    },
+    submitForApproval: false,
+  });
+  const sVer = strat.versions[0];
+  assert.equal(sVer.qualityGateStatus, 'NEEDS_REVIEW', `Z180: Expected QA hold NEEDS_REVIEW, got ${sVer.qualityGateStatus}`);
+  assert.ok(
+    (sVer.qualityChecks || []).some((qc) => qc.check === 'grounding_hold' && qc.status === 'WARN'),
+    'Z180: Expected grounding_hold WARN check'
+  );
+  assert.equal(
+    isGroundingWarning('Unverified citation URL(s) in strategy ("https://fake-source-z180.example/report")'),
+    true
+  );
+
+  // Z181: Brand & tenant kill switches preserve entered halt reason verbatim on record, response, and held jobs
+  const cRes = await api(`/brands/${brandId}/content`, {
+    method: 'POST',
+    token,
+    body: {
+      generateWithAi: false,
+      topic: 'Kill-Switch Reason Post',
+      platforms: ['LINKEDIN'],
+      coreCopy: 'Clean grounded copy for kill switch reason verification.',
+      cta: 'Learn more',
+      platformVariants: [{ platform: 'LINKEDIN', copy: 'Clean grounded copy for kill switch reason verification.', cta: 'Learn more', hashtags: [], formatTip: '' }],
+      submitForApproval: false,
+    },
+  });
+  const cid = cRes.data.contentItem.id;
+  await prisma.contentVersion.updateMany({ where: { contentItemId: cid }, data: { status: 'APPROVED' } });
+  await prisma.contentItem.update({ where: { id: cid }, data: { status: 'APPROVED' } });
+  const qJob = await api('/publish-queue', {
+    method: 'POST',
+    token,
+    body: { contentItemId: cid, contentVersion: 1, platform: 'LINKEDIN' },
+  });
+  assert.equal(qJob.status, 201);
+
+  const exactReason = 'PR incident — hold all posts pending CFO review';
+  const ksRes = await api(`/brands/${brandId}/kill-switch`, {
+    method: 'POST',
+    token,
+    body: { active: true, reason: `  ${exactReason}  ` },
+  });
+  assert.equal(ksRes.status, 200);
+  assert.equal(ksRes.data.reason, exactReason, 'Z181: Returned kill-switch reason must match trimmed user input verbatim');
+  assert.equal(ksRes.data.brand.killSwitchReason, exactReason);
+  assert.equal(ksRes.data.heldCount, 1);
+  const heldJob = await prisma.publishJob.findUnique({ where: { id: qJob.data.job.id } });
+  assert.ok(String(heldJob.holdReason || '').includes(exactReason), `Z181: Held job holdReason must include verbatim reason, got: ${heldJob.holdReason}`);
+  // Resume cleanly
+  const ksResume = await api(`/brands/${brandId}/kill-switch`, { method: 'POST', token, body: { active: false } });
+  assert.equal(ksResume.status, 200);
+  assert.equal(ksResume.data.unheldCount, 1);
+
+  // Z183: Brand hard-erase removes docs/facts/assets and returns erased: true promptly
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'PROFILE',
+      key: 'z183_fact',
+      title: 'Temp Fact',
+      value: 'Will be hard-erased.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      confidence: 1,
+    },
+  });
+  const eraseRes = await api(`/tenant/retention/erase-brand/${brandId}`, { method: 'DELETE', token });
+  assert.equal(eraseRes.status, 200);
+  assert.equal(eraseRes.data.erased, true);
+  assert.equal(await prisma.brainFact.count({ where: { tenantId, brandId } }), 0, 'Z183: Facts must be deleted on hard-erase');
+});

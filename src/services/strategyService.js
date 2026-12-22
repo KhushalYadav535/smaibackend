@@ -2,7 +2,7 @@ import { prisma } from '../config/db.js';
 import { createApprovalRequest } from './approvalService.js';
 import { recordAudit } from './auditService.js';
 import { propagateUpstreamNeedsReview } from './marketingDeliveryService.js';
-import { enforceQualityGateBeforeApproval, evaluateQualityGate } from './qualityGateService.js';
+import { enforceQualityGateBeforeApproval, evaluateQualityGate, isGroundingWarning } from './qualityGateService.js';
 import { ConflictError, NotFoundError, ValidationError } from '../utils/errors.js';
 
 export async function createStrategyRecord({
@@ -63,6 +63,12 @@ export async function createStrategyRecord({
   }
 
   const initialStatus = submitForApproval ? 'IN_REVIEW' : 'DRAFT';
+  // Z180: Hold strategies with grounding warnings (unverified sustainability/personal-care/citations/drift) as NEEDS_REVIEW in QA.
+  const createGroundingWarnings = (Array.isArray(qaRes?.warnings) ? qaRes.warnings : []).filter((w) => isGroundingWarning(w));
+  const resolvedCreateQaStatus =
+    qaRes?.qualityGateStatus === 'PASSED' && createGroundingWarnings.length > 0
+      ? 'NEEDS_REVIEW'
+      : qaRes.qualityGateStatus;
 
   const strategy = await prisma.$transaction(async (tx) => {
     const created = await tx.marketingStrategy.create({
@@ -102,10 +108,13 @@ export async function createStrategyRecord({
         assumptions: versionPayload.assumptions || [],
         risks: versionPayload.risks || [],
         priorities: versionPayload.priorities || [],
-        qualityGateStatus: qaRes.qualityGateStatus,
+        qualityGateStatus: resolvedCreateQaStatus,
         qualityChecks: [
-          ...((versionPayload.qualityChecks || []).filter((q) => q?.check !== 'version_title')),
+          ...((versionPayload.qualityChecks || []).filter((q) => q?.check !== 'version_title' && q?.check !== 'grounding_hold')),
           { check: 'version_title', status: 'PASS', detail: title },
+          ...(createGroundingWarnings.length > 0
+            ? [{ check: 'grounding_hold', status: 'WARN', detail: createGroundingWarnings.join(' | ') }]
+            : []),
         ],
         status: initialStatus,
         createdById: userId,
@@ -250,6 +259,18 @@ export async function updateStrategyRecord({
     }
   }
 
+  const editGroundingWarnings = (Array.isArray(editQa?.warnings) ? editQa.warnings : []).filter((w) => isGroundingWarning(w));
+  const resolvedEditQaStatus =
+    editQa?.qualityGateStatus === 'PASSED' && editGroundingWarnings.length > 0
+      ? 'NEEDS_REVIEW'
+      : editQa.qualityGateStatus;
+  if (editGroundingWarnings.length > 0) {
+    mergedData.qualityChecks = [
+      ...mergedData.qualityChecks.filter((q) => q?.check !== 'grounding_hold'),
+      { check: 'grounding_hold', status: 'WARN', detail: editGroundingWarnings.join(' | ') },
+    ];
+  }
+
   const updated = await prisma.$transaction(async (tx) => {
     if (needsNewVersion) {
       await tx.strategyVersion.create({
@@ -258,7 +279,7 @@ export async function updateStrategyRecord({
           strategyId: strategy.id,
           version: targetVersion,
           ...mergedData,
-          qualityGateStatus: editQa.qualityGateStatus,
+          qualityGateStatus: resolvedEditQaStatus,
           status: 'DRAFT',
           createdById: userId,
         },
@@ -266,7 +287,7 @@ export async function updateStrategyRecord({
     } else if (latest) {
       await tx.strategyVersion.update({
         where: { id: latest.id },
-        data: { ...mergedData, qualityGateStatus: editQa.qualityGateStatus, status: 'DRAFT' },
+        data: { ...mergedData, qualityGateStatus: resolvedEditQaStatus, status: 'DRAFT' },
       });
     }
 

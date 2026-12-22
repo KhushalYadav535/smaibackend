@@ -18,7 +18,11 @@ import { generateDraftForInteraction } from './responseService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { resolveDeliveryChannels } from './marketingDeliveryService.js';
 import { getBrandContextPackage } from './brainService.js';
-import { extractBrainProhibitedContentFlags, sanitizeProhibitedClaims } from './qualityGateService.js';
+import {
+  extractBrainProhibitedContentFlags,
+  sanitizeProhibitedClaims,
+  stripUngroundedSustainabilityClaims,
+} from './qualityGateService.js';
 
 function normalizeStrategyRawKeys(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
@@ -592,7 +596,29 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     const mergedAssumptions = Array.from(
       new Set([...(Array.isArray(rawStratData.assumptions) ? rawStratData.assumptions : []), ...movedAssumptions])
     );
-    const sanitizeStrat = (txt, fb = '') => sanitizeProhibitedClaims(txt, stratBrainFlags, fb);
+    // Z180: Ground strategy strictly against confirmed Brain facts, brand profile, attached docs, and permitted research URLs.
+    const stratClaimFacts = confirmedFacts.filter(
+      (f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`)
+    );
+    const stratConfirmedCorpus = [
+      brand.name || '',
+      brand.description || '',
+      brand.positioning || '',
+      ...(Array.isArray(brand.approvedClaims) ? brand.approvedClaims : []),
+      ...(Array.isArray(brand.offersPricing) ? brand.offersPricing : []),
+      ...(Array.isArray(brand.keyMessages) ? brand.keyMessages : []),
+      ...stratClaimFacts.map((f) => `${f.title || ''} ${f.value || ''}`),
+      ...(ctx.attachedDocuments || []).map((d) => `${d.title || ''} ${d.excerpt || ''}`),
+      ...researchSummary.map((r) => `${r.claim || ''} ${r.summary || ''} ${r.sourceUrl || ''}`),
+    ]
+      .join(' ')
+      .toLowerCase();
+    const sanitizeStrat = (txt, fb = '') =>
+      stripUngroundedSustainabilityClaims(
+        sanitizeProhibitedClaims(txt, stratBrainFlags, fb),
+        stratConfirmedCorpus,
+        fb
+      );
     const polishedStratData = {
       ...rawStratData,
       title: sanitizeStrat(resolvedTitle, `${safeBrandName} Marketing Strategy`),

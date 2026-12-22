@@ -150,9 +150,34 @@ export function detectCategoryDrift(text, confirmedCorpus = '') {
 }
 
 export function isGroundingWarning(warningText) {
-  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic|category\s+drift)/i.test(
+  return /(?:testimonial|ugc|social[- ]?proof|superlative|leader|exclusive|exclusivity|unique|prohibited|unverified|miracle|guaranteed|sustainability|environmental|personal[- ]care|dermatologist|hypoallergenic|category\s+drift|citation\s+url|unverified\s+citation)/i.test(
     String(warningText || '')
   );
+}
+
+// Z180: Strip sentences containing ungrounded financial/sustainability/environmental/personal-care claims absent from confirmed Brain facts.
+export function stripUngroundedSustainabilityClaims(text, confirmedCorpus = '', fallback = '') {
+  const out = String(text || '').trim();
+  if (!out) return out;
+  const corpus = String(confirmedCorpus || '').toLowerCase();
+  const hasUngrounded = (s) => {
+    const scan = stripProhibitionClauses(s);
+    const hits = scan.match(new RegExp(UNVERIFIED_MONEY_ENV_CLAIM_RE.source, 'gi')) || [];
+    return hits.some((h) => !corpus.includes(String(h).toLowerCase()));
+  };
+  if (!hasUngrounded(out)) return out;
+  const paragraphs = out.split(/\n{2,}/);
+  const keptParas = paragraphs
+    .map((para) =>
+      para
+        .split(/(?<=[.!?])\s+/)
+        .filter((sent) => !hasUngrounded(sent))
+        .join(' ')
+        .trim()
+    )
+    .filter(Boolean);
+  const joined = keptParas.join('\n\n').trim();
+  return joined && !hasUngrounded(joined) ? joined : fallback || '';
 }
 
 export function extractBrainProhibitedContentFlags({ brand = null, confirmedFacts = [] } = {}) {
@@ -647,6 +672,23 @@ export async function evaluateQualityGate({
     warnings.push(
       `Possible category drift detected (${driftHits.map((d) => `"${d}"`).join(', ')}) — verify alignment with confirmed Brand Brain facts.`
     );
+  }
+
+  // Z180: Detect unverified external citation URLs inside STRATEGY deliverables not present in Brain or permitted research evidenceRefs.
+  if (objectType === 'STRATEGY') {
+    const evidenceText = normalizeStrings(payload.evidenceRefs).join(' ').toLowerCase();
+    const allowedUrlCorpus = `${confirmedCorpus}\n${evidenceText}`;
+    const bodyWithoutRefs = collectObjectText('STRATEGY', { ...payload, evidenceRefs: [] });
+    const citedUrls = Array.from(new Set(bodyWithoutRefs.match(/https?:\/\/[^\s)"'<>]+/gi) || []));
+    const inventedUrls = citedUrls.filter((u) => {
+      const clean = u.replace(/[.,;]+$/, '').toLowerCase();
+      return !allowedUrlCorpus.includes(clean);
+    });
+    if (inventedUrls.length > 0) {
+      warnings.push(
+        `Unverified citation URL(s) in strategy (${inventedUrls.map((u) => `"${u}"`).join(', ')}) — not present in confirmed Brand Brain facts or permitted research.`
+      );
+    }
   }
 
   // 4. Third-party reference leakage check (flag if deliverable copies a unique marker claim verbatim from competitor/third-party upload without framing)

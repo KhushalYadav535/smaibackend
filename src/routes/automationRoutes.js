@@ -291,11 +291,14 @@ router.post('/brands/:brandId/autonomy/evaluate', requireRole('OWNER', 'ADMIN', 
 router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
   const input = z.object({ active: z.boolean(), reason: z.string().optional() }).parse(req.body || {});
+  // Z181: Preserve operator-entered halt reason verbatim (trimmed) across brand record and held queue jobs.
+  const cleanReason = String(input.reason || '').trim();
+  const effectiveReason = input.active ? cleanReason || 'Paused by operator' : cleanReason || 'Resumed';
   const updated = await toggleBrandKillSwitch({
     tenantId: req.auth.tenantId,
     brandId: brand.id,
     active: input.active,
-    reason: input.reason || '',
+    reason: effectiveReason,
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
@@ -304,10 +307,11 @@ router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async
   let heldCount = 0;
   let unheldCount = 0;
   let stillHeldCount = 0;
+  const holdReasonMsg = `Held by emergency brand kill switch: ${effectiveReason}`;
   if (input.active) {
     const held = await prisma.publishJob.updateMany({
       where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'QUEUED' },
-      data: { status: 'HELD', holdReason: `Held by emergency brand kill switch: ${input.reason || 'Paused by operator'}` },
+      data: { status: 'HELD', holdReason: holdReasonMsg },
     });
     heldCount = held.count;
   } else {
@@ -328,25 +332,28 @@ router.post('/brands/:brandId/kill-switch', requireRole('OWNER', 'ADMIN'), async
       where: { tenantId: req.auth.tenantId, brandId: brand.id, status: 'HELD' },
     });
   }
-  res.json({ brand: updated, heldCount, unheldCount, stillHeldCount });
+  res.json({ brand: updated, reason: updated?.killSwitchReason || effectiveReason, holdReason: input.active ? holdReasonMsg : null, heldCount, unheldCount, stillHeldCount });
 });
 
 router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, res) => {
   const input = z.object({ active: z.boolean(), reason: z.string().optional() }).parse(req.body || {});
+  const cleanReason = String(input.reason || '').trim();
+  const effectiveReason = input.active ? cleanReason || 'Paused globally by owner' : cleanReason || 'Resumed';
   const tenant = await toggleTenantKillSwitch({
     tenantId: req.auth.tenantId,
     active: input.active,
-    reason: input.reason || '',
+    reason: effectiveReason,
     userId: req.auth.userId,
     correlationId: req.correlationId,
   });
   let heldCount = 0;
   let unheldCount = 0;
   let stillHeldCount = 0;
+  const holdReasonMsg = `Held by tenant-wide emergency kill switch: ${effectiveReason}`;
   if (input.active) {
     const held = await prisma.publishJob.updateMany({
       where: { tenantId: req.auth.tenantId, status: 'QUEUED' },
-      data: { status: 'HELD', holdReason: `Held by tenant-wide emergency kill switch: ${input.reason || 'Paused globally'}` },
+      data: { status: 'HELD', holdReason: holdReasonMsg },
     });
     heldCount = held.count;
   } else {
@@ -372,7 +379,7 @@ router.post('/tenant/kill-switch', requireRole('OWNER', 'ADMIN'), async (req, re
       where: { tenantId: req.auth.tenantId, status: 'HELD' },
     });
   }
-  res.json({ tenant, heldCount, unheldCount, stillHeldCount });
+  res.json({ tenant, reason: tenant?.killSwitchReason || effectiveReason, holdReason: input.active ? holdReasonMsg : null, heldCount, unheldCount, stillHeldCount });
 });
 
 router.get('/brands/:brandId/daily-digest', async (req, res) => {
