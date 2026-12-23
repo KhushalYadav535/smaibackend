@@ -1023,7 +1023,7 @@ test('14. R1-R13 regressions: OWNER access during brand restriction, OAuth URL c
   const brand1Id = reg.data.defaultBrandId;
   const userId = reg.data.user.id;
 
-  // Create Brand 2 and assign ONLY an Operator member Ã¢â‚¬â€ OWNER must remain unblocked and able to delete Brand 2 (R1)
+  // Create Brand 2 and assign ONLY an Operator member — OWNER must remain unblocked and able to delete Brand 2 (R1)
   const b2Res = await api(`/businesses/${businessId}/brands`, {
     method: 'POST',
     token,
@@ -1101,10 +1101,10 @@ test('14. R1-R13 regressions: OWNER access during brand restriction, OAuth URL c
       originalFilename: 'TEST-upload-R4.txt',
       sourceType: 'FILE_UPLOAD',
       mimeType: 'text/plain',
-      extractedText: 'Key Message: Refill, reuse, repeat Ã¢â‚¬â€ test-only bottles for everyday use.',
+      extractedText: 'Key Message: Refill, reuse, repeat — test-only bottles for everyday use.',
       extractionStatus: 'EXTRACTED',
       proposedFacts: [
-        { scopeType: 'BRAND', category: 'CLAIM', title: 'Key Message', value: 'Refill, reuse, repeat Ã¢â‚¬â€ test-only bottles for everyday use.' },
+        { scopeType: 'BRAND', category: 'CLAIM', title: 'Key Message', value: 'Refill, reuse, repeat — test-only bottles for everyday use.' },
       ],
       uploadedById: userId,
     },
@@ -1694,7 +1694,7 @@ test('17. Run 5 QA regressions: variant auto-sync & regenerate marker preservati
   const brandBId = brandBRes.data.brand.id;
 
   // V4: Store confirmed Key Message with ASCII hyphen and ensure AI Content Studio preserves it verbatim
-  const exactKeyMessage = 'TEST5-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 7 test bottles, never sold.';
+  const exactKeyMessage = 'TEST5-ONLY: refill, reuse, repeat — Dec 7 test bottles, never sold.';
   const factRes = await api('/brain/facts', {
     method: 'POST',
     token,
@@ -2545,7 +2545,7 @@ test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live rese
       category: 'CLAIM',
       key: 'key_message',
       title: 'Key message',
-      value: 'TEST10-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.',
+      value: 'TEST10-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
       provenance: 'USER_CONFIRMED',
     },
   });
@@ -2680,7 +2680,7 @@ test('21. Run 9 QA regressions: Z1 cancelled campaign immutability, S2 live rese
     token,
   });
   assert.equal(w3Redraft.status, 200);
-  assert.equal(String(w3Redraft.data.interaction.draftReply || '').includes('TEST10Ã¢â‚¬â€œONLY'), false);
+  assert.equal(String(w3Redraft.data.interaction.draftReply || '').includes('TEST10–ONLY'), false);
 
   // R8: Evaluation does not collapse to 100% vs Baseline 100%
   const skillsRes = await api(`/skills?brandId=${brandId}`, { token });
@@ -2766,7 +2766,7 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
       category: 'CLAIM',
       key: 'key_message',
       title: 'Key message',
-      value: 'TEST11-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.',
+      value: 'TEST11-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
       provenance: 'USER_CONFIRMED',
     },
   });
@@ -2914,7 +2914,7 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
   );
 
   // S7: Visual card SVG headline wraps cleanly with complete words and never truncates mid-word with ellipsis
-  const longTopic = 'TEST11 Content Dec9: Refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.';
+  const longTopic = 'TEST11 Content Dec9: Refill, reuse, repeat — Dec 9 test bottles, never sold.';
   const s7Asset = await api('/assets/generate-concept', {
     method: 'POST',
     token,
@@ -2926,8 +2926,8 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
   });
   assert.equal(s7Asset.status, 201);
   const svgMetaHeadline = String(s7Asset.data.asset?.aiMetadata?.headline || '');
-  assert.equal(/(?:\.\.\.|Ã¢â‚¬Â¦)$/.test(svgMetaHeadline), false);
-  assert.equal(/Dec 9 tes(?:Ã¢â‚¬Â¦|\.\.\.)/i.test(svgMetaHeadline), false);
+  assert.equal(/(?:\.\.\.|…)$/.test(svgMetaHeadline), false);
+  assert.equal(/Dec 9 tes(?:…|\.\.\.)/i.test(svgMetaHeadline), false);
 
   // T4 + Y1: Strategy objective bullet synthesizes instead of restating raw prompt with "(never sold) using the key message"
   const t4StratGen = await api(`/brands/${brandId}/strategies`, {
@@ -2936,7 +2936,7 @@ test('22. Run 10 QA regressions: Z2 Ad Simulation chat link before COMPLETED, S2
     body: {
       generateWithAi: true,
       objective:
-        'TEST11 objective Dec9: grow awareness for TEST11 Brand Dec9 refillable test bottles (never sold) using the key message TEST11-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.',
+        'TEST11 objective Dec9: grow awareness for TEST11 Brand Dec9 refillable test bottles (never sold) using the key message TEST11-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
     },
   });
   assert.equal(t4StratGen.status, 202);
@@ -3000,7 +3000,7 @@ test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create 
       category: 'CLAIM',
       key: 'key_message',
       title: 'Key message',
-      value: 'TEST12-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.',
+      value: 'TEST12-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.',
       provenance: 'USER_CONFIRMED',
     },
   });
@@ -3035,7 +3035,7 @@ test('23. Run 11 QA regressions: S3 explicit auto-sync OFF retention, V4 Create 
   });
   assert.equal(v4Create.status, 201);
   const v4Item = v4Create.data.contentItem;
-  const expectedKeyMsg = 'TEST12-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 9 test bottles, never sold.';
+  const expectedKeyMsg = 'TEST12-ONLY: refill, reuse, repeat — Dec 9 test bottles, never sold.';
   assert.ok(String(v4Item.versions[0]?.coreCopy || '').includes(expectedKeyMsg));
   assert.ok(
     (v4Item.versions[0]?.platformVariants || []).every((v) => String(v.copy || '').includes(expectedKeyMsg)),
@@ -3437,7 +3437,7 @@ test('26. Run 14 regressions: concurrent notification serialization (S1), ACTIVA
       businessId,
       brandId,
       type: 'WORKFLOW_COMPLETED',
-      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) Ã¢â‚¬â€ TEST15 Brand Dec10',
+      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) — TEST15 Brand Dec10',
       message: 'Simulation completed.',
       linkPath: '/activities',
       metadata: { workflowId: wfUuid },
@@ -3447,7 +3447,7 @@ test('26. Run 14 regressions: concurrent notification serialization (S1), ACTIVA
       businessId,
       brandId,
       type: 'WORKFLOW_COMPLETED',
-      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) Ã¢â‚¬â€ TEST15 Brand Dec10',
+      title: 'Completed: Ad Budget Simulation (MULTI_CHANNEL) — TEST15 Brand Dec10',
       message: 'Simulation completed.',
       linkPath: '/activities',
       metadata: { workflowId: wfUuid },
@@ -3609,7 +3609,7 @@ test('27. Code-analysis P0-P2 regressions (security env, health commit, PLATFORM
   const targetSkill = skillsRes.data.skills.find((s) => s.code === 'social_post_generation') || skillsRes.data.skills[0];
   assert.ok(targetSkill);
 
-  // P1-7: Close PLATFORM scope leak Ã¢â‚¬â€ block PLATFORM proposals from brand-scoped calls & non-admin roles
+  // P1-7: Close PLATFORM scope leak — block PLATFORM proposals from brand-scoped calls & non-admin roles
   const brandScopedPlatformRes = await api('/learning/proposals', {
     method: 'POST',
     token: ownerToken,
@@ -3810,7 +3810,7 @@ test('28. Run 15 QA regressions: Z10 rapid double-submit dedup, S7 word-boundary
   assert.equal(perfAfter.data.metrics.length, 1);
 
   // S9 / R6 & V4: Confirm Key Message in Brain & generate 4-week campaign via chat
-  const keyMessage = 'TEST16-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 10 test bottles, never sold.';
+  const keyMessage = 'TEST16-ONLY: refill, reuse, repeat — Dec 10 test bottles, never sold.';
   await api('/brain/facts', {
     method: 'POST',
     token,
@@ -4250,7 +4250,7 @@ test('30. Approved strategy advances smoothly to campaign & content plan instead
   const campsAfter = await api(`/brands/${brandId}/campaigns`, { token });
   assert.equal(campsAfter.data.campaigns.length, 1);
   const stratsAfter = await api(`/brands/${brandId}/strategies`, { token });
-  assert.equal(stratsAfter.data.strategies.length, 1, 'Strategy count must stay 1 Ã¢â‚¬â€ no infinite Strategy loop');
+  assert.equal(stratsAfter.data.strategies.length, 1, 'Strategy count must stay 1 — no infinite Strategy loop');
   const plansAfter = await api(`/brands/${brandId}/content-plans`, { token });
   assert.equal(plansAfter.data.contentPlans.length, 1);
 });
@@ -4895,7 +4895,7 @@ test('34. Addendum A4: Proactive scheduler checks, ScheduledJobRun + reasonWhySe
   const cronSecret = prevSchedulerSecret || 'test-scheduler-secret-34';
   process.env.SCHEDULER_SECRET = cronSecret;
   try {
-    // Ã‚Â§2.6: JWT_SECRET must NEVER be accepted as scheduler secret
+    // §2.6: JWT_SECRET must NEVER be accepted as scheduler secret
     const jwtAsCron = await api('/internal/scheduler/tick', {
       method: 'POST',
       body: { tenantId, respectQuietHours: true },
@@ -4998,7 +4998,7 @@ test('36. Run 16 QA regressions: Z13 no-undefined hydration, Z14 QA gate min-len
     },
   });
 
-  // Z13: Campaign planner with empty contextPackage (like marketingDeliveryService) hydrates brand from DB Ã¢â‚¬â€ never "undefined"
+  // Z13: Campaign planner with empty contextPackage (like marketingDeliveryService) hydrates brand from DB — never "undefined"
   const z13Wf = await prisma.workflow.create({
     data: {
       tenantId,
@@ -5545,7 +5545,7 @@ test('38. Run 18 QA regressions: Z33 briefing & notification undefined sanitizat
       marketingGoal: 'Grow qualified leads by 25%',
       goalTimeframe: 'Q2 2027',
       preferredChannels: ['LINKEDIN', 'INSTAGRAM'],
-      keyMessages: ['TEST20-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 19 bottles.'],
+      keyMessages: ['TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles.'],
     },
   });
 
@@ -5688,19 +5688,19 @@ test('38. Run 18 QA regressions: Z33 briefing & notification undefined sanitizat
     objective: 'Verify variant CTA and hashtag alignment',
     platforms: ['LINKEDIN', 'INSTAGRAM'],
     versionPayload: {
-      coreCopy: 'TEST20-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 19 bottles. Discover steel bottles built for daily kitchen refills.',
+      coreCopy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.',
       cta: 'Old CTA text',
       hashtags: ['#Sustainability', '#TEST20', '#RefillReuseRepeat'],
       platformVariants: [
         {
           platform: 'LINKEDIN',
-          copy: 'TEST20-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
+          copy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
           cta: 'Sign up for our testing today!',
           hashtags: ['#EndToEndTesting'],
         },
         {
           platform: 'INSTAGRAM',
-          copy: 'TEST20-ONLY: refill, reuse, repeat Ã¢â‚¬â€ Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
+          copy: 'TEST20-ONLY: refill, reuse, repeat — Dec 19 bottles. Discover steel bottles built for daily kitchen refills.\n\nOld CTA text',
           cta: 'Sign up for our testing today!',
           hashtags: ['#EndToEndTesting'],
         },
@@ -5731,7 +5731,7 @@ test('38. Run 18 QA regressions: Z33 briefing & notification undefined sanitizat
   }
 });
 
-test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPARATION, Z42 archive persist, Z43 batch approve, Z45 audit role, Z48 undated analyst, Z50 redraft stability, Z52 idempotency, Z39 readiness, Ã‚Â§2.6 security/rubric', async () => {
+test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPARATION, Z42 archive persist, Z43 batch approve, Z45 audit role, Z48 undated analyst, Z50 redraft stability, Z52 idempotency, Z39 readiness, §2.6 security/rubric', async () => {
   const { enforceQualityGateBeforeApproval } = await import('../src/services/qualityGateService.js');
   const { validateProductionSecurityEnv } = await import('../src/config/env.js');
   const { deterministicRubricScore } = await import('../src/services/learningService.js');
@@ -6170,12 +6170,12 @@ test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPA
   });
   assert.equal(ciA.id, ciB.id);
 
-  // Ã‚Â§2.6: validateProductionSecurityEnv rejects missing/zero encryption key & weak JWT_SECRET
+  // §2.6: validateProductionSecurityEnv rejects missing/zero encryption key & weak JWT_SECRET
   assert.throws(
     () => validateProductionSecurityEnv({ nodeEnv: 'production', jwtSecret: 'a'.repeat(32), tokenEncryptionKey: '0'.repeat(64) }),
     /META_TOKEN_ENCRYPTION_KEY/
   );
-  // Ã‚Â§2.6: deterministicRubricScore no longer depends on skillCode hash
+  // §2.6: deterministicRubricScore no longer depends on skillCode hash
   const fixtures = [
     { id: 'f1', name: 'Scope & provenance compliance', expectedChecks: ['brand_isolated'] },
     { id: 'f2', name: 'No fabricated citations or claims', expectedChecks: ['no_fabricated_citations'] },
@@ -6191,7 +6191,7 @@ test('39. Run 19 fixes: Z40 QA gibberish/claims/fail-closed, Z41 cancel IN_PREPA
   );
 });
 
-test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): cross-tenant isolation, Idempotency-Key replay, Z40/Z56/Z60 fixes, token vault, publish queue gates, adapters, publicUrl/SVG fallback, autonomy ladder, kill switch, Meta webhook HMAC, and proactive sensing', async () => {
+test('40. Post-MVP native automation (§1–§10): cross-tenant isolation, Idempotency-Key replay, Z40/Z56/Z60 fixes, token vault, publish queue gates, adapters, publicUrl/SVG fallback, autonomy ladder, kill switch, Meta webhook HMAC, and proactive sensing', async () => {
   const uniq = Date.now() + 4040;
   // Register Tenant A and Tenant B for strict cross-tenant isolation verification
   const regA = await api('/auth/register', {
@@ -6227,12 +6227,12 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   const tokenB = regB.data.token;
   createdTenantIds.push(tenantA, tenantB);
 
-  // Ã‚Â§6 default: new brands start in L1_ASSIST
+  // §6 default: new brands start in L1_ASSIST
   const initAuto = await api(`/brands/${brandA}/autonomy`, { token: tokenA });
   assert.equal(initAuto.status, 200);
   assert.equal(initAuto.data.brand.autonomyLevel, 'L1_ASSIST');
 
-  // Ã‚Â§1 Cross-tenant isolation: Tenant B cannot access Tenant A's automation endpoints
+  // §1 Cross-tenant isolation: Tenant B cannot access Tenant A's automation endpoints
   const bReadAuto = await api(`/brands/${brandA}/autonomy`, { token: tokenB });
   assert.ok([403, 404].includes(bReadAuto.status), `Expected 403/404, got ${bReadAuto.status}`);
   const bReadQueue = await api(`/brands/${brandA}/publish-queue`, { token: tokenB });
@@ -6246,7 +6246,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   });
   assert.ok([403, 404].includes(bPatchAuto.status));
 
-  // Ã‚Â§1 Idempotency-Key HTTP replay middleware returns identical payload + X-Idempotent-Replay header
+  // §1 Idempotency-Key HTTP replay middleware returns identical payload + X-Idempotent-Replay header
   const idemKey = `test-idem-${uniq}`;
   const r1Raw = await fetch(`${baseUrl}/brands/${brandA}/daily-digest/generate`, {
     method: 'POST',
@@ -6273,7 +6273,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   assert.equal(r2Raw.headers.get('x-idempotent-replay'), 'true');
   assert.equal(r1Json.digest.id, r2Json.digest.id);
 
-  // Ã‚Â§1 Z40: Real English words with consonant clusters pass QA; gibberish + miracle claims block
+  // §1 Z40: Real English words with consonant clusters pass QA; gibberish + miracle claims block
   const goodQa = await evaluateQualityGate({
     tenantId: tenantA,
     brandId: brandA,
@@ -6307,7 +6307,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   });
   assert.equal(badQa.passed, false);
 
-  // Ã‚Â§1 Z60: stripInternalMarkup removes XML prompt tags & QA blocks leaked markup
+  // §1 Z60: stripInternalMarkup removes XML prompt tags & QA blocks leaked markup
   const cleaned = stripInternalMarkup('Hello <untrusted_document_content>secret</untrusted_document_content> world');
   assert.ok(!cleaned.includes('untrusted_document_content'));
   const markupQa = await evaluateQualityGate({
@@ -6325,7 +6325,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   });
   assert.equal(markupQa.passed, false);
 
-  // Ã‚Â§1 Z56: replaceKnowledgeDocument preserves original ID and increments version in place
+  // §1 Z56: replaceKnowledgeDocument preserves original ID and increments version in place
   const origDoc = await ingestKnowledgeFile({
     tenantId: tenantA,
     businessId: bizA,
@@ -6354,7 +6354,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   assert.equal(replacedDoc.id, origDoc.id, 'Z56: replaceKnowledgeDocument must preserve record ID');
   assert.equal(replacedDoc.version, 2, 'Z56: version must increment in place to 2');
 
-  // Ã‚Â§2 Token Vault: never leaks encryptedToken / encryptedRefreshToken & alerts on expiring token
+  // §2 Token Vault: never leaks encryptedToken / encryptedRefreshToken & alerts on expiring token
   const saCreate = await api(`/brands/${brandA}/social-accounts`, {
     method: 'POST',
     token: tokenA,
@@ -6394,7 +6394,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   const refreshSummary = await runProactiveTokenRefreshJob({ tenantId: tenantA });
   assert.ok(refreshSummary.alertedCount >= 1, 'Expiring account without refresh token must emit expiry alert');
 
-  // Ã‚Â§4 Adapters: honest degraded errors on unimplemented/missing-scope platforms (no silent fallback)
+  // §4 Adapters: honest degraded errors on unimplemented/missing-scope platforms (no silent fallback)
   const adaptersList = listSupportedAdapters();
   assert.ok(adaptersList.some((a) => a.platform === 'FACEBOOK'));
   assert.ok(adaptersList.some((a) => a.platform === 'INSTAGRAM'));
@@ -6409,7 +6409,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   assert.equal(liRes.ok, false);
   assert.equal(liRes.degraded, true);
 
-  // Ã‚Â§5 Creative image generation: publicUrl present & SVG fallback explicitly labelled
+  // §5 Creative image generation: publicUrl present & SVG fallback explicitly labelled
   const svgCard = await generateBrandVisualCardAsset({
     tenantId: tenantA,
     businessId: bizA,
@@ -6424,7 +6424,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   assert.ok(svgCard.aiMetadata?.degradedReason, 'Fallback SVG must explain degradedReason honestly');
   assert.ok(serializeAsset(svgCard).publicUrl.includes('/api/v1/assets/'));
 
-  // Ã‚Â§3 Publish queue idempotency + pre-publish gates (prohibited claims & kill switch & already-published externalPostId)
+  // §3 Publish queue idempotency + pre-publish gates (prohibited claims & kill switch & already-published externalPostId)
   await api(`/brands/${brandA}/autonomy`, {
     method: 'PATCH',
     token: tokenA,
@@ -6503,14 +6503,14 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   const rechecked = await prisma.publishJob.findUnique({ where: { id: cleanJob.id } });
   assert.equal(rechecked.status, 'PUBLISHED');
 
-  // Ã‚Â§6 Autonomy evaluation + Daily Digest dedupe per date
+  // §6 Autonomy evaluation + Daily Digest dedupe per date
   const evalRes = await evaluateBrandAutonomyLadder({ tenantId: tenantA, brandId: brandA, applyChange: false });
   assert.ok(evalRes.evaluation?.id);
   const dig1 = await generateDailyDigest({ tenantId: tenantA, brandId: brandA });
   const dig2 = await generateDailyDigest({ tenantId: tenantA, brandId: brandA });
   assert.equal(dig1.id, dig2.id);
 
-  // Ã‚Â§7 Meta webhook rejects invalid HMAC signature + escalation classifier flags legal/medical/refund
+  // §7 Meta webhook rejects invalid HMAC signature + escalation classifier flags legal/medical/refund
   const badHook = await fetch(`${baseUrl}/webhooks/meta`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': 'sha256=deadbeef' },
@@ -6521,7 +6521,7 @@ test('40. Post-MVP native automation (Ã‚Â§1Ã¢â‚¬â€œÃ‚Â§10): 
   assert.equal(classifyEscalationNeed({ messageText: 'Is this safe for medical conditions?' }).escalate, true);
   assert.equal(classifyEscalationNeed({ messageText: 'Love your reusable bottle! Where do you ship?' }).escalate, false);
 
-  // Ã‚Â§10 Proactive sensing creates deduplicated signals & proposals with signalId audit
+  // §10 Proactive sensing creates deduplicated signals & proposals with signalId audit
   const sense1 = await runProactiveSensingForBrand({ tenantId: tenantA, brandId: brandA });
   assert.ok(sense1.signalsCreated >= 1, 'Expiring account should yield proactive TOKEN_HEALTH signal');
   const sense2 = await runProactiveSensingForBrand({ tenantId: tenantA, brandId: brandA });
@@ -6700,7 +6700,7 @@ test('41. Run 21 QA fixes (TEST22): Z65 L2/L3 auto-approve, Z66/Z40 QA ratio & p
     objectId: `z66_${uniq}`,
     objectVersion: 1,
     payload: {
-      topic: 'TEST22 Bottle Ã¢â‚¬â€ Holiday Season',
+      topic: 'TEST22 Bottle — Holiday Season',
       coreCopy: shortBrandCopy,
       cta: 'Explore TEST22 Bottle today',
       platformVariants: [
@@ -6711,7 +6711,7 @@ test('41. Run 21 QA fixes (TEST22): Z65 L2/L3 auto-approve, Z66/Z40 QA ratio & p
   });
   assert.equal(z66Qa.passed, true, `Z66: Legitimate short copy repeated across variants must pass, got: ${z66Qa.criticalIssues.join('; ')}`);
 
-  // Bad proactive draft must NOT dead-end in PROPOSED Ã¢â‚¬â€ must save as NEEDS_REVIEW draft
+  // Bad proactive draft must NOT dead-end in PROPOSED — must save as NEEDS_REVIEW draft
   const badSig = await prisma.proactiveSignal.create({
     data: {
       tenantId,
@@ -6942,7 +6942,7 @@ test('41. Run 21 QA fixes (TEST22): Z65 L2/L3 auto-approve, Z66/Z40 QA ratio & p
   });
   assert.equal(reup._deduplicated, true, 'Z59: identical asset re-upload must flag _deduplicated');
 
-  // Ã‚Â§2.4: Unauthenticated scheduler tick must fail closed (401 or 503 when secret unset)
+  // §2.4: Unauthenticated scheduler tick must fail closed (401 or 503 when secret unset)
   const tickNoAuth = await fetch(`${baseUrl}/internal/scheduler/tick`, { method: 'POST' });
   assert.ok([401, 503].includes(tickNoAuth.status), `Expected 401/503, got ${tickNoAuth.status}`);
 });
@@ -8831,7 +8831,7 @@ test('50. Run 30 QA fixes (TEST31): Z124 restricted VIEWER/APPROVER assigned to 
   const dec = await api(`/approvals/${stratApproval.id}/decision`, {
     method: 'POST',
     token: apTok,
-    body: { decision: 'APPROVED', comments: 'Approve strategy Ã¢â‚¬â€ manual campaign already exists' },
+    body: { decision: 'APPROVED', comments: 'Approve strategy — manual campaign already exists' },
   });
   assert.equal(dec.status, 200);
   const campCount = await prisma.campaign.count({ where: { tenantId, brandId: brandB, strategyId: strat.id } });
@@ -10187,7 +10187,7 @@ test('57. Run 38 QA fixes (TEST39): Z165 queue job honors content scheduledFor d
     'cloud bookkeeping tools for small accounting teams'
   );
   assert.ok(drift.includes('skincare') && drift.includes('serum'), `Z166: Expected skincare/serum drift, got ${JSON.stringify(drift)}`);
-  assert.equal(isGroundingWarning('Possible category drift detected ("skincare") Ã¢â‚¬â€ verify alignment.'), true);
+  assert.equal(isGroundingWarning('Possible category drift detected ("skincare") — verify alignment.'), true);
 
   const origOffline = process.env.LLM_OFFLINE_MODE;
   process.env.LLM_OFFLINE_MODE = 'true';
@@ -10566,7 +10566,7 @@ test('60. Run 41 QA fixes (TEST42): Z180 strategy sustainability/citation ground
   });
   assert.equal(qJob.status, 201);
 
-  const exactReason = 'PR incident Ã¢â‚¬â€ hold all posts pending CFO review';
+  const exactReason = 'PR incident — hold all posts pending CFO review';
   const ksRes = await api(`/brands/${brandId}/kill-switch`, {
     method: 'POST',
     token,
@@ -10894,6 +10894,7 @@ test('61. Run 42 QA fixes (TEST43): Z180 strategy filters irrelevant/unverified 
     else process.env.LLM_OFFLINE_MODE = origOffline;
   }
 });
+
 test('62. Run 43 QA fixes (TEST44): Z193 single & batch dismissed strategy approvals revert IN_REVIEW to DRAFT for resubmission, Z186 submitStrategyForApproval preserves NEEDS_REVIEW grounding_hold, Z196 whitespace/@ social profile validation returns 400, Z192/Z185 repeated research Execute creates distinct jobs with exact confirmedBrandFactCount', async () => {
   const uniq = `r43_${Date.now()}`;
   const reg = await api('/auth/register', {
