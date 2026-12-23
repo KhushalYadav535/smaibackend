@@ -479,8 +479,8 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
   const input = z
     .object({
       platform: z.enum(['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X', 'YOUTUBE']),
-      accountHandle: z.string().min(1),
-      displayName: z.string().min(1),
+      accountHandle: z.string().trim().min(1, 'Account handle is required.'),
+      displayName: z.string().trim().min(1, 'Display name is required.'),
       accessToken: z.string().optional(),
       refreshToken: z.string().optional(),
       externalAccountId: z.string().optional(),
@@ -491,7 +491,10 @@ router.post('/brands/:brandId/social-accounts', requireRole('OWNER', 'ADMIN', 'O
     .parse(req.body);
 
   const trimmedHandle = input.accountHandle.trim();
-  const bareHandle = trimmedHandle.replace(/^@+/, '');
+  const bareHandle = trimmedHandle.replace(/^@+/, '').trim();
+  if (!bareHandle) {
+    throw new ValidationError('Enter a valid social account handle (not empty or "@" only).');
+  }
   const handleCandidates = Array.from(
     new Set([trimmedHandle, bareHandle, bareHandle ? `@${bareHandle}` : ''].filter(Boolean))
   );

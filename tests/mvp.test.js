@@ -10894,3 +10894,159 @@ test('61. Run 42 QA fixes (TEST43): Z180 strategy filters irrelevant/unverified 
     else process.env.LLM_OFFLINE_MODE = origOffline;
   }
 });
+
+test('62. Run 43 QA fixes (TEST44): Z193 single & batch dismissed strategy approvals revert IN_REVIEW to DRAFT for resubmission, Z186 submitStrategyForApproval preserves NEEDS_REVIEW grounding_hold, Z196 whitespace/@ social profile validation returns 400, Z192/Z185 repeated research Execute creates distinct jobs with exact confirmedBrandFactCount', async () => {
+  const uniq = `r43_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST44 Tenant ${uniq}`,
+      name: 'Run43 Owner',
+      email: `r43_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run43 Biz ${uniq}`,
+      brandName: `Run43Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Z196: Reject empty, whitespace-only, and bare "@" social profile inputs with HTTP 400
+  for (const badBody of [
+    { platform: 'LINKEDIN', displayName: '   ', accountHandle: '@validhandle' },
+    { platform: 'LINKEDIN', displayName: 'Valid Brand', accountHandle: '   ' },
+    { platform: 'LINKEDIN', displayName: 'Valid Brand', accountHandle: '@' },
+  ]) {
+    const badRes = await api(`/brands/${brandId}/social-accounts`, { method: 'POST', token, body: badBody });
+    assert.equal(badRes.status, 400, `Z196: Expected 400 for ${JSON.stringify(badBody)}, got ${badRes.status}`);
+  }
+
+  // Z186 + Z193: Strategy with ungrounded sustainability + fake citation holds NEEDS_REVIEW across submit,
+  // and reverts IN_REVIEW -> DRAFT on BOTH single withdraw (DELETE) and batch dismiss (WITHDRAWN)
+  const strat = await createStrategyRecord({
+    tenantId,
+    businessId,
+    brandId,
+    title: 'Q2 Ops Growth Strategy',
+    userId,
+    versionPayload: {
+      executiveSummary: 'Our carbon-neutral zero-waste launch cited at https://fake-z186.example/doc drives growth.',
+      positioning: 'Practical coordination software for small ops teams.',
+      valueProposition: 'Clear task tracking for service businesses.',
+      objectives: ['Publish helpful weekly guides for operators.'],
+      evidenceRefs: [],
+    },
+    submitForApproval: false,
+  });
+  assert.equal(strat.versions[0].qualityGateStatus, 'NEEDS_REVIEW');
+
+  // First submit -> IN_REVIEW & qualityGateStatus MUST STAY NEEDS_REVIEW (Z186)
+  const sub1 = await api(`/strategies/${strat.id}/submit`, { method: 'POST', token });
+  assert.equal(sub1.status, 200);
+  const stratAfterSub1 = await prisma.marketingStrategy.findUnique({
+    where: { id: strat.id },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  assert.equal(stratAfterSub1.status, 'IN_REVIEW');
+  assert.equal(stratAfterSub1.versions[0].qualityGateStatus, 'NEEDS_REVIEW', 'Z186: submit must preserve NEEDS_REVIEW');
+  assert.ok(
+    (stratAfterSub1.versions[0].qualityChecks || []).some((qc) => qc.check === 'grounding_hold' && qc.status === 'WARN'),
+    'Z186: submit must preserve grounding_hold WARN check'
+  );
+
+  // Single dismiss (DELETE /approvals/:id) -> reverts strategy & version to DRAFT (Z193)
+  const appId1 = sub1.data.approval.id;
+  const delApp = await api(`/approvals/${appId1}`, { method: 'DELETE', token });
+  assert.equal(delApp.status, 200);
+  const stratAfterWithdraw1 = await prisma.marketingStrategy.findUnique({
+    where: { id: strat.id },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  assert.equal(stratAfterWithdraw1.status, 'DRAFT', 'Z193: single withdraw must revert strategy to DRAFT');
+  assert.equal(stratAfterWithdraw1.versions[0].status, 'DRAFT');
+
+  // Resubmit -> IN_REVIEW, then batch dismiss (WITHDRAWN) -> reverts again to DRAFT (Z193)
+  const sub2 = await api(`/strategies/${strat.id}/submit`, { method: 'POST', token });
+  assert.equal(sub2.status, 200);
+  const appId2 = sub2.data.approval.id;
+  const batchDismiss = await api('/approvals/batch-decision', {
+    method: 'POST',
+    token,
+    body: { approvalIds: [appId2], decision: 'WITHDRAWN' },
+  });
+  assert.equal(batchDismiss.status, 200);
+  assert.equal(batchDismiss.data.succeededCount, 1);
+  const stratAfterWithdraw2 = await prisma.marketingStrategy.findUnique({
+    where: { id: strat.id },
+    include: { versions: { orderBy: { version: 'desc' } } },
+  });
+  assert.equal(stratAfterWithdraw2.status, 'DRAFT', 'Z193: batch withdraw must revert strategy to DRAFT');
+  assert.equal(stratAfterWithdraw2.versions[0].status, 'DRAFT');
+
+  // Z192 + Z185: Seed 5 active confirmed facts + 1 archived fact; execute research twice -> 2 distinct jobs with exact count 5
+  for (let i = 1; i <= 5; i += 1) {
+    await prisma.brainFact.create({
+      data: {
+        tenantId,
+        businessId,
+        brandId,
+        scopeType: 'BRAND',
+        category: 'PROFILE',
+        key: `z185_r43_${i}`,
+        title: `Confirmed Fact ${i}`,
+        value: `Verified operational detail ${i}.`,
+        origin: 'CLIENT_SUPPLIED',
+        provenance: 'USER_CONFIRMED',
+        isArchived: false,
+        confidence: 0.9,
+      },
+    });
+  }
+  await prisma.brainFact.create({
+    data: {
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category: 'PROFILE',
+      key: 'z185_r43_arch',
+      title: 'Archived Excluded Fact',
+      value: 'Should not be counted.',
+      origin: 'CLIENT_SUPPLIED',
+      provenance: 'USER_CONFIRMED',
+      isArchived: true,
+      confidence: 0.9,
+    },
+  });
+
+  const origOffline = process.env.LLM_OFFLINE_MODE;
+  process.env.LLM_OFFLINE_MODE = 'true';
+  try {
+    const r1 = await api(`/brands/${brandId}/research-jobs`, {
+      method: 'POST',
+      token,
+      body: { category: 'MARKET_INDUSTRY', question: 'Operator scheduling demand benchmark' },
+    });
+    const r2 = await api(`/brands/${brandId}/research-jobs`, {
+      method: 'POST',
+      token,
+      body: { category: 'MARKET_INDUSTRY', question: 'Operator scheduling demand benchmark' },
+    });
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.notEqual(r1.data.job.id, r2.data.job.id, 'Z192: retry must create a new distinct research job');
+    assert.equal(r1.data.confirmedBrandFactCount, 5, 'Z185: must report exact confirmedBrandFactCount 5');
+    assert.ok(
+      (r1.data.job.gaps || []).some((g) => /5 confirmed Brand Brain fact/i.test(g)),
+      `Z185: gap must expose exact 5 confirmed facts, got: ${JSON.stringify(r1.data.job.gaps)}`
+    );
+  } finally {
+    if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
+    else process.env.LLM_OFFLINE_MODE = origOffline;
+  }
+});

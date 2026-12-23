@@ -503,7 +503,7 @@ export async function executePermittedResearch({
     brandId,
   });
 
-  // Z185: Use exact getBrandContextPackage eligibility rules and count ALL confirmed Brain facts (never cap at take: 4).
+  // Z185: Always compute exact confirmed Brand Brain fact count using getBrandContextPackage eligibility rules (never cap at take: 4).
   const confirmedFactWhere = {
     tenantId,
     brandId,
@@ -512,18 +512,16 @@ export async function executePermittedResearch({
     origin: { not: 'THIRD_PARTY_REFERENCE' },
     OR: [{ origin: { not: 'AGENCY_GENERATED' } }, { provenance: 'USER_CONFIRMED' }],
   };
-  const [confirmedBrandFactCount, confirmedBrandFacts] =
+  const confirmedBrandFactCount = await prisma.brainFact.count({ where: confirmedFactWhere });
+  const confirmedBrandFacts =
     fetchedSources.length === 0
-      ? await Promise.all([
-          prisma.brainFact.count({ where: confirmedFactWhere }),
-          prisma.brainFact.findMany({
-            where: confirmedFactWhere,
-            orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
-            take: 4,
-            select: { title: true, value: true, category: true },
-          }),
-        ])
-      : [0, []];
+      ? await prisma.brainFact.findMany({
+          where: confirmedFactWhere,
+          orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
+          take: 4,
+          select: { title: true, value: true, category: true },
+        })
+      : [];
 
   const now = new Date();
   const todayIso = now.toISOString().slice(0, 10);
@@ -545,6 +543,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     category,
     question,
     brandContextSummary,
+    confirmedBrandFactCount,
     confirmedBrandFacts,
     fetchedWebExcerpts: fetchedSources,
     specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
@@ -696,11 +695,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         ? `No live external web sources returned; synthesized from ${confirmedBrandFactCount} confirmed Brand Brain fact(s). Add external reference URLs for third-party citations.`
         : 'No live external web sources returned and 0 confirmed Brand Brain facts are recorded for this brand. Add confirmed facts or public reference URLs in Business & Brands.'
       : null;
+  const normalizeFactCountText = (text) =>
+    String(text || '').replace(
+      /\b\d+\s+confirmed\s+(?:brand\s+)?brain\s+fact(?:\(s\)|s)?\b/gi,
+      `${confirmedBrandFactCount} confirmed Brand Brain fact(s)`
+    );
   const completedGaps = Array.from(
     new Set([
       ...partialErrorGaps,
       ...(brainFactGap ? [brainFactGap] : []),
-      ...(result.data.gaps || []).map(sanitizeCutoffDates),
+      ...(result.data.gaps || []).map((g) => normalizeFactCountText(sanitizeCutoffDates(g))),
     ])
   );
   const completedJob = await prisma.researchJob.update({
@@ -723,9 +727,9 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     action: 'RESEARCH_JOB_EXECUTED',
     objectType: 'RESEARCH_JOB',
     objectId: completedJob.id,
-    details: { category, findingsCount: createdFindings.length },
+    details: { category, findingsCount: createdFindings.length, confirmedBrandFactCount },
     correlationId,
   });
 
-  return { allowed: true, job: completedJob, findings: createdFindings };
+  return { allowed: true, job: completedJob, findings: createdFindings, confirmedBrandFactCount };
 }

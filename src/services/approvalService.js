@@ -137,6 +137,65 @@ export async function createApprovalRequest({
   return approval;
 }
 
+// Z193: Revert an IN_REVIEW deliverable back to DRAFT whenever its approval is withdrawn/dismissed so it can be edited or resubmitted.
+export async function revertWithdrawnObjectToDraft({ tx, approval, tenantId }) {
+  if (!approval || !tenantId) return null;
+  if (approval.objectType === 'STRATEGY') {
+    const strategy = await tx.marketingStrategy.findFirst({
+      where: { id: approval.objectId, tenantId },
+    });
+    if (strategy && strategy.status === 'IN_REVIEW' && strategy.currentVersion === approval.objectVersion) {
+      await tx.strategyVersion.updateMany({
+        where: { strategyId: strategy.id, version: approval.objectVersion, status: 'IN_REVIEW' },
+        data: { status: 'DRAFT' },
+      });
+      return tx.marketingStrategy.update({
+        where: { id: strategy.id },
+        data: { status: 'DRAFT' },
+      });
+    }
+  } else if (approval.objectType === 'CAMPAIGN') {
+    const campaign = await tx.campaign.findFirst({
+      where: { id: approval.objectId, tenantId },
+    });
+    if (campaign && campaign.status === 'IN_REVIEW' && campaign.currentVersion === approval.objectVersion) {
+      await tx.campaignVersion.updateMany({
+        where: { campaignId: campaign.id, version: approval.objectVersion, status: 'IN_REVIEW' },
+        data: { status: 'DRAFT' },
+      });
+      return tx.campaign.update({
+        where: { id: campaign.id },
+        data: { status: 'DRAFT' },
+      });
+    }
+  } else if (approval.objectType === 'CONTENT_PLAN') {
+    const plan = await tx.contentPlan.findFirst({
+      where: { id: approval.objectId, tenantId },
+    });
+    if (plan && plan.status === 'IN_REVIEW' && plan.version === approval.objectVersion) {
+      return tx.contentPlan.update({
+        where: { id: plan.id },
+        data: { status: 'DRAFT' },
+      });
+    }
+  } else if (approval.objectType === 'CONTENT') {
+    const content = await tx.contentItem.findFirst({
+      where: { id: approval.objectId, tenantId },
+    });
+    if (content && content.status === 'IN_REVIEW' && content.currentVersion === approval.objectVersion) {
+      await tx.contentVersion.updateMany({
+        where: { contentItemId: content.id, version: approval.objectVersion, status: 'IN_REVIEW' },
+        data: { status: 'DRAFT' },
+      });
+      return tx.contentItem.update({
+        where: { id: content.id },
+        data: { status: 'DRAFT' },
+      });
+    }
+  }
+  return null;
+}
+
 export async function decideApproval({
   tenantId,
   approvalId,
@@ -279,6 +338,8 @@ export async function decideApproval({
           ? 'APPROVED'
           : decision === 'CHANGES_REQUESTED'
           ? 'CHANGES_REQUESTED'
+          : decision === 'WITHDRAWN'
+          ? 'DRAFT'
           : 'CANCELLED';
 
       await tx.campaignVersion.updateMany({
@@ -303,6 +364,8 @@ export async function decideApproval({
           ? 'APPROVED'
           : decision === 'CHANGES_REQUESTED'
           ? 'CHANGES_REQUESTED'
+          : decision === 'WITHDRAWN'
+          ? 'DRAFT'
           : 'REJECTED';
 
       sourceObjectForNextStage = await tx.contentPlan.update({

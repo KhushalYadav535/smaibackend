@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { prisma } from '../config/db.js';
 import { authenticate, requireRole } from '../middleware/auth.js';
 import { assertBrandScope, getAccessibleBrandIds } from '../middleware/scope.js';
-import { decideApproval, resolveApprovalNotifications } from '../services/approvalService.js';
+import { decideApproval, resolveApprovalNotifications, revertWithdrawnObjectToDraft } from '../services/approvalService.js';
 import { syncAndCleanupNotifications } from '../services/auditService.js';
 import { cancelWorkflowChain, pauseWorkflowChain, resumeWorkflowChain } from '../services/marketingDeliveryService.js';
 import { runAllScheduledChecks } from '../services/schedulerService.js';
@@ -193,6 +193,7 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
       comments: z.string().optional(),
       activateStrategy: z.boolean().optional(),
       advanceChain: z.boolean().optional(),
+      acknowledgeVisualWarnings: z.boolean().optional(),
     })
     .parse(req.body || {});
 
@@ -213,9 +214,12 @@ router.post('/approvals/batch-decision', requireRole('OWNER', 'ADMIN', 'APPROVER
         if (!['OWNER', 'ADMIN', 'APPROVER', 'OPERATOR'].includes(req.auth.role)) {
           throw new Error('Insufficient permissions to dismiss approval.');
         }
-        await prisma.approval.update({
-          where: { id: existingApproval.id },
-          data: { status: 'WITHDRAWN' },
+        await prisma.$transaction(async (tx) => {
+          await tx.approval.update({
+            where: { id: existingApproval.id },
+            data: { status: 'WITHDRAWN' },
+          });
+          await revertWithdrawnObjectToDraft({ tx, approval: existingApproval, tenantId: req.auth.tenantId });
         });
         await resolveApprovalNotifications({
           tenantId: req.auth.tenantId,
@@ -309,9 +313,13 @@ router.delete('/approvals/:approvalId', requireRole('OWNER', 'ADMIN', 'APPROVER'
   });
   if (!existing) throw new NotFoundError('Approval request not found.');
   await assertBrandScope(req.auth.tenantId, existing.brandId, req.auth.userId, req.auth.role);
-  const updated = await prisma.approval.update({
-    where: { id: existing.id },
-    data: { status: 'WITHDRAWN' },
+  const updated = await prisma.$transaction(async (tx) => {
+    const next = await tx.approval.update({
+      where: { id: existing.id },
+      data: { status: 'WITHDRAWN' },
+    });
+    await revertWithdrawnObjectToDraft({ tx, approval: existing, tenantId: req.auth.tenantId });
+    return next;
   });
   await resolveApprovalNotifications({
     tenantId: req.auth.tenantId,

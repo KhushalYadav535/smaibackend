@@ -349,6 +349,20 @@ export async function submitStrategyForApproval({ tenantId, strategyId, userId, 
     payload: { title: strategy.title, ...(latest || {}) },
   });
 
+  // Z186: Preserve NEEDS_REVIEW QA hold and grounding_hold check on submit instead of overwriting back to PASSED.
+  const submitGroundingWarnings = (Array.isArray(qa?.warnings) ? qa.warnings : []).filter((w) => isGroundingWarning(w));
+  const resolvedSubmitQaStatus =
+    qa?.qualityGateStatus === 'PASSED' && submitGroundingWarnings.length > 0
+      ? 'NEEDS_REVIEW'
+      : qa.qualityGateStatus;
+  const existingChecks = Array.isArray(latest?.qualityChecks) ? latest.qualityChecks : [];
+  const updatedQualityChecks = [
+    ...existingChecks.filter((q) => q?.check !== 'grounding_hold'),
+    ...(submitGroundingWarnings.length > 0
+      ? [{ check: 'grounding_hold', status: 'WARN', detail: submitGroundingWarnings.join(' | ') }]
+      : []),
+  ];
+
   await prisma.$transaction([
     prisma.marketingStrategy.update({
       where: { id: strategy.id },
@@ -356,7 +370,11 @@ export async function submitStrategyForApproval({ tenantId, strategyId, userId, 
     }),
     prisma.strategyVersion.updateMany({
       where: { strategyId: strategy.id, version: strategy.currentVersion },
-      data: { status: 'IN_REVIEW', qualityGateStatus: qa.qualityGateStatus },
+      data: {
+        status: 'IN_REVIEW',
+        qualityGateStatus: resolvedSubmitQaStatus,
+        qualityChecks: updatedQualityChecks,
+      },
     }),
   ]);
 
