@@ -5,7 +5,12 @@ import { getBrandContextPackage } from './brainService.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { recordAudit } from './auditService.js';
 import { normalizeTextDashesAgainstTargets } from './contentService.js';
-import { extractBrainProhibitedContentFlags, sanitizeProhibitedClaims } from './qualityGateService.js';
+import {
+  checkProhibitedObjectiveClaims,
+  extractBrainProhibitedContentFlags,
+  sanitizeProhibitedClaims,
+  sanitizeStaleCurrentDates,
+} from './qualityGateService.js';
 import { NotFoundError } from '../utils/errors.js';
 
 const ResponseClassificationSchema = z.object({
@@ -89,8 +94,14 @@ export async function generateDraftForInteraction({
     }),
   ]);
 
+  const now = new Date();
+  const todayIso = now.toISOString().slice(0, 10);
+  const todayReadable = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+  const currentMonthYear = now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
   const respBrainFlags = extractBrainProhibitedContentFlags({ brand: ctx.brand, confirmedFacts: ctx.confirmedFacts });
   const systemPrompt = `You are the Engagement Agent for "${ctx.brand.name}".
+Current date: ${todayReadable} (${todayIso}). NEVER invent outdated years (like 2023 or 2024) when referring to current/latest replies, offers, or schedules — always use ${currentMonthYear} if referencing today's date.
 ${skill ? `Active Skill Instructions (v${skill.version}, ${skill.scope}): ${skill.instructions}` : ''}
 ${respBrainFlags.rawGuidelines.length ? `PROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${respBrainFlags.rawGuidelines.join(' | ')}` : ''}
 ${respBrainFlags.prohibitTestimonials ? '- STRICTLY FORBIDDEN: Do NOT use or mention testimonials, UGC, user quotes, customer stories, reviews, or social-proof phrasing in draftReply — not even in negation phrases like "we do not use testimonials". Simply state confirmed facts directly.' : ''}
@@ -113,6 +124,8 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   }`;
 
   const userPrompt = JSON.stringify({
+    currentDate: todayIso,
+    currentMonthYear,
     brandName: ctx.brand.name,
     brandDescription: ctx.brand.description || '',
     toneOfVoice: ctx.brand.toneOfVoice || 'Professional and helpful',
@@ -257,9 +270,14 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   ];
   finalDraftReply = normalizeTextDashesAgainstTargets(finalDraftReply, verbatimDashTargets);
 
-  // Z159 / Z163: Enforce Brand Brain prohibited-claim sanitizer on response drafts including direct negation mentions ("we don't use testimonials or exclusivity")
+  // Z159 / Z163 / Z201 / Z202 / Z209: Enforce Brand Brain prohibited-claim sanitizer + critical claim guard + current server date sanitizer
   const fallbackSafeReply = `Thanks for reaching out, ${interaction.authorName}! Happy to share confirmed details from ${ctx.brand.name}. Please DM us your questions so our team can help directly.`;
   finalDraftReply = sanitizeProhibitedClaims(finalDraftReply, respBrainFlags, fallbackSafeReply, { stripDirectMentions: true });
+  const badGuarantee = checkProhibitedObjectiveClaims(finalDraftReply);
+  if (badGuarantee) {
+    finalDraftReply = fallbackSafeReply;
+  }
+  finalDraftReply = sanitizeStaleCurrentDates(finalDraftReply, now);
   const sanitizedTopic = sanitizeProhibitedClaims(result.data.topic, respBrainFlags, interaction.messageText.slice(0, 70), { stripDirectMentions: true });
 
   // Z104: Post-LLM grounding check — flag ungrounded logistics/commitment specifics & enforce honest uncertaintyNotes

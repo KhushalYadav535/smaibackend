@@ -632,7 +632,7 @@ router.get('/content/:contentId/export', async (req, res) => {
   const acknowledgeVisualWarnings = String(req.query.acknowledgeVisualWarnings || '').toLowerCase() === 'true';
   if (assetWarnings.length > 0 && !acknowledgeVisualWarnings) {
     throw new ValidationError(
-      `Export held due to visual QA warning(s): ${assetWarnings.join(' | ')}. Replace the flagged asset or confirm with acknowledgeVisualWarnings=true.`,
+      `Export held due to visual QA warning(s): ${assetWarnings.join(' | ')}. Replace the flagged asset or tick "Acknowledge AI visual QA warning(s)" in the Export dialog to proceed.`,
       assetWarnings
     );
   }

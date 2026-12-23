@@ -14,25 +14,34 @@ const router = Router();
 router.use(authenticate);
 
 router.get('/activities', async (req, res) => {
-  const { brandId, status } = req.query;
+  const { brandId, status, limit, offset } = req.query;
   if (brandId) {
     await assertBrandScope(req.auth.tenantId, String(brandId), req.auth.userId);
   }
+  const parsedLimit = Number.parseInt(String(limit ?? ''), 10);
+  const effectiveLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 50;
+  const parsedOffset = Number.parseInt(String(offset ?? ''), 10);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
-  const [workflows, standaloneEvents] = await Promise.all([
+  const whereClause = {
+    tenantId: req.auth.tenantId,
+    ...(brandId ? { brandId: String(brandId) } : {}),
+    ...(status ? { status: String(status) } : {}),
+  };
+
+  const [workflows, totalActivities, standaloneEvents] = await Promise.all([
     prisma.workflow.findMany({
-      where: {
-        tenantId: req.auth.tenantId,
-        ...(brandId ? { brandId: String(brandId) } : {}),
-        ...(status ? { status: String(status) } : {}),
-      },
+      where: whereClause,
       include: {
         brand: { select: { id: true, name: true } },
         tasks: { orderBy: { stepOrder: 'asc' } },
         events: { orderBy: { createdAt: 'desc' }, take: 5 },
       },
       orderBy: { updatedAt: 'desc' },
+      take: effectiveLimit,
+      skip: effectiveOffset,
     }),
+    prisma.workflow.count({ where: whereClause }),
     prisma.activityEvent.findMany({
       where: {
         tenantId: req.auth.tenantId,
@@ -43,7 +52,16 @@ router.get('/activities', async (req, res) => {
     }),
   ]);
 
-  res.json({ activities: workflows, activityEvents: standaloneEvents });
+  res.json({
+    activities: workflows,
+    activityEvents: standaloneEvents,
+    meta: {
+      total: totalActivities,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      hasMore: effectiveOffset + workflows.length < totalActivities,
+    },
+  });
 });
 
 router.get('/activities/:activityId', async (req, res) => {
@@ -403,11 +421,23 @@ router.get('/notifications', async (req, res) => {
     notifications.push({ ...n, title: cleanTitle, message: cleanMessage });
   }
 
+  const parsedLimit = Number.parseInt(String(req.query.limit ?? ''), 10);
+  const effectiveLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : 50;
+  const parsedOffset = Number.parseInt(String(req.query.offset ?? ''), 10);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+
+  const paged = notifications.slice(effectiveOffset, effectiveOffset + effectiveLimit);
   res.json({
-    notifications,
+    notifications: paged,
     unreadCount,
     totalCount: notifications.length,
     scope: requestedBrandId && !scopeAll ? 'brand' : 'all',
+    meta: {
+      total: notifications.length,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      hasMore: effectiveOffset + paged.length < notifications.length,
+    },
   });
 });
 
@@ -436,13 +466,15 @@ router.post('/notifications/read-all', requireRole('OWNER', 'ADMIN', 'OPERATOR',
 });
 
 router.get('/audit-logs', async (req, res) => {
-  const { brandId, scope, limit } = req.query;
+  const { brandId, scope, limit, offset } = req.query;
   const isTenantScope = scope === 'tenant' || !brandId;
   const isWorkspaceAdmin = ['OWNER', 'ADMIN'].includes(req.auth.role);
   const parsedLimit = Number.parseInt(String(limit ?? ''), 10);
   const defaultLimit = 200;
   const effectiveLimit =
     Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 500) : defaultLimit;
+  const parsedOffset = Number.parseInt(String(offset ?? ''), 10);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
 
   let whereClause = { tenantId: req.auth.tenantId };
   let activeBrandId = null;
@@ -470,6 +502,7 @@ router.get('/audit-logs', async (req, res) => {
       where: whereClause,
       orderBy: { createdAt: 'desc' },
       take: effectiveLimit,
+      skip: effectiveOffset,
     }),
     prisma.auditLog.count({ where: whereClause }),
     activeBrandId
@@ -485,8 +518,10 @@ router.get('/audit-logs', async (req, res) => {
     meta: {
       scope: isTenantScope ? 'tenant' : 'brand',
       limit: effectiveLimit,
+      offset: effectiveOffset,
       returnedCount: logs.length,
       totalInScope,
+      hasMore: effectiveOffset + logs.length < totalInScope,
       activeBrandCount,
       workspaceCount,
     },

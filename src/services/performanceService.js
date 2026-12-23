@@ -87,6 +87,56 @@ export async function importPerformanceMetrics({
   }
 
   const validPlatforms = ['LINKEDIN', 'FACEBOOK', 'INSTAGRAM', 'X'];
+  const rowErrors = [];
+  const validatedRows = [];
+  const nonNegIntFields = ['impressions', 'reach', 'engagements', 'reactions', 'comments', 'shares', 'clicks', 'linkClicks', 'link_clicks', 'followersGained', 'followers_gained', 'leads'];
+  const nonNegFloatFields = ['spend'];
+
+  normalizedRows.forEach((r, idx) => {
+    const rowNum = idx + 1;
+    const rawPlatform = String(r?.platform ?? '').toUpperCase().trim();
+    const labelStr = String(r?.label ?? r?.post ?? r?.campaign ?? '').trim();
+    if (!labelStr) {
+      rowErrors.push(`Row ${rowNum}: missing label (campaign or post name).`);
+    }
+    const platform = rawPlatform || 'LINKEDIN';
+    if (rawPlatform && !validPlatforms.includes(rawPlatform)) {
+      rowErrors.push(`Row ${rowNum}: invalid platform "${rawPlatform}" (allowed: ${validPlatforms.join(', ')}).`);
+    }
+    for (const field of nonNegIntFields) {
+      const rawVal = r?.[field];
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') continue;
+      const num = Number(rawVal);
+      if (!Number.isFinite(num) || num < 0) {
+        rowErrors.push(`Row ${rowNum}: invalid ${field} "${rawVal}" (must be a non-negative number).`);
+      }
+    }
+    for (const field of nonNegFloatFields) {
+      const rawVal = r?.[field];
+      if (rawVal === undefined || rawVal === null || String(rawVal).trim() === '') continue;
+      const num = Number(rawVal);
+      if (!Number.isFinite(num) || num < 0) {
+        rowErrors.push(`Row ${rowNum}: invalid ${field} "${rawVal}" (must be a non-negative number).`);
+      }
+    }
+    if (r?.periodStart) {
+      const ps = new Date(r.periodStart);
+      if (Number.isNaN(ps.getTime())) {
+        rowErrors.push(`Row ${rowNum}: invalid periodStart date "${r.periodStart}".`);
+      }
+    }
+    if (r?.periodEnd) {
+      const pe = new Date(r.periodEnd);
+      if (Number.isNaN(pe.getTime())) {
+        rowErrors.push(`Row ${rowNum}: invalid periodEnd date "${r.periodEnd}".`);
+      }
+    }
+    validatedRows.push({ r, platform: validPlatforms.includes(platform) ? platform : 'LINKEDIN', labelStr });
+  });
+
+  if (rowErrors.length > 0) {
+    throw new ValidationError(`Metric import validation failed: ${rowErrors.join(' | ')}`, rowErrors);
+  }
 
   const result = await prisma.$transaction(async (tx) => {
     const metricImport = await tx.metricImport.create({
@@ -99,15 +149,13 @@ export async function importPerformanceMetrics({
         periodStart: start,
         periodEnd: end,
         currency,
-        rowCount: normalizedRows.length,
+        rowCount: validatedRows.length,
         importedById: userId,
       },
     });
 
     const createdMetrics = [];
-    for (const r of normalizedRows) {
-      const rawPlatform = String(r.platform || 'LINKEDIN').toUpperCase().trim();
-      const platform = validPlatforms.includes(rawPlatform) ? rawPlatform : 'LINKEDIN';
+    for (const { r, platform, labelStr } of validatedRows) {
       const derived = computeDerivedMetrics(r);
 
       const m = await tx.performanceMetric.create({
@@ -119,7 +167,7 @@ export async function importPerformanceMetrics({
           platform,
           contentItemId: r.contentItemId || null,
           campaignId: r.campaignId || null,
-          label: r.label || r.post || r.campaign || `${platform} Entry`,
+          label: labelStr || `${platform} Entry`,
           periodStart: r.periodStart ? new Date(r.periodStart) : start,
           periodEnd: r.periodEnd ? new Date(r.periodEnd) : end,
           impressions: toOptionalInt(r.impressions),

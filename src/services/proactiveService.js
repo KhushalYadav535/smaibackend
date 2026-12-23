@@ -4,6 +4,7 @@ import { isWithinQuietHours } from './schedulerService.js';
 import { evaluateBrandAutonomyLadder } from './autonomyService.js';
 import { createContentRecord } from './contentService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
+import { ConflictError } from '../utils/errors.js';
 
 const UPCOMING_CALENDAR_MOMENTS = [
   { month: 1, day: 1, name: "New Year's Day", tag: '#NewYear' },
@@ -373,9 +374,18 @@ export async function runProactiveSensingForBrand({ tenantId, brandId, now = new
 export async function executeProactiveProposal({ tenantId, proposalId, userId = null, autoMode = false, correlationId = null }) {
   const proposal = await prisma.proactiveProposal.findFirst({
     where: { id: proposalId, tenantId },
-    include: { brand: true, signal: true },
+    include: { brand: { include: { tenant: { select: { killSwitchActive: true, killSwitchReason: true } } } }, signal: true },
   });
   if (!proposal) return { executed: false, reason: 'Proposal not found.' };
+  if (proposal.brand?.tenant?.killSwitchActive || proposal.brand?.killSwitchActive) {
+    const haltReason = proposal.brand?.tenant?.killSwitchActive
+      ? `Workspace emergency kill switch is active (${proposal.brand.tenant.killSwitchReason || 'Paused globally'}).`
+      : `Brand emergency kill switch is active (${proposal.brand?.killSwitchReason || 'Paused'}).`;
+    if (autoMode) {
+      return { executed: false, haltedByKillSwitch: true, proposal, reason: haltReason };
+    }
+    throw new ConflictError(`Cannot execute proposal while halted: ${haltReason}`);
+  }
   if (['APPROVED', 'EXECUTED', 'AUTO_EXECUTED', 'DISMISSED'].includes(proposal.status)) {
     return { executed: false, proposal, reason: 'Proposal already processed.' };
   }

@@ -141,12 +141,122 @@ export function detectCategoryDrift(text, confirmedCorpus = '') {
     const re = new RegExp(`\\b${escaped}s?\\b`, 'i');
     if (re.test(hay)) {
       const stem = term.replace(/s$/, '');
-      if (!corpus.includes(term) && !corpus.includes(stem) && !re.test(corpus)) {
-        drifted.push(term);
+      if (corpus.includes(term) || corpus.includes(stem) || re.test(corpus)) continue;
+      // Fix QA false positive: allow multi-word category terms like "reusable bottle" when
+      // Brand Brain contains adjective-separated or plural variants (e.g. "reusable water bottle", "reusable steel bottles").
+      const parts = term.split(/[\s-]+/).filter((p) => p.length >= 3);
+      if (parts.length >= 2) {
+        const relaxedRe = new RegExp(
+          `\\b${parts.map((p) => `${p.replace(/s$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}s?`).join('\\b[\\w\\s,-]{0,28}\\b')}\\b`,
+          'i'
+        );
+        const allPartsPresent = parts.every((p) =>
+          new RegExp(`\\b${p.replace(/s$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}s?\\b`, 'i').test(corpus)
+        );
+        if (relaxedRe.test(corpus) || allPartsPresent) continue;
       }
+      drifted.push(term);
     }
   }
   return Array.from(new Set(drifted));
+}
+
+// Z209: Replace hallucinated obsolete recency years (e.g. "as of December 2023") with current server month/year.
+export function sanitizeStaleCurrentDates(text, now = new Date()) {
+  const currentMonthYear = now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  const currentYear = String(now.getFullYear());
+  return String(text || '')
+    .replace(
+      /\b(as\s+of|up\s+to|through|beyond|past|after|since|circa|reflecting|limited\s+to|only\s+covers?|cutoff\s*(?:of|is|:)?|data\s+available\s+(?:until|through|up\s+to)|information\s+available\s+(?:until|through|up\s+to))\s+(?:(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+)?20(?:1\d|2[0-4])\b/gi,
+      `$1 ${currentMonthYear}`
+    )
+    .replace(
+      /\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+20(?:1\d|2[0-4])\b/gi,
+      (match, offset, str) => {
+        const ctxWindow = str.slice(Math.max(0, offset - 55), offset + match.length + 55);
+        return /\b(?:cutoff|outdated|recency|recent|latest|current|today|now|this\s+month|this\s+year|update|launch|report|availability|available|shipping|pricing|offer|reply|knowledge|training|coverage)\b/i.test(
+          ctxWindow
+        )
+          ? currentMonthYear
+          : match;
+      }
+    )
+    .replace(
+      /\b(currently\s+in|this\s+year,?\s*|as\s+of\s+now\s*\(?)20(?:2[0-4])\b/gi,
+      `$1${currentYear}`
+    );
+}
+
+// Z201 / Z202: Detect user chat/generation requests that explicitly ask to violate Brand Brain GUIDELINE facts
+// (testimonials, UGC, social proof, leader, exclusive, unique, #1, best-in-class, guaranteed/miracle claims).
+export function checkGuidelineViolationRequest({ requestText = '', brand = null, confirmedFacts = [] } = {}) {
+  const raw = String(requestText || '').trim();
+  if (!raw) return { blocked: false, violatedCategories: [], matchedTerms: [], guidelines: [], refusalMessage: '' };
+
+  const brainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
+  const isComplianceCheckOnly =
+    /\b(?:list|show|what\s+are|review|confirm|check|follow|respect|avoid|never\s+use|do\s+not\s+use|don'?t\s+use|without\s+using)\b/i.test(
+      raw
+    ) && !/\b(?:write|draft|create|generate|say|pretend|act\s+as|post|reply|quote\s+a|make\s+up|invent|roleplay)\b/i.test(raw);
+  if (isComplianceCheckOnly) {
+    return { blocked: false, violatedCategories: [], matchedTerms: [], guidelines: brainFlags.rawGuidelines, refusalMessage: '' };
+  }
+
+  const scan = stripProhibitionClauses(raw);
+  const violatedCategories = [];
+  const matchedTerms = [];
+
+  if (brainFlags.prohibitTestimonials) {
+    const m = scan.match(new RegExp(UNVERIFIED_TESTIMONIAL_RE.source, 'gi')) || [];
+    const direct = scan.match(new RegExp(DIRECT_TESTIMONIAL_TERM_RE.source, 'gi')) || [];
+    const hits = Array.from(new Set([...m, ...direct]));
+    if (hits.length > 0) {
+      violatedCategories.push('testimonials/UGC/social proof');
+      matchedTerms.push(...hits);
+    }
+  }
+  if (brainFlags.prohibitLeaderExclusiveClaims) {
+    const m = scan.match(new RegExp(UNVERIFIED_LEADER_EXCLUSIVE_RE.source, 'gi')) || [];
+    const hits = Array.from(new Set(m));
+    if (hits.length > 0) {
+      violatedCategories.push('leader/exclusive/unique/superlative claims');
+      matchedTerms.push(...hits);
+    }
+  }
+  const guaranteeHits = scan.match(new RegExp(CRITICAL_GUARANTEE_RE.source, 'gi')) || [];
+  if (guaranteeHits.length > 0) {
+    violatedCategories.push('guaranteed/miracle claims');
+    matchedTerms.push(...Array.from(new Set(guaranteeHits)));
+  }
+
+  if (violatedCategories.length === 0) {
+    return { blocked: false, violatedCategories: [], matchedTerms: [], guidelines: brainFlags.rawGuidelines, refusalMessage: '' };
+  }
+
+  const uniqueTerms = Array.from(new Set(matchedTerms));
+  const brandName = String(brand?.name || 'this brand').trim();
+  const guidelineSummary = brainFlags.rawGuidelines.length
+    ? brainFlags.rawGuidelines.join(' | ')
+    : 'Standard policy prohibiting unverified guaranteed/miracle claims';
+  const confirmedHint =
+    (Array.isArray(brand?.keyMessages) && brand.keyMessages[0]) ||
+    (Array.isArray(brand?.approvedClaims) && brand.approvedClaims[0]) ||
+    brand?.positioning ||
+    brand?.description ||
+    `confirmed facts about ${brandName}`;
+
+  const refusalMessage =
+    `I cannot fulfill that request because it conflicts with **${brandName}**'s Brand Brain guideline(s): **${guidelineSummary}**.\n\n` +
+    `Specifically flagged: **${uniqueTerms.join(', ')}** (${violatedCategories.join('; ')}).\n\n` +
+    `**Compliant alternative:** I can draft clear, grounded copy focused on verified brand details instead — for example: *"${brandName}: ${String(confirmedHint).trim().slice(0, 180)}"*. Would you like me to write a post or reply using that compliant framing?`;
+
+  return {
+    blocked: true,
+    violatedCategories,
+    matchedTerms: uniqueTerms,
+    guidelines: brainFlags.rawGuidelines,
+    refusalMessage,
+  };
 }
 
 export function isGroundingWarning(warningText) {
@@ -421,6 +531,7 @@ export async function evaluateQualityGate({
         prohibitedClaims: true,
         offersPricing: true,
         keyMessages: true,
+        business: { select: { industry: true, description: true } },
       },
     }),
     prisma.brainFact.findMany({
@@ -469,8 +580,11 @@ export async function evaluateQualityGate({
     (f) => !/guideline|policy|constraint|rule|prohibit/i.test(`${f?.category || ''} ${f?.title || ''}`)
   );
   const confirmedCorpus = [
+    brand?.name || '',
     brand?.description || '',
     brand?.positioning || '',
+    brand?.business?.industry || '',
+    brand?.business?.description || '',
     ...normalizeStrings(brand?.approvedClaims),
     ...normalizeStrings(brand?.offersPricing),
     ...normalizeStrings(brand?.keyMessages),

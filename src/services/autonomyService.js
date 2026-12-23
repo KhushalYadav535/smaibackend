@@ -167,8 +167,31 @@ export async function toggleTenantKillSwitch({ tenantId, active, reason = '', us
  * to recommend or apply autonomy ladder promotion/demotion (§6).
  */
 export async function evaluateBrandAutonomyLadder({ tenantId, brandId, windowDays = 30, applyChange = true, allowPromote = true, correlationId = null }) {
-  const brand = await prisma.brand.findFirst({ where: { id: brandId, tenantId } });
+  const [tenantRec, brand] = await Promise.all([
+    prisma.tenant.findUnique({ where: { id: tenantId }, select: { killSwitchActive: true, killSwitchReason: true } }),
+    prisma.brand.findFirst({ where: { id: brandId, tenantId } }),
+  ]);
   if (!brand) return null;
+  if (tenantRec?.killSwitchActive || brand.killSwitchActive) {
+    const reason = tenantRec?.killSwitchActive
+      ? `Held at ${brand.autonomyLevel} — workspace emergency kill switch is active (${tenantRec.killSwitchReason || 'Paused globally'}).`
+      : `Held at ${brand.autonomyLevel} — brand emergency kill switch is active (${brand.killSwitchReason || 'Paused'}).`;
+    const evaluation = await prisma.autonomyEvaluation.create({
+      data: {
+        tenantId,
+        brandId,
+        windowDays,
+        fromLevel: brand.autonomyLevel,
+        toLevel: brand.autonomyLevel,
+        action: 'HOLD',
+        reason,
+        qaPassRate: 0,
+        avgEditDistance: 0,
+        complaintRate: 0,
+      },
+    });
+    return { evaluation, applied: false, haltedByKillSwitch: true, level: brand.autonomyLevel };
+  }
 
   const since = new Date(Date.now() - windowDays * 24 * 3600 * 1000);
   const [qaChecks, contentItems, interactions, underperformingProposals] = await Promise.all([

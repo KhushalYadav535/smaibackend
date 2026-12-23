@@ -6,7 +6,13 @@ import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
 import { computeBrandReadiness } from './onboardingGateService.js';
-import { stripInternalMarkup } from './qualityGateService.js';
+import {
+  checkGuidelineViolationRequest,
+  extractBrainProhibitedContentFlags,
+  sanitizeProhibitedClaims,
+  sanitizeStaleCurrentDates,
+  stripInternalMarkup,
+} from './qualityGateService.js';
 import {
   AGENCY_MANAGER_CORE_PROMPT,
   buildCompactRelationshipPromptContext,
@@ -855,7 +861,36 @@ async function executeHandleAgencyConversationMessage({
       },
     }));
 
-  // 2. Classify intent, risk, and whether material clarification is needed
+  // 2. Z201 / Z202: Refuse requests that violate Brand Brain GUIDELINE facts before routing/LLM/workflow creation.
+  if (!regenerateReply) {
+    const guidelineGuard = checkGuidelineViolationRequest({
+      requestText: messageText,
+      brand: ctx.brand,
+      confirmedFacts: ctx.confirmedFacts,
+    });
+    if (guidelineGuard.blocked) {
+      const refusalMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: guidelineGuard.refusalMessage,
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          structuredPayload: {
+            type: 'GUIDELINE_REFUSAL',
+            violatedCategories: guidelineGuard.violatedCategories,
+            matchedTerms: guidelineGuard.matchedTerms,
+            guidelines: guidelineGuard.guidelines,
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: refusalMsg, workflow: null, guidelineBlocked: true };
+    }
+  }
+
+  // Classify intent, risk, and whether material clarification is needed
   const pivotSignals = isConsultativePivotMessage(messageText);
   // Z54: Keep onboarding / clarification answers bound to the asking stage (never hijack as PROFILE_UPDATE or AD_SIMULATION)
   const pendingClarification =
@@ -1593,7 +1628,18 @@ Remember:
       /(?:don't|do not|cannot|can't|unable to)\s+(?:have\s+access\s+to\s+live|provide\s+live|access\s+real-time)/i.test(textRes.text)
         ? formatResearchFallback()
         : textRes.text;
-    const finalReplyText = stripInternalMarkup(rawFinalReplyText);
+    const chatBrainFlags = extractBrainProhibitedContentFlags({
+      brand: ctx.brand,
+      confirmedFacts: ctx.confirmedFacts,
+    });
+    const finalReplyText = sanitizeStaleCurrentDates(
+      sanitizeProhibitedClaims(
+        stripInternalMarkup(rawFinalReplyText),
+        chatBrainFlags,
+        `Here is what I can confirm for **${ctx.brand.name}** within your Brand Brain guidelines: ${ctx.brand.positioning || ctx.brand.description || 'Let me know which grounded marketing detail you would like to focus on.'}`
+      ),
+      nowDate
+    );
 
     const contextualLinks = buildConsultativeLinks();
     const suggestedActions = buildSuggestedFollowUps();

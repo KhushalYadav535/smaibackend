@@ -109,18 +109,33 @@ router.post('/brands/:brandId/social-accounts/refresh-all', requireRole('OWNER',
 // ============================================================
 router.get('/brands/:brandId/publish-queue', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
-  const jobs = await prisma.publishJob.findMany({
-    where: { tenantId: req.auth.tenantId, brandId: brand.id },
-    orderBy: { createdAt: 'desc' },
-    take: 50,
-  });
-  const count = (status) => jobs.filter((j) => j.status === status).length;
-  const queued = count('QUEUED');
-  const publishing = count('PUBLISHING');
-  const held = count('HELD');
-  const failed = count('FAILED');
-  const published = count('PUBLISHED');
-  const cancelled = count('CANCELLED');
+  const parsedLimit = Number.parseInt(String(req.query.limit ?? ''), 10);
+  const effectiveLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 50;
+  const parsedOffset = Number.parseInt(String(req.query.offset ?? ''), 10);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+  const whereClause = { tenantId: req.auth.tenantId, brandId: brand.id };
+
+  const [jobs, totalJobs, grouped] = await Promise.all([
+    prisma.publishJob.findMany({
+      where: whereClause,
+      orderBy: { createdAt: 'desc' },
+      take: effectiveLimit,
+      skip: effectiveOffset,
+    }),
+    prisma.publishJob.count({ where: whereClause }),
+    prisma.publishJob.groupBy({
+      by: ['status'],
+      where: whereClause,
+      _count: { _all: true },
+    }),
+  ]);
+  const countMap = Object.fromEntries(grouped.map((g) => [g.status, g._count._all]));
+  const queued = countMap.QUEUED || 0;
+  const publishing = countMap.PUBLISHING || 0;
+  const held = countMap.HELD || 0;
+  const failed = countMap.FAILED || 0;
+  const published = countMap.PUBLISHED || 0;
+  const cancelled = countMap.CANCELLED || 0;
   res.json({
     jobs,
     counts: {
@@ -132,6 +147,12 @@ router.get('/brands/:brandId/publish-queue', async (req, res) => {
       cancelled,
       activeTotal: queued + publishing + held + failed,
       nonCancelledTotal: queued + publishing + held + failed + published,
+    },
+    meta: {
+      total: totalJobs,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      hasMore: effectiveOffset + jobs.length < totalJobs,
     },
   });
 });
@@ -441,20 +462,41 @@ router.post('/brands/:brandId/metrics/sync', requireRole('OWNER', 'ADMIN', 'OPER
 // ============================================================
 router.get('/brands/:brandId/proactive', async (req, res) => {
   const brand = await assertBrandScope(req.auth.tenantId, req.params.brandId, req.auth.userId, req.auth.role);
-  const [signals, proposals] = await Promise.all([
+  const parsedLimit = Number.parseInt(String(req.query.limit ?? ''), 10);
+  const effectiveLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 200) : 30;
+  const parsedOffset = Number.parseInt(String(req.query.offset ?? ''), 10);
+  const effectiveOffset = Number.isFinite(parsedOffset) && parsedOffset >= 0 ? parsedOffset : 0;
+  const whereClause = { tenantId: req.auth.tenantId, brandId: brand.id };
+
+  const [signals, proposals, signalsTotal, proposalsTotal] = await Promise.all([
     prisma.proactiveSignal.findMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      where: whereClause,
       orderBy: { detectedAt: 'desc' },
-      take: 30,
+      take: effectiveLimit,
+      skip: effectiveOffset,
     }),
     prisma.proactiveProposal.findMany({
-      where: { tenantId: req.auth.tenantId, brandId: brand.id },
+      where: whereClause,
       include: { signal: true },
       orderBy: { createdAt: 'desc' },
-      take: 30,
+      take: effectiveLimit,
+      skip: effectiveOffset,
     }),
+    prisma.proactiveSignal.count({ where: whereClause }),
+    prisma.proactiveProposal.count({ where: whereClause }),
   ]);
-  res.json({ signals, proposals });
+  res.json({
+    signals,
+    proposals,
+    meta: {
+      signalsTotal,
+      proposalsTotal,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      hasMoreSignals: effectiveOffset + signals.length < signalsTotal,
+      hasMoreProposals: effectiveOffset + proposals.length < proposalsTotal,
+    },
+  });
 });
 
 router.post('/brands/:brandId/proactive/sense', requireRole('OWNER', 'ADMIN', 'OPERATOR'), async (req, res) => {
