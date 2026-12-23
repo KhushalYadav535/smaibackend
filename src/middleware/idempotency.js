@@ -42,7 +42,11 @@ export function idempotencyMiddleware(req, res, next) {
     .then((existing) => {
       if (existing && existing.expiresAt > new Date()) {
         res.setHeader('X-Idempotent-Replay', 'true');
-        return res.status(existing.statusCode).json(existing.responseBody);
+        const replayBody =
+          existing.responseBody && typeof existing.responseBody === 'object' && !Array.isArray(existing.responseBody)
+            ? { ...existing.responseBody, idempotentReplay: true }
+            : existing.responseBody;
+        return res.status(existing.statusCode).json(replayBody);
       }
 
       const originalJson = res.json.bind(res);

@@ -21,6 +21,7 @@ import { getBrandContextPackage } from './brainService.js';
 import {
   extractBrainProhibitedContentFlags,
   sanitizeProhibitedClaims,
+  sanitizeStaleCurrentDates,
   stripUngroundedSustainabilityClaims,
 } from './qualityGateService.js';
 
@@ -389,11 +390,16 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
     );
     const formattedObjective = cleanObjectiveText;
 
+    const stratNow = new Date();
+    const stratDateIso = stratNow.toISOString().slice(0, 10);
+    const stratDateReadable = stratNow.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+    const stratMonthYear = stratNow.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
     const stratBrainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
     const stratProhibitedNote = stratBrainFlags.rawGuidelines.length
       ? `\nPROHIBITED / BRAND BRAIN GUIDELINES (STRICT): ${stratBrainFlags.rawGuidelines.join(' | ')}`
       : '';
-    const systemPrompt = `You are the Marketing Strategist specialist agent.
+    const systemPrompt = `You are the Marketing Strategist specialist agent. Current date: ${stratDateReadable} (${stratDateIso}).
+NEVER cite obsolete years (e.g., 2020–2024 or December 2023) when referencing current market timing, launches, or recency — always use ${stratMonthYear}.
 Develop a research-backed, actionable marketing strategy for "${brand.name}" grounded strictly in confirmed Brand Brain facts, permitted research findings, and any user-attached documents or creative assets.${stratProhibitedNote}
 ${stratBrainFlags.prohibitTestimonials ? 'STRICTLY FORBIDDEN: Do NOT include testimonials, UGC, UGC solicitation, user quotes, customer stories, reviews, or social-proof pillars/opportunities.' : ''}
 ${stratBrainFlags.prohibitLeaderExclusiveClaims ? 'STRICTLY FORBIDDEN: Do NOT claim or use words like "market leader", "industry leader", "leading brand", "leader", "#1", "exclusive", "exclusively", "exclusivity", "unique", "uniquely", "unique value", or unverified superlatives anywhere in ANY field (title, executiveSummary, positioning, valueProposition, objectives, rationale, channelRecommendations, audienceSegments, painPoints, assumptions, risks, priorities, measurementFramework).' : ''}
@@ -443,6 +449,8 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     ];
 
     const userPrompt = JSON.stringify({
+      currentDate: stratDateIso,
+      currentMonthYear: stratMonthYear,
       strategicGoal: formattedObjective,
       businessName: business.name,
       industry: business.industry,
@@ -667,10 +675,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       .join(' ')
       .toLowerCase();
     const sanitizeStrat = (txt, fb = '') =>
-      stripUngroundedSustainabilityClaims(
-        sanitizeProhibitedClaims(txt, stratBrainFlags, fb),
-        stratConfirmedCorpus,
-        fb
+      sanitizeStaleCurrentDates(
+        stripUngroundedSustainabilityClaims(
+          sanitizeProhibitedClaims(txt, stratBrainFlags, fb),
+          stratConfirmedCorpus,
+          fb
+        ),
+        stratNow
       );
     const polishedStratData = {
       ...rawStratData,

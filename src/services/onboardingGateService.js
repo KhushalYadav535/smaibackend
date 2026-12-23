@@ -299,6 +299,17 @@ export async function checkStageOnboardingGate({
     };
   }
 
+  if (stageUpper === 'RESEARCH' && !readiness.gates.research.ready) {
+    return {
+      allowed: false,
+      gateKey: 'research',
+      reason: 'RESEARCH_PERMISSIONS_DISABLED',
+      missing: readiness.gates.research.missing,
+      prompt: `External research is currently disabled for ${readiness.brandName}. ${readiness.gates.research.missing[0].question}`,
+      readiness,
+    };
+  }
+
   return {
     allowed: true,
     readiness,

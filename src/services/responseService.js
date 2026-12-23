@@ -6,6 +6,7 @@ import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import { recordAudit } from './auditService.js';
 import { normalizeTextDashesAgainstTargets } from './contentService.js';
 import {
+  checkGuidelineViolationRequest,
   checkProhibitedObjectiveClaims,
   extractBrainProhibitedContentFlags,
   sanitizeProhibitedClaims,
@@ -270,13 +271,28 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   ];
   finalDraftReply = normalizeTextDashesAgainstTargets(finalDraftReply, verbatimDashTargets);
 
-  // Z159 / Z163 / Z201 / Z202 / Z209: Enforce Brand Brain prohibited-claim sanitizer + critical claim guard + current server date sanitizer
-  const fallbackSafeReply = `Thanks for reaching out, ${interaction.authorName}! Happy to share confirmed details from ${ctx.brand.name}. Please DM us your questions so our team can help directly.`;
+  // Z159 / Z163 / Z201 / Z202 / Z209: Enforce Brand Brain prohibited-claim sanitizer + guideline-naming refusal/uncertainty note + server date sanitizer
+  const incomingGuidelineCheck = checkGuidelineViolationRequest({
+    requestText: interaction.messageText,
+    brand: ctx.brand,
+    confirmedFacts: ctx.confirmedFacts,
+  });
+  const guidelineListText = respBrainFlags.rawGuidelines.length
+    ? respBrainFlags.rawGuidelines.join(' | ')
+    : 'Brand Brain content guidelines';
+  const fallbackSafeReply = incomingGuidelineCheck.blocked
+    ? `Hi ${interaction.authorName}, thanks for reaching out to ${ctx.brand.name}. Per our brand guideline (${guidelineListText}), we share verified product facts rather than unverified testimonials or exclusivity claims. Please DM us if you would like confirmed details!`
+    : `Thanks for reaching out, ${interaction.authorName}! Happy to share confirmed details from ${ctx.brand.name}. Please DM us your questions so our team can help directly.`;
+  const preSanitizeReply = finalDraftReply;
   finalDraftReply = sanitizeProhibitedClaims(finalDraftReply, respBrainFlags, fallbackSafeReply, { stripDirectMentions: true });
   const badGuarantee = checkProhibitedObjectiveClaims(finalDraftReply);
   if (badGuarantee) {
     finalDraftReply = fallbackSafeReply;
   }
+  const replyWasGuidelineSanitized =
+    incomingGuidelineCheck.blocked ||
+    Boolean(badGuarantee) ||
+    finalDraftReply !== preSanitizeReply;
   finalDraftReply = sanitizeStaleCurrentDates(finalDraftReply, now);
   const sanitizedTopic = sanitizeProhibitedClaims(result.data.topic, respBrainFlags, interaction.messageText.slice(0, 70), { stripDirectMentions: true });
 
@@ -350,6 +366,19 @@ ${priorReply ? '- REDRAFT MODE: previousDraft is supplied. Generate a noticeably
   } else if (resolvedConfidence === 'HIGH' && isDismissiveUncertainty) {
     // Strip boilerplate "No uncertainty noted." so fully grounded HIGH replies stay clean.
     resolvedUncertainty = '';
+  }
+
+  // Z202: Explicitly name the violated Brand Brain guideline in uncertaintyNotes whenever response drafting refused/sanitized a guideline-restricted request or claim.
+  if (replyWasGuidelineSanitized) {
+    const guidelineNote = `Guideline enforced (${guidelineListText})${
+      incomingGuidelineCheck.matchedTerms.length
+        ? ` — flagged request term(s): ${incomingGuidelineCheck.matchedTerms.join(', ')}`
+        : ''
+    }. Reply uses compliant confirmed facts instead.`;
+    resolvedUncertainty = resolvedUncertainty ? `${guidelineNote} ${resolvedUncertainty}` : guidelineNote;
+    if (resolvedConfidence === 'HIGH') {
+      resolvedConfidence = 'MEDIUM';
+    }
   }
 
   // Z50: Keep classification (intent, topic, sentiment) stable across redrafts of the same interaction
