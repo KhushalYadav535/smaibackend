@@ -357,7 +357,21 @@ export async function executePermittedResearch({
       correlationId,
     });
 
-    return { allowed: false, job: blockedJob, findings: [] };
+    const allDisabled = !(
+      perm.generalWeb ||
+      perm.marketIndustry ||
+      perm.competitorResearch ||
+      perm.audienceTrends ||
+      (perm.specifiedWebsitesOnly && Array.isArray(perm.allowedDomains) && perm.allowedDomains.length > 0) ||
+      perm.connectedSocialData
+    );
+    return {
+      allowed: false,
+      reason: allDisabled ? 'RESEARCH_PERMISSIONS_DISABLED' : 'RESEARCH_CATEGORY_DISABLED',
+      blockedReason: permCheck.reason,
+      job: blockedJob,
+      findings: [],
+    };
   }
 
   // Enforce specifiedWebsitesOnly restriction

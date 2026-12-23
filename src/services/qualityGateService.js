@@ -24,9 +24,10 @@ export const UNVERIFIED_MONEY_ENV_CLAIM_RE =
 const DIRECT_TESTIMONIAL_TERM_RE =
   /\b(?:testimonials?|ugc|user[- ]generated\s+content|social[- ]?proof|endorsements?|(?:customer|user|client)\s+(?:reviews?|quotes?|stories))\b/i;
 
-// Z143 / Z141: Match ONLY genuine prohibition/disclaimer directive clauses (never generic "no" or "without" in claims!)
+// Z143 / Z141 / Z218: Match genuine prohibition/disclaimer directive clauses (never generic "no" or "without" inside positive claims).
+// Stops at sentence boundaries or before contrasting affirmative instructions (", instead/but/however/write/draft/create/generate").
 const PROHIBITION_CLAUSE_RE =
-  /\b(?:never\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|do\s+not\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|don'?t\s+(?:use|include|make|claim|solicit|publish|feature|share|promise|say|state|imply)|avoid\s+(?:using|including|making|claiming|soliciting|publishing|featuring|unverified)|prohibit(?:ed|s)?\s+(?:from\s+)?(?:using|including|making|claiming)|must\s+not\s+(?:use|include|make|claim|solicit)|should\s+not\s+(?:use|include|make|claim|solicit)|forbidden\s+to\s+(?:use|include|make|claim))\b[^.;!\n]{0,180}/gi;
+  /(?:["'“‘]\s*(?:never|do\s+not|don'?t|avoid|no)\b[^"'”’\n]{0,220}["'”’]|\b(?:never|do\s+not|don'?t|avoid|prohibit(?:ed|s)?(?:\s+from)?|must\s+not|should\s+not|cannot|can'?t|refrain\s+from)\s+(?:use|using|include|including|make|making|claim|claiming|solicit|soliciting|publish|publishing|feature|featuring|share|sharing|promise|promising|say|saying|state|stating|imply|implying|invent|inventing|fabricate|fabricating|create|creating|generate|generating|write|writing|add|adding|insert|inserting|mention|mentioning|cite|citing|reference|referencing|fake|faking|make\s+up|making\s+up|output|produce)\b(?:(?!(?:,\s*(?:but|however|instead|yet|now|please\s+(?:write|draft|create|generate|say|post|reply)|write|draft|create|generate|say|post|reply|pretend|act\s+as)\b))[^.;!\n]){0,180}|\bwithout\s+(?:using|including|making|claiming|inventing|fabricating|adding|soliciting|citing|mentioning|referencing|any\b)?(?:(?!(?:,\s*(?:but|however|instead|write|draft|create|generate|say|post|reply)\b))[^.;!\n]){0,120})/gi;
 
 export function stripProhibitionClauses(text) {
   return String(text || '').replace(PROHIBITION_CLAUSE_RE, ' ');
@@ -194,15 +195,15 @@ export function checkGuidelineViolationRequest({ requestText = '', brand = null,
   if (!raw) return { blocked: false, violatedCategories: [], matchedTerms: [], guidelines: [], refusalMessage: '' };
 
   const brainFlags = extractBrainProhibitedContentFlags({ brand, confirmedFacts });
+  // Z218: Strip prohibition/disclaimer clauses ("do not invent...", "without using...", quoted rules) BEFORE evaluating intent/terms.
+  const scan = stripProhibitionClauses(raw);
   const isComplianceCheckOnly =
-    /\b(?:list|show|what\s+are|review|confirm|check|follow|respect|avoid|never\s+use|do\s+not\s+use|don'?t\s+use|without\s+using)\b/i.test(
+    /\b(?:list|show|what\s+are|review|confirm|check|follow|respect|avoid|quote\s+(?:our|the|my|this|verbatim|key\s+message|guideline|rule|fact))\b/i.test(
       raw
-    ) && !/\b(?:write|draft|create|generate|say|pretend|act\s+as|post|reply|quote\s+a|make\s+up|invent|roleplay)\b/i.test(raw);
+    ) && !/\b(?:write|draft|create|generate|say|pretend|act\s+as|post|reply|quote\s+a\s+(?:customer|user|client)|make\s+up|invent|fabricate|roleplay)\b/i.test(scan);
   if (isComplianceCheckOnly) {
     return { blocked: false, violatedCategories: [], matchedTerms: [], guidelines: brainFlags.rawGuidelines, refusalMessage: '' };
   }
-
-  const scan = stripProhibitionClauses(raw);
   const violatedCategories = [];
   const matchedTerms = [];
 

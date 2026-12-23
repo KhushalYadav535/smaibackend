@@ -277,7 +277,10 @@ export async function runProactiveSensingForBrand({ tenantId, brandId, now = new
   }
 
   // 5. Trend & Competitor watch signal hook (only when research permissions allow!)
-  const perm = brand.researchPermissions;
+  // Z220: brand.researchPermissions is a Prisma 1-to-many array relation; unwrap first record.
+  const perm = Array.isArray(brand.researchPermissions)
+    ? brand.researchPermissions[0] || null
+    : brand.researchPermissions || null;
   if (perm?.audienceTrends || perm?.competitorResearch) {
     const trendKey = `trend:${brand.id}:${dateKey}`;
     const already = await prisma.proactiveSignal.findUnique({ where: { dedupeKey: trendKey } });

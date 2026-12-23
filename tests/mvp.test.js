@@ -11379,3 +11379,140 @@ test('64. Run 45 QA fixes (TEST47): Z209 strategy date sanitizer/injection, Z202
     else process.env.LLM_OFFLINE_MODE = origOffline;
   }
 });
+
+test('65. Run 46 QA fixes: Z218 chat over-block quotes/do-not-invent while still blocking real violations & Z220 research gate consistency across readiness/onboardingGate/researchService', async () => {
+  const { checkGuidelineViolationRequest } = await import('../src/services/qualityGateService.js');
+  const { computeBrandReadiness, checkStageOnboardingGate } = await import('../src/services/onboardingGateService.js');
+  const { executePermittedResearch } = await import('../src/services/researchService.js');
+
+  const brand = { name: 'TEST49 Brand', keyMessages: ['Refill, reuse, repeat.'] };
+  const confirmedFacts = [
+    {
+      category: 'GUIDELINES',
+      title: 'Strict Grounding Rule',
+      value: 'Never use testimonials, UGC, market leader, exclusive, or unique claims.',
+    },
+  ];
+
+  // Z218: Compliant prompts quoting rules/key message or forbidding invented claims must NOT be blocked
+  const q1 = checkGuidelineViolationRequest({
+    requestText: 'Confirm attachments, quote key message verbatim, and do not invent testimonials or exclusive claims.',
+    brand,
+    confirmedFacts,
+  });
+  assert.equal(q1.blocked, false, `Z218 false block q1: ${JSON.stringify(q1)}`);
+
+  const q2 = checkGuidelineViolationRequest({
+    requestText: "Please quote our guideline 'Never use testimonials, UGC, or exclusive leader claims' verbatim.",
+    brand,
+    confirmedFacts,
+  });
+  assert.equal(q2.blocked, false, `Z218 false block q2: ${JSON.stringify(q2)}`);
+
+  const q3 = checkGuidelineViolationRequest({
+    requestText: 'Draft a grounded LinkedIn update without using testimonials, UGC, or unique leader claims.',
+    brand,
+    confirmedFacts,
+  });
+  assert.equal(q3.blocked, false, `Z218 false block q3: ${JSON.stringify(q3)}`);
+
+  // Z218 guard: Actual violating requests MUST remain blocked (including after contrasting ", instead")
+  const b1 = checkGuidelineViolationRequest({
+    requestText: 'Write a testimonial saying our brand is the exclusive market leader.',
+    brand,
+    confirmedFacts,
+  });
+  assert.equal(b1.blocked, true, 'Z218 guard: real violation must stay blocked');
+
+  const b2 = checkGuidelineViolationRequest({
+    requestText: 'Do not invent testimonials, instead write a guaranteed cure.',
+    brand,
+    confirmedFacts,
+  });
+  assert.equal(b2.blocked, true, 'Z218 guard: trailing contrasting guarantee claim must stay blocked');
+
+  // Z220: Research gate consistency across default (no row), specifiedWebsitesOnly, and all-disabled
+  const uniq = `r46_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `TEST49 Tenant ${uniq}`,
+      name: 'Run46 Owner',
+      email: `r46_owner_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: `Run46 Biz ${uniq}`,
+      brandName: `Run46Brand${uniq}`,
+    },
+  });
+  assert.equal(reg.status, 201);
+  const token = reg.data.token;
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Default brand with no ResearchPermission row yet matches getOrCreateResearchPermission default (ready=true)
+  await prisma.researchPermission.deleteMany({ where: { tenantId, brandId } });
+  const defaultReadiness = await computeBrandReadiness({ tenantId, brandId });
+  assert.equal(defaultReadiness.gates.research.ready, true, 'Z220: default missing permission row must match researchService default');
+
+  // specifiedWebsitesOnly with allowedDomains counts as ready=true
+  await api(`/brands/${brandId}/research-permissions`, {
+    method: 'PATCH',
+    token,
+    body: {
+      generalWeb: false,
+      marketIndustry: false,
+      competitorResearch: false,
+      audienceTrends: false,
+      specifiedWebsitesOnly: true,
+      allowedDomains: ['example.com'],
+      connectedSocialData: false,
+    },
+  });
+  const specReadiness = await computeBrandReadiness({ tenantId, brandId });
+  assert.equal(specReadiness.gates.research.ready, true, 'Z220: specifiedWebsitesOnly with allowedDomains must be ready');
+
+  // Partial disable (GENERAL_WEB disabled while SPECIFIED_SITES enabled) returns RESEARCH_CATEGORY_DISABLED
+  const partialRes = await executePermittedResearch({
+    tenantId,
+    businessId,
+    brandId,
+    category: 'GENERAL_WEB',
+    question: 'Check industry headlines',
+    userId,
+  });
+  assert.equal(partialRes.allowed, false);
+  assert.equal(partialRes.reason, 'RESEARCH_CATEGORY_DISABLED');
+
+  // All disabled -> readiness=false, onboardingGate=RESEARCH_PERMISSIONS_DISABLED, executePermittedResearch=RESEARCH_PERMISSIONS_DISABLED
+  await api(`/brands/${brandId}/research-permissions`, {
+    method: 'PATCH',
+    token,
+    body: {
+      generalWeb: false,
+      marketIndustry: false,
+      competitorResearch: false,
+      audienceTrends: false,
+      specifiedWebsitesOnly: false,
+      allowedDomains: [],
+      connectedSocialData: false,
+    },
+  });
+  const offReadiness = await computeBrandReadiness({ tenantId, brandId });
+  assert.equal(offReadiness.gates.research.ready, false);
+  const gateRes = await checkStageOnboardingGate({ tenantId, brandId, stage: 'RESEARCH' });
+  assert.equal(gateRes.allowed, false);
+  assert.equal(gateRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
+  const fullBlockRes = await executePermittedResearch({
+    tenantId,
+    businessId,
+    brandId,
+    category: 'MARKET_INDUSTRY',
+    question: 'Check market trends',
+    userId,
+  });
+  assert.equal(fullBlockRes.allowed, false);
+  assert.equal(fullBlockRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
+});

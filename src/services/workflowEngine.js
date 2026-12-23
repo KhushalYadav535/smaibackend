@@ -314,13 +314,16 @@ export async function runWorkflow(workflowId, correlationId = null) {
         continue;
       }
 
-      // A2 Onboarding gate enforcement (FR-ON-1 / FR-ON-2): pause WAITING_FOR_USER instead of failing or guessing
+      // A2 / Z220 Onboarding gate enforcement (FR-ON-1 / FR-ON-2): pause WAITING_FOR_USER instead of failing or guessing.
+      // Only gate research_agent when the workflow itself is standalone RESEARCH (STRATEGY workflows gracefully fall back to Brain-only context).
       const gateStage =
         task.assignedCapability === 'marketing_strategist'
           ? 'STRATEGY'
-          : task.assignedCapability === 'creative_agent' && task.contextPackage?.enforceCreativeGate
-            ? 'CREATIVE'
-            : null;
+          : task.assignedCapability === 'research_agent' && wf.intent === 'RESEARCH'
+            ? 'RESEARCH'
+            : task.assignedCapability === 'creative_agent' && task.contextPackage?.enforceCreativeGate
+              ? 'CREATIVE'
+              : null;
       if (gateStage) {
         const gate = await checkStageOnboardingGate({
           tenantId: wf.tenantId,

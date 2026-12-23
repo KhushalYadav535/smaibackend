@@ -127,11 +127,20 @@ export async function computeBrandReadiness({ tenantId, brandId }) {
   // Gate 5 (Channels)
   const hasPreferredChannels = hasNonEmptyArray(brand.preferredChannels);
 
-  // Gate 6 (Research permissions)
-  const perm = brand.researchPermissions;
+  // Gate 6 (Research permissions — Z220: brand.researchPermissions is a Prisma array relation; normalize to single record)
+  const perm = Array.isArray(brand.researchPermissions)
+    ? brand.researchPermissions[0] || null
+    : brand.researchPermissions || null;
   const researchAllowed = perm
-    ? Boolean(perm.generalWeb || perm.marketIndustry || perm.competitorResearch || perm.audienceTrends)
-    : false;
+    ? Boolean(
+        perm.generalWeb ||
+          perm.marketIndustry ||
+          perm.competitorResearch ||
+          perm.audienceTrends ||
+          (perm.specifiedWebsitesOnly && Array.isArray(perm.allowedDomains) && perm.allowedDomains.length > 0) ||
+          perm.connectedSocialData
+      )
+    : true;
 
   const gates = {
     strategy: {
