@@ -614,12 +614,14 @@ router.get('/brands/:brandId/oauth-url', requireRole('OWNER', 'ADMIN', 'OPERATOR
     if (!env.meta.appId) {
       throw new ValidationError('META_APP_ID is not configured on the server.');
     }
+    const metaScopes =
+      env.meta.scopes || 'pages_show_list,pages_read_engagement,instagram_basic';
     const authUrl = `https://www.facebook.com/${env.meta.graphApiVersion}/dialog/oauth?client_id=${encodeURIComponent(
       env.meta.appId
     )}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(
       state
-    )}&scope=pages_show_list,pages_read_engagement,instagram_basic`;
-    return res.json({ platform: 'META', authUrl, redirectUri });
+    )}&scope=${encodeURIComponent(metaScopes)}`;
+    return res.json({ platform: 'META', authUrl, redirectUri, scopes: metaScopes });
   }
 
   if (platform === 'LINKEDIN') {

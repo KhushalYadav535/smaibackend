@@ -401,7 +401,7 @@ export const linkedinAdapter = {
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
-          'LinkedIn-Version': env.linkedin.apiVersion || '202501',
+          'LinkedIn-Version': env.linkedin.apiVersion || '202611',
           'X-Restli-Protocol-Version': '2.0.0',
         },
         body: JSON.stringify({
@@ -460,7 +460,7 @@ export const linkedinAdapter = {
         {
           headers: {
             Authorization: `Bearer ${accessToken}`,
-            'LinkedIn-Version': env.linkedin.apiVersion || '202501',
+            'LinkedIn-Version': env.linkedin.apiVersion || '202611',
             'X-Restli-Protocol-Version': '2.0.0',
           },
         }

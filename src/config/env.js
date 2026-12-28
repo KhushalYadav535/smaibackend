@@ -144,10 +144,10 @@ export const env = {
   },
   linkedin: {
     clientId: process.env.Linkedin_Client_Id || '',
-    clientSecret: process.env.Linkedin_Secret_Token || '',
+    clientSecret: String(process.env.Linkedin_Secret_Token || '').trim().replace(/^["']|["']$/g, ''),
     redirectUri: cleanEnvUrl(process.env.LINKEDIN_REDIRECT_URI || process.env.Linkedin_Redirect_Uri),
     scopes: String(process.env.LINKEDIN_SCOPES || 'openid profile email').trim(),
-    apiVersion: String(process.env.LINKEDIN_API_VERSION || '202501').trim(),
+    apiVersion: String(process.env.LINKEDIN_API_VERSION || '202611').trim(),
   },
 
   // OpenRouter AI Gateway
