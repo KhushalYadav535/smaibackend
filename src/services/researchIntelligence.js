@@ -149,8 +149,12 @@ const REGION_WORD_PATTERNS = KNOWN_REGION_PATTERNS;
 
 function stripSmeEnterpriseTerms(text) {
   return String(text || '')
+    // MSME / SME expansions map to SMBs, never Enterprises
     .replace(/\b(?:micro,?\s+)?small\s*(?:and|&|to)\s*medium(?:-sized)?\s+enterprises?\b/gi, 'small business')
-    .replace(/\bmicro\s+enterprises?\b/gi, 'small business');
+    .replace(/\bmicro\s+enterprises?\b/gi, 'small business')
+    // Comparative enterprise mentions ("faster than large enterprises", "vs enterprises") & adjective modifiers ("enterprise-wide")
+    .replace(/\b(?:than|vs\.?|versus|compared\s+(?:to|with)|over|unlike|outpac(?:e|ing)|ahead\s+of)\s+(?:large\s+)?enterprises?\b/gi, '')
+    .replace(/\benterprise[- ](?:wide|grade|ready|level|scale|class)\b/gi, '');
 }
 
 export function extractSegmentsFromText(text) {
@@ -692,48 +696,120 @@ export function buildInheritedResearchBrief({ question, entityLock = {} }) {
   };
 }
 
+export const CLASSIFIER_VERSION = 'v2';
+
+// Funding / VC listicle / press release / valuation headlines — never infer delivery-service demand from body mentions!
+const FUNDING_OR_GENERAL_NEWS_RE =
+  /\b(?:raises?|raised|funding\s+(?:round|year|inflows?)|series\s+[a-d]|seed\s+round|venture\s+capital|\bvcs?\b|investors?\s+bet|valuation|valued\s+at|backs?\s+ai\s+ventures?|startups?\s+to\s+watch|press\s+release|funding\s+pours|investment\s+round|ipo\b)\b/i;
+
 const SERVICE_STOPWORDS = new Set([
   'ai', 'and', 'the', 'for', 'with', 'from', 'into', 'that', 'this', 'our', 'your',
   'service', 'services', 'solution', 'solutions', 'offering', 'offerings', 'custom',
-  'digital', 'business', 'businesses', 'using', 'based',
+  'digital', 'business', 'businesses', 'using', 'based', 'opportunities', 'opportunity',
 ]);
 
+// Tightened demand-evidence synonym patterns per confirmed service (no generic "tools"/"platform"/"report" triggers!)
 const SERVICE_SYNONYM_GROUPS = [
-  { keyRe: /agent|agentic|workflow|orchestrat/, textRe: /\b(?:agents?|agentic|autonomous|workflows?|orchestrat\w*|co[- ]?pilots?|bots?)\b/i },
-  { keyRe: /advisory|consult|strategy|roadmap/, textRe: /\b(?:advisory|consulting|strategy|strategic|roadmap|transformation|governance|adoption\s+plan|caution|leadership|executive)\b/i },
-  { keyRe: /assessment|opportunity|readiness|audit|maturity/, textRe: /\b(?:assessment|opportunity|readiness|maturity|survey|report|benchmark|roi|value|evaluating|early\s+stages?)\b/i },
-  { keyRe: /customer|support|communication|contact|cx|loyalty/, textRe: /\b(?:customer\s+(?:service|support|experience|operations|communications?|loyalty)|\bcx\b|front\s+office|helpdesk|chatbots?|travel\s+firms|service\s+operations)\b/i },
-  { keyRe: /application|development|software|build|app|integrat|platform/, textRe: /\b(?:application|development|software|custom\s+ai|build|deployment|integrat\w*|engineering|tools?|platform|copilot|erp|crm|api)\b/i },
-  { keyRe: /seo|ppc|paid|marketing|lead|growth|campaign/, textRe: /\b(?:seo|ppc|paid\s+search|marketing|lead\s+gen|pipeline|conversion|campaign|acquisition|visibility)\b/i },
+  {
+    keyRe: /agent|agentic|workflow|orchestrat/,
+    textRe: /\b(?:ai\s+agents?|agentic\s+ai|agentic\s+workflows?|autonomous\s+agents?|workflow\s+orchestration|ai\s+orchestration|voice\s+agents?|task[- ]?executing\s+agents?)\b/i,
+  },
+  {
+    keyRe: /advisory|consult|strategy|roadmap/,
+    textRe: /\b(?:ai\s+advisory|ai\s+consulting|ai\s+strategy|strategic\s+priority|transformation\s+roadmaps?|ai\s+governance|ai\s+oversight|ai\s+spending\s+(?:plan|surge|budget)|without\s+oversight|governance\s+gaps?)\b/i,
+  },
+  {
+    keyRe: /assessment|opportunity|readiness|audit|maturity/,
+    textRe: /\b(?:readiness\s+(?:gap|audit|assessment|report|index)|ai\s+readiness|maturity\s+(?:index|benchmark|gap)|opportunity\s+assessment|capability\s+gaps?|roi\s+(?:audit|assessment)|data\s+gaps?\s+and\s+trust)\b/i,
+  },
+  {
+    keyRe: /customer|support|communication|contact|cx|loyalty/,
+    textRe: /\b(?:customer\s+(?:service|support|experience|operations|communications?|loyalty)|\bcx\b\s+(?:automation|trends?|bots?)|contact\s+center|front[- ]?office\s+(?:operations|automation)|multilingual\s+ai\s+chatbots?|support\s+automation|customer\s+service\s+bots?)\b/i,
+  },
+  {
+    keyRe: /application|development|software|build|app|integrat/,
+    textRe: /\b(?:custom\s+ai\s+(?:app|application|software|solution|tool|build)|build(?:ing)?\s+(?:their\s+own\s+)?ai\s+tools?|in[- ]?house\s+ai\s+(?:development|tools?)|ai\s+application\s+development|erp\/crm\s+integration|custom[- ]?built\s+ai)\b/i,
+  },
+  {
+    keyRe: /seo|ppc|paid|marketing|lead|growth|campaign/,
+    textRe: /\b(?:seo|ppc|paid\s+search|performance\s+marketing|lead\s+gen(?:eration)?|pipeline\s+generation|conversion\s+rate|ad\s+campaigns?)\b/i,
+  },
 ];
 
-function scoreServiceMatches(hay, serviceTitles = []) {
+function extractEvidenceSnippet(text, matchRe = null) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (matchRe) {
+    const m = clean.match(matchRe);
+    if (m && typeof m.index === 'number') {
+      const start = Math.max(0, m.index - 45);
+      const end = Math.min(clean.length, m.index + m[0].length + 75);
+      return clean.slice(start, end).trim();
+    }
+  }
+  return clean.slice(0, 140);
+}
+
+function scoreServiceMatchesDetailed(source = {}, serviceTitles = []) {
+  const titleClaim = `${source.sourceTitle || source.source_title || source.title || ''} ${source.claim || ''}`;
+  const body = `${source.summary || ''} ${source.excerpt || ''}`;
+  const isFundingOrGeneral = FUNDING_OR_GENERAL_NEWS_RE.test(titleClaim);
   const scored = [];
+
   for (const title of serviceTitles) {
     const clean = cleanFactLabel(title);
     if (!clean || isSectionHeadingJunk(clean)) continue;
     const lowTitle = clean.toLowerCase();
-    let score = 0;
-    const tokens = lowTitle.split(/[^a-z0-9]+/).filter((t) => t.length >= 3 && !SERVICE_STOPWORDS.has(t));
+    const isAdvisoryOrAssessment = /\b(?:advisory|consulting|strategy|assessment|readiness|opportunity)\b/i.test(lowTitle);
+
+    let strongScore = 0;
+    let bodyScore = 0;
+    let matchedRe = null;
+
+    const tokens = lowTitle.split(/[^a-z0-9]+/).filter((t) => t.length >= 4 && !SERVICE_STOPWORDS.has(t));
     for (const tok of tokens) {
-      if (new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(hay)) {
-        score += 3;
+      const tokRe = new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i');
+      if (tokRe.test(titleClaim)) {
+        strongScore += 4;
+        if (!matchedRe) matchedRe = tokRe;
+      } else if (tokRe.test(body)) {
+        bodyScore += 1;
+        if (!matchedRe) matchedRe = tokRe;
       }
     }
     for (const grp of SERVICE_SYNONYM_GROUPS) {
-      if (grp.keyRe.test(lowTitle) && grp.textRe.test(hay)) {
-        score += 2;
+      if (grp.keyRe.test(lowTitle)) {
+        if (grp.textRe.test(titleClaim)) {
+          strongScore += 3;
+          if (!matchedRe) matchedRe = grp.textRe;
+        } else if (grp.textRe.test(body)) {
+          bodyScore += 1;
+          if (!matchedRe) matchedRe = grp.textRe;
+        }
       }
     }
-    if (score > 0) scored.push({ title: clean, score });
+
+    // Funding/investment/VC-listicle/press-release news requires explicit TITLE/CLAIM demand evidence;
+    // delivery services (Customer Service, Custom Dev, Agents) NEVER match casual body mentions inside funding articles!
+    if (isFundingOrGeneral) {
+      if (!isAdvisoryOrAssessment && strongScore < 3) continue;
+      if (isAdvisoryOrAssessment && strongScore < 3) continue;
+    }
+
+    // Require either explicit title/claim demand evidence (strongScore >= 3) OR multiple unambiguous body hits (bodyScore >= 2)
+    if (strongScore < 3 && bodyScore < 2) continue;
+
+    const confidence = strongScore >= 3 ? 'HIGH' : 'MEDIUM';
+    const quote = extractEvidenceSnippet(strongScore >= 3 ? titleClaim : body, matchedRe);
+    scored.push({ title: clean, score: strongScore + bodyScore, strongScore, bodyScore, confidence, quote });
   }
-  scored.sort((a, b) => b.score - a.score);
-  return scored;
+  scored.sort((a, b) => b.score - a.score || b.strongScore - a.strongScore || a.title.localeCompare(b.title));
+  return { scored, isFundingOrGeneral };
 }
 
 /**
- * Deterministically scores regions from strongest evidence (URL host/path + title + claim = 3)
- * vs weaker body mentions (summary + excerpt = 1) so multi-region sources never flip across jobs.
+ * Deterministically scores regions from strongest evidence (URL host/path + title + claim)
+ * vs weaker body mentions (summary + excerpt) so multi-region sources never flip across jobs.
  */
 function scoreRegionMatches(source = {}) {
   const rawUrl = String(source.sourceUrl || source.source_url || source.url || '').trim();
@@ -744,22 +820,37 @@ function scoreRegionMatches(source = {}) {
   } catch {
     pathname = '';
   }
-  const strongText = `${source.sourceTitle || source.source_title || source.title || ''} ${source.publisher || ''} ${source.claim || ''} ${pathname.replace(/[/_-]+/g, ' ')}`;
+  const titleClaim = `${source.sourceTitle || source.source_title || source.title || ''} ${source.publisher || ''} ${source.claim || ''}`;
+  const urlSlug = pathname.replace(/[/_-]+/g, ' ');
   const bodyText = `${source.summary || ''} ${source.excerpt || ''}`;
   const scored = [];
   for (const p of KNOWN_REGION_PATTERNS) {
     if (p.label === 'Global') continue;
-    let score = 0;
-    if (p.hostRe && p.hostRe.test(host)) score += 4;
-    if (p.pathRe && p.pathRe.test(pathname)) score += 3;
-    if (p.re.test(strongText)) score += 3;
-    if (p.re.test(bodyText)) score += 1;
-    if (score > 0) scored.push({ label: p.label, score });
+    const hostHit = p.hostRe ? p.hostRe.test(host) : false;
+    const pathHit = (p.pathRe ? p.pathRe.test(pathname) : false) || p.re.test(urlSlug);
+    const titleHit = p.re.test(titleClaim);
+    const bodyHit = p.re.test(bodyText);
+    const score = (titleHit ? 6 : 0) + (hostHit ? 5 : 0) + (pathHit ? 2 : 0) + (bodyHit ? 1 : 0);
+    if (score > 0) {
+      scored.push({
+        label: p.label,
+        score,
+        titleHit,
+        hostHit,
+        pathHit,
+        bodyHit,
+        quote: extractEvidenceSnippet(titleHit ? titleClaim : bodyHit ? bodyText : `${host}${pathname}`, p.re),
+      });
+    }
   }
-  scored.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  scored.sort((a, b) => b.score - a.score || (b.titleHit ? 1 : 0) - (a.titleHit ? 1 : 0) || a.label.localeCompare(b.label));
   return scored;
 }
 
+/**
+ * Scores segments with strict TITLE/CLAIM precedence:
+ * comparative URL slugs ("than-large-enterprises") or body mentions NEVER beat an explicit title segment!
+ */
 function scoreSegmentMatches(source = {}) {
   const rawUrl = String(source.sourceUrl || source.source_url || source.url || '').trim();
   let pathname = '';
@@ -768,62 +859,175 @@ function scoreSegmentMatches(source = {}) {
   } catch {
     pathname = '';
   }
-  const strongRaw = `${source.sourceTitle || source.source_title || source.title || ''} ${source.claim || ''} ${pathname.replace(/[/_-]+/g, ' ')}`;
-  const strongSanitized = stripSmeEnterpriseTerms(strongRaw);
+  const titleRaw = `${source.sourceTitle || source.source_title || source.title || ''} ${source.claim || ''}`;
+  const titleSanitized = stripSmeEnterpriseTerms(titleRaw);
+  const pathRaw = pathname.replace(/[/_-]+/g, ' ');
+  const pathSanitized = stripSmeEnterpriseTerms(pathRaw);
   const bodyRaw = `${source.summary || ''} ${source.excerpt || ''}`;
   const bodySanitized = stripSmeEnterpriseTerms(bodyRaw);
   const scored = [];
+
   for (const p of KNOWN_SEGMENT_PATTERNS) {
     if (!['SMBs', 'Startups', 'Enterprises', 'Mid-market', 'B2B', 'B2C', 'D2C', 'SaaS', 'E-commerce', 'Agencies', 'Founders'].includes(p.label)) continue;
-    let score = 0;
     const isEnt = p.label === 'Enterprises';
-    if (p.re.test(isEnt ? strongSanitized : strongRaw)) score += 3;
-    if (p.re.test(isEnt ? bodySanitized : bodyRaw)) score += 1;
-    if (score > 0) scored.push({ label: p.label, score });
+    const titleHit = p.re.test(isEnt ? titleSanitized : titleRaw);
+    const pathHit = p.re.test(isEnt ? pathSanitized : pathRaw);
+    const bodyHit = p.re.test(isEnt ? bodySanitized : bodyRaw);
+    const score = (titleHit ? 6 : 0) + (pathHit ? 2 : 0) + (bodyHit ? 1 : 0);
+    if (score > 0) {
+      scored.push({
+        label: p.label,
+        score,
+        titleHit,
+        pathHit,
+        bodyHit,
+        quote: extractEvidenceSnippet(titleHit ? titleRaw : pathHit ? pathRaw : bodyRaw, p.re),
+      });
+    }
   }
-  scored.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  // Title/claim hit strictly beats path-only and body-only hits!
+  scored.sort(
+    (a, b) =>
+      (b.titleHit ? 1 : 0) - (a.titleHit ? 1 : 0) ||
+      b.score - a.score ||
+      a.label.localeCompare(b.label)
+  );
   return scored;
 }
 
 /**
- * Maps a finding strictly from its own content & metadata (sourceUrl, title, publisher, claim, summary, excerpt),
- * or reuses its locked canonical mapping record keyed by brandId + normalizedUrl when supplied.
- * NEVER fabricates entityLock regions or segments when absent from the source!
+ * Maps a finding strictly from its own content & metadata (classifier v2):
+ * - Title segment strictly wins; ambiguous body-only ties yield null (LOW confidence), never guess Enterprises!
+ * - Service must be one of the brand's confirmed services with explicit demand evidence, or null ("Unmapped service").
+ * - Funding/investment/general news never maps to delivery services without title/claim demand evidence.
+ * - No "General Confirmed Services" bucket exists!
  */
 export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}, canonicalOverride = null) {
-  const hay = `${finding.sourceUrl || finding.source_url || finding.url || ''} ${finding.sourceTitle || finding.source_title || finding.title || ''} ${finding.publisher || ''} ${finding.claim || ''} ${finding.summary || ''} ${finding.excerpt || ''}`.toLowerCase();
   const cleanServiceTitles = dedupeStrings((entityLock.serviceTitles || []).filter((s) => !isSectionHeadingJunk(s)));
-  const serviceScores = scoreServiceMatches(hay, cleanServiceTitles);
+  const { scored: serviceScores, isFundingOrGeneral } = scoreServiceMatchesDetailed(finding, cleanServiceTitles);
   const matchedServices = serviceScores.slice(0, 2).map((s) => s.title);
-  const computedService = matchedServices[0] || (cleanServiceTitles.length === 1 ? cleanServiceTitles[0] : 'General Confirmed Services');
+  const topService = serviceScores[0] || null;
+  const computedService = topService ? topService.title : null;
+  const computedServiceConf = topService ? topService.confidence : 'LOW';
 
   const regionScores = scoreRegionMatches(finding);
   const segmentScores = scoreSegmentMatches(finding);
-  const detectedRegions = regionScores.map((r) => r.label);
-  const detectedSegments = segmentScores.map((s) => s.label);
-
   const targetRegionSet = new Set((entityLock.regions || []).map((r) => r.toLowerCase()));
   const targetSegmentSet = new Set((entityLock.segments || []).map((s) => s.toLowerCase()));
 
-  const targetRegions = targetRegionSet.size
-    ? detectedRegions.filter((r) => targetRegionSet.has(r.toLowerCase()))
-    : detectedRegions;
-  const targetSegments = targetSegmentSet.size
-    ? detectedSegments.filter((s) => targetSegmentSet.has(s.toLowerCase()))
-    : detectedSegments;
+  const targetRegionScores = targetRegionSet.size
+    ? regionScores.filter((r) => targetRegionSet.has(r.label.toLowerCase()))
+    : regionScores;
+  const targetSegmentScores = targetSegmentSet.size
+    ? segmentScores.filter((s) => targetSegmentSet.has(s.label.toLowerCase()))
+    : segmentScores;
 
-  const primaryRegion = canonicalOverride && canonicalOverride.region !== undefined ? canonicalOverride.region : (targetRegions[0] || null);
-  const primarySegment = canonicalOverride && canonicalOverride.segment !== undefined ? canonicalOverride.segment : (targetSegments[0] || null);
-  const mappedService = canonicalOverride?.service || computedService;
+  // Title-wins segment resolution; ambiguous tie with no title hit => null (LOW confidence)
+  const titleSegments = targetSegmentScores.filter((s) => s.titleHit);
+  let computedSegment = null;
+  let segmentConfidence = 'NONE';
+  let segmentQuote = '';
+  if (titleSegments.length === 1) {
+    computedSegment = titleSegments[0].label;
+    segmentConfidence = 'HIGH';
+    segmentQuote = titleSegments[0].quote;
+  } else if (titleSegments.length > 1) {
+    const top = titleSegments[0];
+    const second = titleSegments[1];
+    if (top.score > second.score) {
+      computedSegment = top.label;
+      segmentConfidence = 'HIGH';
+      segmentQuote = top.quote;
+    } else {
+      // Explicit dual segment in title -> deterministic tie (SMBs/Startups before Enterprises) is LOW only if ambiguous
+      computedSegment = null;
+      segmentConfidence = 'LOW';
+      segmentQuote = `${top.label} & ${second.label} tied in title: ${top.quote}`;
+    }
+  } else if (targetSegmentScores.length >= 1) {
+    const top = targetSegmentScores[0];
+    const second = targetSegmentScores[1];
+    if (!second || top.score > second.score) {
+      computedSegment = top.label;
+      segmentConfidence = 'MEDIUM';
+      segmentQuote = top.quote;
+    } else {
+      computedSegment = null;
+      segmentConfidence = 'LOW';
+      segmentQuote = `Ambiguous body/path tie (${top.label} vs ${second.label})`;
+    }
+  }
 
-  const mappedRegion = primaryRegion || (detectedRegions.length ? detectedRegions.join(', ') : 'Unspecified region');
-  const mappedSegment = primarySegment || (detectedSegments.length ? detectedSegments.join(', ') : 'Unspecified segment');
+  // Region resolution: strong title/host match => HIGH; clear path/body => MEDIUM; ambiguous non-title tie => LOW
+  const strongRegions = targetRegionScores.filter((r) => r.titleHit || r.hostHit);
+  let computedRegion = null;
+  let regionConfidence = 'NONE';
+  let regionQuote = '';
+  if (strongRegions.length >= 1) {
+    computedRegion = strongRegions[0].label;
+    regionConfidence = 'HIGH';
+    regionQuote = strongRegions[0].quote;
+  } else if (targetRegionScores.length >= 1) {
+    const top = targetRegionScores[0];
+    const second = targetRegionScores[1];
+    if (!second || top.score > second.score) {
+      computedRegion = top.label;
+      regionConfidence = 'MEDIUM';
+      regionQuote = top.quote;
+    } else {
+      computedRegion = null;
+      regionConfidence = 'LOW';
+      regionQuote = `Ambiguous body/path tie (${top.label} vs ${second.label})`;
+    }
+  }
 
-  const hasSpecificMatch = Boolean(primaryRegion || primarySegment) || serviceScores.length > 0;
-  const relevance = hasSpecificMatch ? 'HIGH' : finding.isVerified ? 'MEDIUM' : 'LOW';
+  // Ignore legacy v1 canonical rows unless manually analyst-reclassified so stale bugs never leak into summaries
+  const useCanon = Boolean(
+    canonicalOverride && (canonicalOverride.manualOverride || canonicalOverride.classifierVersion === CLASSIFIER_VERSION)
+  );
+  const primaryRegion = useCanon && canonicalOverride.region !== undefined ? canonicalOverride.region : computedRegion;
+  const primarySegment = useCanon && canonicalOverride.segment !== undefined ? canonicalOverride.segment : computedSegment;
+  const rawCanonService = useCanon ? canonicalOverride.service : undefined;
+  const mappedService =
+    rawCanonService && rawCanonService !== 'General Confirmed Services' && cleanServiceTitles.includes(rawCanonService)
+      ? rawCanonService
+      : rawCanonService === null
+        ? null
+        : computedService;
+
+  const finalRegionConf = useCanon && canonicalOverride.regionConfidence ? canonicalOverride.regionConfidence : primaryRegion ? (regionConfidence === 'NONE' ? 'HIGH' : regionConfidence) : regionConfidence;
+  const finalSegmentConf = useCanon && canonicalOverride.segmentConfidence ? canonicalOverride.segmentConfidence : primarySegment ? (segmentConfidence === 'NONE' ? 'HIGH' : segmentConfidence) : segmentConfidence;
+  const finalServiceConf = useCanon && canonicalOverride.serviceConfidence && mappedService ? canonicalOverride.serviceConfidence : mappedService ? computedServiceConf : 'LOW';
+
+  // Cell mapping confidence gates inclusion in the Region x Segment coverage matrix!
+  const mappingConfidence =
+    primaryRegion && primarySegment && finalRegionConf !== 'LOW' && finalSegmentConf !== 'LOW'
+      ? finalRegionConf === 'HIGH' && finalSegmentConf === 'HIGH'
+        ? 'HIGH'
+        : 'MEDIUM'
+      : 'LOW';
+
+  const evidenceQuote =
+    (useCanon && canonicalOverride.evidenceQuote) ||
+    topService?.quote ||
+    segmentQuote ||
+    regionQuote ||
+    extractEvidenceSnippet(`${finding.sourceTitle || ''} ${finding.claim || ''}`);
+
+  const detectedRegions = regionScores.map((r) => r.label);
+  const detectedSegments = segmentScores.map((s) => s.label);
+  const targetRegions = targetRegionScores.map((r) => r.label);
+  const targetSegments = targetSegmentScores.map((s) => s.label);
+
+  const mappedRegion = primaryRegion || (detectedRegions.length ? `${detectedRegions.join(', ')} (unmapped)` : 'Unmapped region');
+  const mappedSegment = primarySegment || (detectedSegments.length ? `${detectedSegments.join(', ')} (unmapped)` : 'Unmapped segment');
+  const mappedServiceDisplay = mappedService || (isFundingOrGeneral ? 'Unmapped service (funding/general news)' : 'Unmapped service');
+
+  const relevance = mappingConfidence === 'HIGH' && mappedService ? 'HIGH' : mappingConfidence !== 'LOW' ? 'MEDIUM' : 'LOW';
 
   return {
     mappedService,
+    mappedServiceDisplay,
     matchedServices,
     mappedSegment,
     mappedRegion,
@@ -835,7 +1039,14 @@ export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}, 
     primarySegment,
     regionScores,
     segmentScores,
-    canonicalLocked: Boolean(canonicalOverride),
+    regionConfidence: finalRegionConf,
+    segmentConfidence: finalSegmentConf,
+    serviceConfidence: finalServiceConf,
+    mappingConfidence,
+    evidenceQuote,
+    isFundingOrGeneral,
+    classifierVersion: CLASSIFIER_VERSION,
+    canonicalLocked: useCanon,
     relevance,
   };
 }
@@ -946,7 +1157,8 @@ export function buildCoverageMatrix({
 
     let assignedRegion = null;
     let assignedSegment = null;
-    if (isExternal) {
+    // Gate coverage matrix strictly on mappingConfidence !== 'LOW' (low-confidence/ambiguous sources stay unmapped!)
+    if (isExternal && map.mappingConfidence !== 'LOW') {
       if (canonical && canonical.region && canonical.segment) {
         const canonicalCell = cellMap.get(`${canonical.region.toLowerCase()}::${canonical.segment.toLowerCase()}`);
         if (canonicalCell) {
@@ -1168,8 +1380,10 @@ export function formatResearchOutputContract({
         const citation = url && /^https?:\/\//i.test(url) ? `[${title}](${url})` : `${title} (${url || 'internal://brand-brain'})`;
         const regDisplay = map.primaryRegion || map.mappedRegion;
         const segDisplay = map.primarySegment || map.mappedSegment;
+        const svcDisplay = map.mappedServiceDisplay || map.mappedService || 'Unmapped service';
+        const quoteNote = map.evidenceQuote ? ` | Evidence: "${map.evidenceQuote.slice(0, 100)}"` : '';
         const extraNote = map.secondaryRegions.length ? ` (also mentions: ${map.secondaryRegions.join(', ')})` : '';
-        return `  ${serial}. **${f.claim}** — ${citation} | Confidence: ${f.confidence || (f.isVerified ? 'MEDIUM' : 'LOW')} | Relevance: ${map.relevance} | ${map.mappedService} × ${segDisplay} × ${regDisplay}${extraNote}`;
+        return `  ${serial}. **${f.claim}** — ${citation} | Source Conf: ${f.confidence || (f.isVerified ? 'MEDIUM' : 'LOW')} | Mapping Conf: ${map.mappingConfidence} | ${svcDisplay} × ${segDisplay} × ${regDisplay}${extraNote}${quoteNote}`;
       });
       groupBlocks.push(`- **${regionLabel} (${items.length} source(s)):**\n${lines.join('\n')}`);
     }
@@ -1183,8 +1397,10 @@ export function formatResearchOutputContract({
         const conf = f.confidence || (f.isVerified ? 'MEDIUM' : 'LOW');
         const regDisplay = map.primaryRegion || map.mappedRegion;
         const segDisplay = map.primarySegment || map.mappedSegment;
+        const svcDisplay = map.mappedServiceDisplay || map.mappedService || 'Unmapped service';
+        const quoteNote = map.evidenceQuote ? ` | **Evidence:** "${map.evidenceQuote.slice(0, 120)}"` : '';
         const extraNote = map.secondaryRegions.length ? ` (also mentions: ${map.secondaryRegions.join(', ')})` : '';
-        return `${idx + 1}. **${f.claim}**\n   - ${f.summary}\n   - **Source:** ${citation} | **Confidence:** ${conf} | **Relevance:** ${map.relevance}\n   - **Mapping:** ${map.mappedService} × ${segDisplay} × ${regDisplay}${extraNote}`;
+        return `${idx + 1}. **${f.claim}**\n   - ${f.summary}\n   - **Source:** ${citation} | **Confidence:** ${conf} | **Mapping Conf:** ${map.mappingConfidence} | **Relevance:** ${map.relevance}\n   - **Mapping:** ${svcDisplay} × ${segDisplay} × ${regDisplay}${extraNote}${quoteNote}`;
       })
       .join('\n\n');
   }
@@ -1257,7 +1473,8 @@ export function formatResearchOutputContract({
     evidenceLines: displayedAnnotated.map(({ finding: f, mapping: map }) => {
       const regDisplay = map.primaryRegion || map.mappedRegion;
       const segDisplay = map.primarySegment || map.mappedSegment;
-      return `${f.claim} — ${f.sourceTitle || f.publisher} (${f.sourceUrl}) [Confidence: ${f.confidence || 'MEDIUM'} | Relevance: ${map.relevance} | ${map.mappedService} × ${segDisplay} × ${regDisplay}]`;
+      const svcDisplay = map.mappedServiceDisplay || map.mappedService || 'Unmapped service';
+      return `${f.claim} — ${f.sourceTitle || f.publisher} (${f.sourceUrl}) [Confidence: ${f.confidence || 'MEDIUM'} | Mapping Conf: ${map.mappingConfidence} | ${svcDisplay} × ${segDisplay} × ${regDisplay}]`;
     }),
   };
 }

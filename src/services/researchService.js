@@ -8,6 +8,8 @@ import {
   buildCoverageMatrix,
   buildInheritedResearchBrief,
   canonicalSourceObjectId,
+  CLASSIFIER_VERSION,
+  deduplicateFindings,
   extractBrandEntityLock,
   mapFindingToServiceSegmentRegion,
   normalizeCanonicalUrl,
@@ -19,8 +21,8 @@ import {
  * Reclassification writes a newer RESEARCH_SOURCE_RECLASSIFIED record with a mandatory reason,
  * so reading ascending and overwriting yields the latest canonical mapping per URL.
  */
-export async function loadCanonicalSourceMappings({ tenantId, brandId }) {
-  const rows = await prisma.auditLog.findMany({
+export async function loadCanonicalSourceMappings({ tenantId, brandId, prismaClient = prisma }) {
+  const rows = await prismaClient.auditLog.findMany({
     where: {
       tenantId,
       brandId,
@@ -36,12 +38,21 @@ export async function loadCanonicalSourceMappings({ tenantId, brandId }) {
     const d = r.details || {};
     const normUrl = normalizeCanonicalUrl(d.normalizedUrl || d.url || '');
     if (!normUrl) continue;
+    // Ignore stale v1 "General Confirmed Services" bucket so it can never reappear
+    const cleanService = d.service === 'General Confirmed Services' ? null : (d.service ?? null);
     map.set(normUrl, {
       normalizedUrl: normUrl,
       region: d.region ?? null,
       segment: d.segment ?? null,
-      service: d.service || null,
+      service: cleanService,
+      regionConfidence: d.regionConfidence || null,
+      segmentConfidence: d.segmentConfidence || null,
+      serviceConfidence: d.serviceConfidence || null,
+      mappingConfidence: d.mappingConfidence || null,
+      evidenceQuote: d.evidenceQuote || d.evidence || null,
       evidence: d.evidence || null,
+      classifierVersion: d.classifierVersion || 'v1',
+      manualOverride: Boolean(d.manualOverride),
       reason: d.reason || (r.action === 'RESEARCH_SOURCE_RECLASSIFIED' ? 'Reclassified' : 'Initial canonical lock'),
       lockedAt: r.createdAt?.toISOString?.() || null,
       reclassified: r.action === 'RESEARCH_SOURCE_RECLASSIFIED',
@@ -61,8 +72,15 @@ export async function reclassifyCanonicalSource({
   region = null,
   segment = null,
   service = null,
+  regionConfidence = null,
+  segmentConfidence = null,
+  serviceConfidence = null,
+  mappingConfidence = null,
+  evidenceQuote = null,
   evidence = null,
   reason,
+  classifierVersion = CLASSIFIER_VERSION,
+  manualOverride = true,
   userId = null,
   correlationId = null,
 }) {
@@ -87,16 +105,90 @@ export async function reclassifyCanonicalSource({
       normalizedUrl: normUrl,
       region,
       segment,
-      service,
+      service: service === 'General Confirmed Services' ? null : service,
+      regionConfidence,
+      segmentConfidence,
+      serviceConfidence,
+      mappingConfidence,
+      evidenceQuote: evidenceQuote || evidence || null,
       evidence,
+      classifierVersion,
+      manualOverride,
       reason: cleanReason,
       previous: existing
-        ? { region: existing.region, segment: existing.segment, service: existing.service }
+        ? { region: existing.region, segment: existing.segment, service: existing.service, classifierVersion: existing.classifierVersion }
         : null,
     },
     correlationId,
   });
-  return { normalizedUrl: normUrl, region, segment, service, evidence, reason: cleanReason, previous: existing };
+  return { normalizedUrl: normUrl, region, segment, service, evidence, mappingConfidence, evidenceQuote, classifierVersion, reason: cleanReason, previous: existing };
+}
+
+/**
+ * Idempotently backfills/reclassifies stored canonical source records from v1 to classifier v2
+ * (never overrides manual analyst reclassifications).
+ */
+export async function backfillCanonicalSourceMappings({
+  tenantId,
+  businessId = null,
+  brandId,
+  entityLock,
+  findings = null,
+  userId = null,
+  correlationId = null,
+}) {
+  const existingMap = await loadCanonicalSourceMappings({ tenantId, brandId });
+  const sourceRows =
+    findings ||
+    deduplicateFindings(
+      (
+        await prisma.researchJob.findMany({
+          where: { tenantId, brandId, status: 'COMPLETED' },
+          include: { findings: true },
+          orderBy: { createdAt: 'desc' },
+          take: 25,
+        })
+      ).flatMap((j) => j.findings || [])
+    );
+  const updated = [];
+  for (const f of sourceRows) {
+    const rawUrl = String(f.sourceUrl || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) continue;
+    if (!verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok) continue;
+    const normUrl = normalizeCanonicalUrl(rawUrl);
+    if (!normUrl) continue;
+    const prev = existingMap.get(normUrl);
+    if (prev && (prev.manualOverride || prev.classifierVersion === CLASSIFIER_VERSION)) continue;
+    const mapped = mapFindingToServiceSegmentRegion(f, entityLock);
+    const unchanged =
+      prev &&
+      prev.region === (mapped.primaryRegion ?? null) &&
+      prev.segment === (mapped.primarySegment ?? null) &&
+      prev.service === (mapped.mappedService ?? null);
+    if (prev && unchanged && prev.classifierVersion === CLASSIFIER_VERSION) continue;
+    const res = await reclassifyCanonicalSource({
+      tenantId,
+      businessId,
+      brandId,
+      url: rawUrl,
+      region: mapped.primaryRegion ?? null,
+      segment: mapped.primarySegment ?? null,
+      service: mapped.mappedService ?? null,
+      regionConfidence: mapped.regionConfidence,
+      segmentConfidence: mapped.segmentConfidence,
+      serviceConfidence: mapped.serviceConfidence,
+      mappingConfidence: mapped.mappingConfidence,
+      evidenceQuote: mapped.evidenceQuote,
+      evidence: `${f.sourceTitle || f.publisher}: ${String(f.claim || '').slice(0, 140)}`,
+      classifierVersion: CLASSIFIER_VERSION,
+      manualOverride: false,
+      reason: 'Backfill: classifier v2 (title-wins segment, strict service demand, removed General Confirmed Services)',
+      userId,
+      correlationId,
+    });
+    updated.push(res);
+  }
+  return { count: updated.length, updated };
 }
 
 const ResearchOutputSchema = z.object({
@@ -1041,7 +1133,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       region: mapped.primaryRegion || null,
       segment: mapped.primarySegment || null,
       service: mapped.mappedService || null,
+      regionConfidence: mapped.regionConfidence,
+      segmentConfidence: mapped.segmentConfidence,
+      serviceConfidence: mapped.serviceConfidence,
+      mappingConfidence: mapped.mappingConfidence,
+      evidenceQuote: mapped.evidenceQuote,
       evidence: `${created.sourceTitle || created.publisher}: ${String(created.claim || '').slice(0, 140)}`,
+      classifierVersion: CLASSIFIER_VERSION,
       reason: 'Initial canonical source lock on first verified ingest',
     };
     canonicalMappings.set(normUrl, record);
@@ -1108,7 +1206,13 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
               region: mapped.primaryRegion || null,
               segment: mapped.primarySegment || null,
               service: mapped.mappedService || null,
+              regionConfidence: mapped.regionConfidence,
+              segmentConfidence: mapped.segmentConfidence,
+              serviceConfidence: mapped.serviceConfidence,
+              mappingConfidence: mapped.mappingConfidence,
+              evidenceQuote: mapped.evidenceQuote,
               evidence: `${created.sourceTitle || created.publisher}: ${String(created.claim || '').slice(0, 140)}`,
+              classifierVersion: CLASSIFIER_VERSION,
               reason: 'Initial canonical source lock on targeted gap-fill ingest',
             };
             canonicalMappings.set(normUrl, record);
