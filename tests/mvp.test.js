@@ -11516,3 +11516,261 @@ test('65. Run 46 QA fixes: Z218 chat over-block quotes/do-not-invent while still
   assert.equal(fullBlockRes.allowed, false);
   assert.equal(fullBlockRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
 });
+
+test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-intent router, Brain-first retrieval/write-back, entity lock disambiguation, brief inheritance, 6-part output contract, and zero wrong-company citations', async () => {
+  const { handleAgencyConversationMessage } = await import('../src/services/agencyManagerService.js');
+  const { extractBrandEntityLock, verifySourceEntityMatch, formatResearchOutputContract } = await import('../src/services/researchIntelligence.js');
+
+  const uniq = `r66_${Date.now()}`;
+  const reg = await api('/auth/register', {
+    method: 'POST',
+    body: {
+      tenantName: `Sentient Digital Replay ${uniq}`,
+      name: 'Santosh Telang',
+      email: `sd_r66_${uniq}@example.com`,
+      password: 'Password123!',
+      businessName: 'Sentient Digital',
+      brandName: 'Sentient Digital',
+    },
+  });
+  assert.equal(reg.status, 201);
+  const tenantId = reg.data.tenant.id;
+  const businessId = reg.data.defaultBusinessId;
+  const brandId = reg.data.defaultBrandId;
+  const userId = reg.data.user.id;
+  createdTenantIds.push(tenantId);
+
+  // Seed Brain: confirmed services, official website, industry, 2 confirmed docs + 1 EXTRACTED doc
+  await prisma.business.update({
+    where: { id: businessId },
+    data: { industry: 'Digital Marketing & AI Automation Agency' },
+  });
+  await prisma.brand.update({
+    where: { id: brandId },
+    data: { description: 'Digital marketing, SEO, performance ads, and AI automation agency.', targetAudience: [] },
+  });
+  await prisma.brainFact.createMany({
+    data: [
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'svc_ai_auto', title: 'AI Automation Solutions',
+        value: 'Workflow automation, AI lead qualification, and marketing ops bots.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'svc_perf_mkt', title: 'SEO & Performance Marketing',
+        value: 'Technical SEO, paid search, and B2B LinkedIn lead generation.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PROFILE',
+        key: 'official_website_domain', title: 'Official Website Domain',
+        value: 'https://sentient-digital.in',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'OTHER',
+        key: 'extracted_case_note', title: 'Extracted Brochure Pricing Note',
+        value: 'Retainers start at custom scope (pending confirmation).',
+        origin: 'CLIENT_SUPPLIED', provenance: 'PENDING_CONFIRMATION', confidence: 0.7,
+      },
+    ],
+  });
+  await prisma.knowledgeDocument.createMany({
+    data: [
+      {
+        tenantId, businessId, brandId, title: 'Services Deck.pdf', originalFilename: 'Services Deck.pdf',
+        sourceType: 'FILE_UPLOAD', mimeType: 'application/pdf', extractionStatus: 'CONFIRMED', uploadedById: userId,
+      },
+      {
+        tenantId, businessId, brandId, title: 'sentient-digital.in', originalFilename: 'sentient-digital.in',
+        sourceType: 'REFERENCE_URL', mimeType: 'text/html', extractionStatus: 'EXTRACTED', uploadedById: userId,
+      },
+    ],
+  });
+
+  // Seed 1 prior research job containing 1 valid market-demand finding + 2 wrong-company collisions + 1 own-site profile page
+  const priorJob = await prisma.researchJob.create({
+    data: {
+      tenantId, businessId, brandId, category: 'MARKET_INDUSTRY',
+      question: 'SMB demand for AI automation and digital marketing',
+      status: 'COMPLETED', permissionChecked: true,
+      gaps: ['Validate segment-level pricing with discovery calls.'],
+      recommendations: ['Launch a focused SMB AI automation campaign.'],
+      completedAt: new Date(),
+    },
+  });
+  await prisma.researchFinding.createMany({
+    data: [
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'SMBs in India and UAE increasingly adopt AI workflow automation to reduce lead response time',
+        summary: 'Industry survey reports growing SMB spend on marketing automation and SEO lead-gen retainers.',
+        sourceUrl: 'https://example-marketing-insights.org/smb-ai-automation-2026',
+        sourceTitle: '2026 SMB Marketing Automation Report',
+        publisher: 'example-marketing-insights.org',
+        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Sentient Digital Inc. awarded undersea warfare acoustic contract',
+        summary: 'Naval defense sonar systems contractor update.',
+        sourceUrl: 'https://sdi.ai/undersea-warfare',
+        sourceTitle: 'Sentient Digital Inc Defense News',
+        publisher: 'sdi.ai',
+        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Acoustic wave scattering on a Limaçon boundary',
+        summary: 'Journal paper on underwater acoustics.',
+        sourceUrl: 'https://doi.org/10.1121/limacon-acoustics',
+        sourceTitle: 'JASA Limaçon Acoustics',
+        publisher: 'doi.org',
+        confidence: 'MEDIUM', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Sentient Digital official About page',
+        summary: 'Own company website profile listing services.',
+        sourceUrl: 'https://sentient-digital.in/about',
+        sourceTitle: 'About Sentient Digital',
+        publisher: 'sentient-digital.in',
+        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+    ],
+  });
+
+  const conv = await prisma.conversation.create({
+    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Replay', createdById: userId },
+  });
+
+  const origOffline = process.env.LLM_OFFLINE_MODE;
+  process.env.LLM_OFFLINE_MODE = 'true';
+  try {
+    const send = (message) =>
+      handleAgencyConversationMessage({
+        tenantId, conversationId: conv.id, userId, userRole: 'OWNER', messageText: message,
+        correlationId: `corr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      });
+
+    // Turn 1: documents question -> Brain-cited answer, no web research, no job
+    const t1 = await send('Have you checked our documents?');
+    assert.equal(t1.workflow, null);
+    assert.match(t1.assistantMessage.content, /Services Deck\.pdf/i);
+    assert.match(t1.assistantMessage.content, /1 confirmed/i);
+    assert.match(t1.assistantMessage.content, /1 extracted/i);
+    assert.match(t1.assistantMessage.content, /sentient-digital\.in/i);
+
+    // Turn 2: services profile -> lists actual confirmed services from Brain, notes EXTRACTED item
+    const t2 = await send('What are our services and solutions?');
+    assert.equal(t2.workflow, null);
+    assert.match(t2.assistantMessage.content, /AI Automation Solutions/i);
+    assert.match(t2.assistantMessage.content, /SEO & Performance Marketing/i);
+    assert.match(t2.assistantMessage.content, /EXTRACTED/i);
+
+    // Turn 3: target statement -> PROFILE_UPDATE, NO research job, Brain target filled
+    const jobsBeforeT3 = await prisma.researchJob.count({ where: { tenantId, brandId } });
+    const t3 = await send('Our target customers are SMBs, startups, and enterprises across India, UAE, UK, USA, and Australia.');
+    assert.equal(t3.workflow, null);
+    assert.equal(t3.assistantMessage.intent, 'PROFILE_UPDATE');
+    assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT3, 'Turn 3 must NOT launch a research job');
+    const updatedBrand = await prisma.brand.findUnique({ where: { id: brandId } });
+    assert.ok(updatedBrand.targetAudience.includes('SMBs'));
+    assert.ok(updatedBrand.targetAudience.includes('Startups'));
+    assert.ok(updatedBrand.targetAudience.includes('Enterprises'));
+
+    // Turn 4: typo research request -> RESEARCH job created with inherited brief + entity lock
+    const t4 = await send('Resear on nature services SMB demanding');
+    assert.ok(t4.workflow, 'Turn 4 typo research request must launch a RESEARCH workflow');
+    assert.equal(t4.workflow.intent, 'RESEARCH');
+    const rTask = await prisma.workflowTask.findFirst({ where: { workflowId: t4.workflow.id } });
+    assert.ok(rTask?.contextPackage?.entityLock, 'RESEARCH task must inherit entityLock');
+    assert.equal(rTask.contextPackage.entityLock.officialDomain, 'sentient-digital.in');
+    assert.ok(rTask.contextPackage.entityLock.segments.includes('SMBs'));
+    assert.ok(rTask.contextPackage.entityLock.regions.includes('India'));
+    assert.ok(rTask.contextPackage.entityLock.excludedDomains.includes('sdi.ai'));
+
+    // Wait for Turn 4's in-process background RESEARCH workflow to complete so its job row is counted before Turn 5
+    let finalWfState = null;
+    for (let i = 0; i < 60; i++) {
+      finalWfState = await prisma.workflow.findUnique({ where: { id: t4.workflow.id }, select: { status: true } });
+      if (finalWfState && ['COMPLETED', 'WAITING_FOR_APPROVAL', 'WAITING_FOR_USER', 'FAILED', 'CANCELLED'].includes(finalWfState.status)) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (finalWfState?.status !== 'COMPLETED') {
+      const failTasks = await prisma.workflowTask.findMany({ where: { workflowId: t4.workflow.id }, select: { assignedCapability: true, status: true, errorMessage: true } });
+      assert.fail(`Turn 4 workflow expected COMPLETED, got ${finalWfState?.status}: ${JSON.stringify(failTasks)}`);
+    }
+    const convMsgs = await prisma.conversationMessage.findMany({
+      where: { conversationId: conv.id, role: 'AGENCY_MANAGER' },
+      orderBy: { createdAt: 'desc' },
+    });
+    const wfCardMsg = convMsgs.find(
+      (m) => m.structuredPayload?.type === 'RECOMMENDATION_CARD' && m.structuredPayload?.workflowId === t4.workflow.id
+    );
+    assert.ok(wfCardMsg, 'Turn 4 completed workflow must post RECOMMENDATION_CARD');
+    assert.ok(!/^Findings:\s*\d+/im.test(wfCardMsg.content), 'Turn 4 completed chat message must not be count-only');
+    assert.match(wfCardMsg.content, /Direct Answer:/i);
+
+    // Turn 5: "Enough data?" -> META_SUFFICIENCY gap answer, no sdi.ai, no new job
+    const jobsBeforeT5 = await prisma.researchJob.count({ where: { tenantId, brandId } });
+    const t5 = await send('Enough data?');
+    assert.equal(t5.workflow, null);
+    assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT5);
+    assert.match(t5.assistantMessage.content, /Budget/i);
+    assert.ok(!/sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(t5.assistantMessage.content));
+
+    // Turn 6: "Summarize all research outcomes" -> SUMMARY_OF_PRIOR, NO new job, 6-part contract, drops wrong-company & own-site
+    const jobsBeforeT6 = await prisma.researchJob.count({ where: { tenantId, brandId } });
+    const t6 = await send('Summarize all research outcomes');
+    assert.equal(t6.workflow, null);
+    assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT6);
+    assert.match(t6.assistantMessage.content, /Direct Answer:/i);
+    assert.match(t6.assistantMessage.content, /example-marketing-insights\.org/i);
+    assert.match(t6.assistantMessage.content, /Confidence:/i);
+    assert.match(t6.assistantMessage.content, /Mapping:/i);
+    assert.match(t6.assistantMessage.content, /Next Step:/i);
+    assert.ok(!/sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(t6.assistantMessage.content), 'Turn 6 must drop wrong-company sources');
+    assert.ok(!/sentient-digital\.in\/about/i.test(t6.assistantMessage.content), 'Turn 6 must drop own website from market-demand findings');
+
+    // Turn 7: Correction -> applied & confirmed, exclusions locked, NO new job, typo not repeated
+    const jobsBeforeT7 = await prisma.researchJob.count({ where: { tenantId, brandId } });
+    const t7 = await send('Correction: our domain is sentient-digital.in, not sdi.ai and not Sentient Digital Inc.');
+    assert.equal(t7.workflow, null);
+    assert.equal(t7.assistantMessage.intent, 'PROFILE_UPDATE');
+    assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT7);
+    assert.match(t7.assistantMessage.content, /sentient-digital\.in/i);
+    assert.match(t7.assistantMessage.content, /Disambiguation Locked/i);
+
+    // Turn 8: Repeat target + site -> no duplicate job, already recorded
+    const jobsBeforeT8 = await prisma.researchJob.count({ where: { tenantId, brandId } });
+    const t8 = await send('Target SMB, startup, enterprise; official site sentient-digital.in');
+    assert.equal(t8.workflow, null);
+    assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT8);
+    assert.match(t8.assistantMessage.content, /Already Recorded/i);
+
+    // Turn 9: "So what are research findings" -> cumulative synthesis, zero wrong-company sources
+    const t9 = await send('So what are research findings');
+    assert.equal(t9.workflow, null);
+    assert.match(t9.assistantMessage.content, /example-marketing-insights\.org/i);
+    assert.ok(!/sdi\.ai|undersea warfare|limacon|lima[cç]on|sentient-digital\.in\/about/i.test(t9.assistantMessage.content));
+
+    // Direct helper verification for entity lock & output contract banning "Findings: N"
+    const lock = extractBrandEntityLock({
+      brand: { name: 'Sentient Digital' },
+      business: { industry: 'Digital Marketing & AI Automation' },
+      confirmedFacts: [{ category: 'PROFILE', key: 'site', title: 'Official Website', value: 'https://sentient-digital.in' }],
+    });
+    assert.equal(verifySourceEntityMatch({ url: 'https://sdi.ai/news', title: 'Defense' }, lock).ok, false);
+    assert.equal(verifySourceEntityMatch({ url: 'https://sentient-digital.in/services', title: 'Services' }, lock).ok, false);
+    const contract = formatResearchOutputContract({ brandName: 'Sentient Digital', question: 'demand', findings: [], entityLock: lock });
+    assert.ok(!/^Findings:\s*\d+/im.test(contract.text));
+  } finally {
+    if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
+    else process.env.LLM_OFFLINE_MODE = origOffline;
+  }
+});

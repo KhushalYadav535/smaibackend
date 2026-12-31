@@ -2,6 +2,7 @@ import { prisma } from '../config/db.js';
 import { executeSpecialistTask } from './agentRuntime.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { checkStageOnboardingGate } from './onboardingGateService.js';
+import { extractBrandEntityLock, formatResearchOutputContract } from './researchIntelligence.js';
 
 const activeWorkflowIds = new Set();
 let workerTimer = null;
@@ -759,15 +760,45 @@ export async function runWorkflow(workflowId, correlationId = null) {
         ? 'No APPROVED or READY content versions are currently active. Open Content Studio to approve your draft (or select an approved version) before clicking Export Ready Package.'
         : nextAction;
 
+      const researchReport = completedOutputs.find(
+        (o) => o.deliverable_type === 'RESEARCH_REPORT'
+      );
       const evidenceList = Array.from(
         new Set(completedOutputs.flatMap((o) => o.evidence_refs || []).filter(Boolean))
-      ).slice(0, 5);
+      ).slice(0, 8);
       const assumptionsList = completedOutputs.flatMap((o) => o.assumptions || []).slice(0, 4);
-      const summaryText = `I've finished preparing **${wf.title}** for **${wf.brand.name}**.${
+
+      let summaryText = `I've finished preparing **${wf.title}** for **${wf.brand.name}**.${
         approvalNeeded ? '\n\nPlease review the prepared deliverable and let me know if you approve or want adjustments.' : ''
       }${
         isEmptyPublishCheck && publishReport?.rationale ? `\n\n${publishReport.rationale}` : ''
       }${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
+      let effectiveEvidence = evidenceList.length ? evidenceList : ['Grounded in confirmed Brand Brain profile & guidelines'];
+      let structuredFindings = [];
+
+      // Output contract: never drop stored Research findings into a count-only summary message
+      if (researchReport && wf.intent === 'RESEARCH') {
+        const entityLock =
+          researchReport.deliverable?.entityLock ||
+          extractBrandEntityLock({
+            brand: wf.brand,
+            business: wf.business || {},
+            confirmedFacts: [],
+          });
+        const contract = formatResearchOutputContract({
+          brandName: wf.brand.name,
+          question: wf.objective,
+          findings: researchReport.deliverable?.findings || [],
+          gaps: researchReport.deliverable?.gaps || [],
+          recommendations: researchReport.deliverable?.recommendations || [],
+          entityLock,
+          nextStep: nextAction,
+        });
+        summaryText = `${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
+        if (contract.evidenceLines.length > 0) effectiveEvidence = contract.evidenceLines;
+        structuredFindings = contract.validFindings;
+        pushDeliverableLink('Open Brand Brain Research', '/brands?tab=research', researchReport.deliverable?.researchJobId || wf.id);
+      }
 
       await prisma.conversationMessage.create({
         data: {
@@ -780,10 +811,23 @@ export async function runWorkflow(workflowId, correlationId = null) {
           structuredPayload: {
             type: 'RECOMMENDATION_CARD',
             workflowId: wf.id,
+            ...(structuredFindings.length > 0
+              ? {
+                  researchFindings: structuredFindings.slice(0, 8).map((f) => ({
+                    claim: f.claim,
+                    summary: f.summary,
+                    sourceTitle: f.sourceTitle,
+                    sourceUrl: f.sourceUrl,
+                    publisher: f.publisher,
+                    confidence: f.confidence,
+                    isVerified: Boolean(f.isVerified),
+                  })),
+                }
+              : {}),
             recommendation: {
               recommendation: `Prepared deliverables for "${wf.title}"`,
               objectiveRationale: completedOutputs.map((o) => o.rationale).filter(Boolean).join(' ') || wf.objective,
-              evidence: evidenceList.length ? evidenceList : ['Grounded in confirmed Brand Brain profile & guidelines'],
+              evidence: effectiveEvidence,
               assumptions: assumptionsList.length ? assumptionsList : ['Operates in MVP Assist Mode; no external publishing or spend executed.'],
               expectedOutcome: 'Structured, versioned deliverables ready for human review (not guaranteed metrics).',
               decisionRequired: approvalNeeded ? 'Review, edit if needed, and Approve or Request Changes.' : 'No mandatory approval required.',

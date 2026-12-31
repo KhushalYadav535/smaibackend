@@ -4,6 +4,11 @@ import { generateStructured, searchWebWithOpenRouter } from './llmGateway.js';
 import { recordAudit } from './auditService.js';
 import { validateSafePublicUrl } from '../utils/crypto.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
+import {
+  buildInheritedResearchBrief,
+  extractBrandEntityLock,
+  verifySourceEntityMatch,
+} from './researchIntelligence.js';
 
 const ResearchOutputSchema = z.object({
   findings: z.array(
@@ -319,6 +324,7 @@ export async function executePermittedResearch({
   question,
   targetUrls = [],
   brandContextSummary = '',
+  entityLock: providedEntityLock = null,
   userId = null,
   correlationId = null,
 }) {
@@ -490,14 +496,44 @@ export async function executePermittedResearch({
     return { allowed: true, job: failedJob, findings: errorFindings };
   }
 
-  const broadQuerySignals = /\b(headline|news|latest|today|recent|trend|industry|market|competitor)\b/i.test(question);
+  // Z185: Always compute exact confirmed Brand Brain fact count using getBrandContextPackage eligibility rules (never cap at take: 4).
+  const confirmedFactWhere = {
+    tenantId,
+    brandId,
+    isArchived: false,
+    provenance: { in: ['USER_CONFIRMED', 'SOURCE_VERIFIED'] },
+    origin: { not: 'THIRD_PARTY_REFERENCE' },
+    OR: [{ origin: { not: 'AGENCY_GENERATED' } }, { provenance: 'USER_CONFIRMED' }],
+  };
+  const confirmedBrandFactCount = await prisma.brainFact.count({ where: confirmedFactWhere });
+  const allConfirmedFactsForLock = await prisma.brainFact.findMany({
+    where: confirmedFactWhere,
+    orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
+    take: 30,
+    select: { category: true, key: true, title: true, value: true },
+  });
+  const brandRecordForLock = await prisma.brand.findFirst({
+    where: { id: brandId, tenantId },
+    include: { business: true },
+  });
+  const entityLock =
+    providedEntityLock ||
+    extractBrandEntityLock({
+      brand: brandRecordForLock || { name: brandContextSummary },
+      business: brandRecordForLock?.business || {},
+      confirmedFacts: allConfirmedFactsForLock,
+    });
+  const inheritedBrief = buildInheritedResearchBrief({ question, entityLock });
+  const effectiveBrandContext = [inheritedBrief.briefSummary, brandContextSummary].filter(Boolean).join(' | ').slice(0, 320);
+
+  const broadQuerySignals = /\b(headline|news|latest|today|recent|trend|industry|market|competitor|demand|smb|startup|enterprise|service|services)\b/i.test(question);
   if (
     (fetchedSources.length === 0 || (broadQuerySignals && fetchedSources.length < 3)) &&
     ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category)
   ) {
     const searched = await searchPermittedWeb({
-      query: question,
-      brandContext: brandContextSummary,
+      query: inheritedBrief.searchQuery || question,
+      brandContext: effectiveBrandContext,
       allowedDomains,
       specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     });
@@ -509,6 +545,23 @@ export async function executePermittedResearch({
     }
   }
 
+  // Entity lock & homonym disambiguation: drop wrong-company lookalikes (e.g. sdi.ai / undersea warfare / acoustics)
+  // and separate own website/LinkedIn profile pages from third-party market-demand findings.
+  const verifiedMarketSources = [];
+  const ownProfileSources = [];
+  const droppedCollisions = [];
+  for (const src of fetchedSources) {
+    const check = verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false });
+    if (check.ok) {
+      verifiedMarketSources.push(src);
+    } else if (check.isOwnProfile) {
+      ownProfileSources.push(src);
+    } else {
+      droppedCollisions.push({ url: src.url, reason: check.reason });
+    }
+  }
+  const usableSources = verifiedMarketSources;
+
   const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';
   const activeSkill = await resolveActiveSkillInstructions({
     code: skillCode,
@@ -518,31 +571,20 @@ export async function executePermittedResearch({
   });
 
   // Z185: Always compute exact confirmed Brand Brain fact count using getBrandContextPackage eligibility rules (never cap at take: 4).
-  const confirmedFactWhere = {
-    tenantId,
-    brandId,
-    isArchived: false,
-    provenance: { in: ['USER_CONFIRMED', 'SOURCE_VERIFIED'] },
-    origin: { not: 'THIRD_PARTY_REFERENCE' },
-    OR: [{ origin: { not: 'AGENCY_GENERATED' } }, { provenance: 'USER_CONFIRMED' }],
-  };
-  const confirmedBrandFactCount = await prisma.brainFact.count({ where: confirmedFactWhere });
-  const confirmedBrandFacts =
-    fetchedSources.length === 0
-      ? await prisma.brainFact.findMany({
-          where: confirmedFactWhere,
-          orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
-          take: 4,
-          select: { title: true, value: true, category: true },
-        })
-      : [];
+  const confirmedBrandFacts = usableSources.length === 0 ? allConfirmedFactsForLock.slice(0, 6) : [];
 
   const now = new Date();
   const todayIso = now.toISOString().slice(0, 10);
   const todayReadable = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
   const currentMonthYear = now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
-  const systemPrompt = `You are the Research Agent. Current date: ${todayReadable} (${todayIso}). Analyze the research question for the brand using ONLY the supplied brand context, confirmedBrandFacts, and fetchedWebExcerpts.
+  const systemPrompt = `You are the Research Agent. Current date: ${todayReadable} (${todayIso}). Analyze the research question for "${inheritedBrief.entityLabel}" using ONLY the supplied entityLock, inheritedBrief, confirmedBrandFacts, and fetchedWebExcerpts.
+ENTITY LOCK & DISAMBIGUATION (STRICT):
+- Brand identity: ${inheritedBrief.entityLabel} | ${inheritedBrief.briefSummary}
+- Explicitly EXCLUDE same-name or unrelated companies/domains/topics: ${inheritedBrief.exclusions.join(', ') || 'None specified'}.
+- Verify every source matches this brand's industry, services, target segments, and regions BEFORE citing it.
+- NEVER treat the brand's own website or LinkedIn page as market-demand evidence.
+- Map every demand finding to a specific confirmed service/solution x target segment x region.
 STRICT INTEGRITY RULE:
 - NEVER invent URLs, publishers, or statistics.
 - NEVER cite outdated training-cutoff dates (e.g. 2020–2024); when noting recency or gaps, reference the current date (${currentMonthYear}).
@@ -556,10 +598,22 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     currentMonthYear,
     category,
     question,
-    brandContextSummary,
+    entityLock: {
+      brandName: entityLock.brandName,
+      officialDomain: entityLock.officialDomain,
+      industry: entityLock.industry,
+      services: entityLock.serviceTitles,
+      segments: entityLock.segments,
+      regions: entityLock.regions,
+      excludedDomains: entityLock.excludedDomains,
+      excludedTerms: entityLock.excludedTerms,
+    },
+    inheritedBrief: inheritedBrief.briefSummary,
+    brandContextSummary: effectiveBrandContext,
     confirmedBrandFactCount,
     confirmedBrandFacts,
-    fetchedWebExcerpts: fetchedSources,
+    fetchedWebExcerpts: usableSources,
+    ownProfileSourcesCount: ownProfileSources.length,
     specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     allowedDomains,
   });
@@ -575,35 +629,35 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         {
           claim: `Initial ${category.toLowerCase().replace('_', ' ')} framing for: ${question}`,
           summary:
-            fetchedSources.length > 0
-              ? `Observed source material from ${fetchedSources.map((s) => s.hostname).join(', ')}: ${fetchedSources[0].excerpt.slice(0, 240)}`
+            usableSources.length > 0
+              ? `Observed source material from ${usableSources.map((s) => s.hostname).join(', ')}: ${usableSources[0].excerpt.slice(0, 240)}`
               : confirmedBrandFacts.length > 0
-              ? `No live external web results returned; synthesized directional framing from confirmed Brand Brain facts (${confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; ').slice(0, 240)}).`
+              ? `No live third-party market-demand sources matched entity lock; directional framing grounded in confirmed Brand Brain facts (${confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; ').slice(0, 240)}).`
               : `No live external URLs were provided; synthesized directional insights from confirmed brand context only.`,
           source_url:
-            fetchedSources[0]?.url ||
+            usableSources[0]?.url ||
             (confirmedBrandFacts.length > 0 ? 'internal://brand-brain' : 'internal://brain-and-domain-synthesis'),
           source_title:
-            fetchedSources[0]?.title ||
+            usableSources[0]?.title ||
             (confirmedBrandFacts.length > 0 ? 'Confirmed Brand Brain Facts' : 'Confirmed Brand Brain Context'),
           publisher:
-            fetchedSources[0]?.hostname ||
+            usableSources[0]?.hostname ||
             (confirmedBrandFacts.length > 0
               ? 'Verified Internal Brand Brain (No external web source)'
               : 'Agency Domain Synthesis (No live web fetch)'),
-          confidence: fetchedSources.length > 0 ? 'MEDIUM' : 'LOW',
+          confidence: usableSources.length > 0 ? 'MEDIUM' : 'LOW',
           limitations:
-            fetchedSources.length > 0
+            usableSources.length > 0
               ? ['Excerpt reflects point-in-time page snapshot only.']
               : confirmedBrandFactCount > 0
-              ? [`Live external web search returned no verified sources; directional context used ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`]
+              ? [`Live external web search returned no verified third-party sources matching entity lock; directional context used ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`]
               : ['Live external web search returned no verified sources and 0 confirmed Brand Brain facts exist for this brand.'],
         },
       ],
       gaps:
-        fetchedSources.length === 0
+        usableSources.length === 0
           ? confirmedBrandFactCount > 0
-            ? [`No live external web sources returned; synthesized directional context from ${confirmedBrandFactCount} confirmed Brand Brain fact(s). Add external reference URLs in Business & Brands for third-party citations.`]
+            ? [`No live external web sources returned matching entity lock; synthesized directional context from ${confirmedBrandFactCount} confirmed Brand Brain fact(s). Add external reference URLs in Business & Brands for third-party citations.`]
             : ['No live external web sources returned and 0 confirmed Brand Brain facts are recorded for this brand. Add confirmed facts or public reference URLs in Business & Brands.']
           : [],
       recommendations: ['Validate target audience assumptions with customer interviews or recent campaign analytics.'],
@@ -614,7 +668,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   const distinctiveTokens = extractDistinctiveQueryTokens(question);
 
   // Z28: Honest no-results state for opaque bare-token queries with zero verified matching sources
-  if (isOpaqueToken && fetchedSources.length === 0) {
+  if (isOpaqueToken && usableSources.length === 0) {
     const noMatchGap = `No verified external sources matched "${question}". Try a broader topic or add reference URLs in Business & Brands.`;
     const completedEmpty = await prisma.researchJob.update({
       where: { id: job.id },
@@ -661,10 +715,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
         }
       );
 
-  const fetchedUrlSet = new Set(fetchedSources.map((s) => s.url));
-  const fetchedByUrl = new Map(fetchedSources.map((s) => [s.url, s]));
+  const fetchedUrlSet = new Set(usableSources.map((s) => s.url));
+  const fetchedByUrl = new Map(usableSources.map((s) => [s.url, s]));
   const createdFindings = [];
   for (const f of result.data.findings) {
+    // Entity-lock guard on LLM-emitted findings: silently drop wrong-company collisions & own-profile pages
+    const entityCheck = verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false });
+    if (!entityCheck.ok) {
+      droppedCollisions.push({ url: f.source_url, reason: entityCheck.reason });
+      continue;
+    }
     const isVerified = fetchedUrlSet.has(f.source_url);
     const matchedSrc = fetchedByUrl.get(f.source_url);
     const isRelevant =
@@ -704,10 +764,14 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   );
   // Z162 / Z185: Truthfully reflect exact confirmed Brand Brain fact count (excluding archived/third-party/unconfirmed agency facts).
   const brainFactGap =
-    fetchedSources.length === 0
+    usableSources.length === 0
       ? confirmedBrandFactCount > 0
-        ? `No live external web sources returned; synthesized from ${confirmedBrandFactCount} confirmed Brand Brain fact(s). Add external reference URLs for third-party citations.`
+        ? `No live third-party market-demand sources matched entity lock for ${inheritedBrief.entityLabel}; synthesized from ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`
         : 'No live external web sources returned and 0 confirmed Brand Brain facts are recorded for this brand. Add confirmed facts or public reference URLs in Business & Brands.'
+      : null;
+  const disambigGap =
+    droppedCollisions.length > 0 || ownProfileSources.length > 0
+      ? `Filtered out ${droppedCollisions.length} irrelevant/wrong-company source(s) and kept ${ownProfileSources.length} own-brand profile source(s) separate from market-demand findings.`
       : null;
   const normalizeFactCountText = (text) =>
     String(text || '').replace(
@@ -718,6 +782,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     new Set([
       ...partialErrorGaps,
       ...(brainFactGap ? [brainFactGap] : []),
+      ...(disambigGap ? [disambigGap] : []),
       ...(result.data.gaps || []).map((g) => normalizeFactCountText(sanitizeCutoffDates(g))),
     ])
   );

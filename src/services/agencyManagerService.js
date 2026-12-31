@@ -19,7 +19,16 @@ import {
   extractAndPersistConversationFacts,
   formatHumanWorkflowSteps,
   loadClientRelationshipMemory,
+  persistProfileUpdateOrCorrection,
 } from './agencyMemoryService.js';
+import {
+  buildInheritedResearchBrief,
+  classifyPrimaryRouterIntent,
+  extractBrandEntityLock,
+  formatResearchOutputContract,
+  TYPO_TOLERANT_RESEARCH_RE,
+  verifySourceEntityMatch,
+} from './researchIntelligence.js';
 
 const IntentAnalysisSchema = z.object({
   intent: z.enum([
@@ -540,7 +549,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
     };
   }
 
-  if (lower.includes('competitor') || lower.includes('research') || lower.includes('market')) {
+  if (TYPO_TOLERANT_RESEARCH_RE.test(lower) || /\bcompetitor\s+(?:analysis|research|landscape|benchmark)\b/i.test(lower)) {
     return {
       intent: 'RESEARCH',
       riskClass: 'RECOMMENDATION',
@@ -548,7 +557,7 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
       clarificationQuestion: null,
       extractedParams: {
         objective: messageText,
-        researchCategory: lower.includes('competitor') ? 'COMPETITOR' : lower.includes('audience') || lower.includes('trend') ? 'AUDIENCE_TREND' : 'MARKET_INDUSTRY',
+        researchCategory: lower.includes('competitor') ? 'COMPETITOR' : lower.includes('audience') || lower.includes('trend') || lower.includes('demand') ? 'AUDIENCE_TREND' : 'MARKET_INDUSTRY',
       },
     };
   }
@@ -905,6 +914,245 @@ async function executeHandleAgencyConversationMessage({
       data: { pendingClarification: null },
     });
   }
+  // Pre-compute Entity Lock + Brand-first primary router BEFORE any LLM call or workflow job runs.
+  const entityLock = extractBrandEntityLock({
+    brand: ctx.brand,
+    business: ctx.business,
+    confirmedFacts: ctx.confirmedFacts || [],
+    pendingFacts: ctx.pendingFacts || [],
+    threadMessages: conversation.messages || [],
+  });
+  const asksReadOnlyConfirmNoCreatePre =
+    /\b(?:create\s+nothing|do\s+not\s+create|don'?t\s+create|nothing\s+(?:should\s+be\s+)?created|no\s+(?:new\s+)?(?:workflow|workflows|strategy|campaign|post|records?)|only\s+(?:confirm|quote|read|review|list|summarize)|just\s+(?:confirm|quote|read|review|list)|confirm\s+(?:the\s+|both\s+)?(?:attach(?:ed|ments?)|files?|filenames?).{0,80}(?:quote|verbatim|nothing))\b/i.test(
+      messageText
+    );
+  let forcedResearchRequest = false;
+
+  if (!regenerateReply && !asksReadOnlyConfirmNoCreatePre && !pendingClarification) {
+    const priorFindingsCount = await prisma.researchFinding.count({
+      where: { tenantId, brandId: conversation.brandId },
+    });
+    const primaryIntent = classifyPrimaryRouterIntent(messageText, { hasPriorResearch: priorFindingsCount > 0 });
+
+    if (primaryIntent?.kind === 'META_SUFFICIENCY') {
+      const allDocs = await prisma.knowledgeDocument.findMany({
+        where: { tenantId, businessId: conversation.businessId, brandId: conversation.brandId },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, title: true, extractionStatus: true, sourceType: true },
+      });
+      const confirmedDocs = allDocs.filter((d) => ['CONFIRMED', 'APPROVED', 'IMPORTED'].includes(String(d.extractionStatus || '').toUpperCase()));
+      const extractedDocs = allDocs.filter((d) => String(d.extractionStatus || '').toUpperCase() === 'EXTRACTED');
+      const confirmedFactTitles = (ctx.confirmedFacts || []).map((f) => f.title).filter(Boolean);
+      const pendingFactTitles = (ctx.pendingFacts || []).map((f) => f.title).filter(Boolean);
+      const serviceList = entityLock.services.length
+        ? entityLock.services.slice(0, 8).map((s) => `- ${s}`).join('\n')
+        : '- No confirmed services/solutions recorded yet.';
+      const gateEntries = [
+        ['Research', readiness?.gates?.research],
+        ['Content', readiness?.gates?.content],
+        ['Strategy', readiness?.gates?.strategy],
+        ['Campaigns & Plans', readiness?.gates?.channels],
+        ['Creative / Visual', readiness?.gates?.creative],
+        ['Paid Budget / Simulation', readiness?.gates?.paid],
+      ];
+      const readyGates = gateEntries.filter(([, g]) => g?.ready).map(([label]) => label);
+      const missingLines = gateEntries
+        .filter(([, g]) => g && !g.ready)
+        .map(([label, g]) => `- **${label}**: missing ${(g.missing || []).map((m) => `${m.label} (${m.question})`).join('; ')}`);
+
+      const replyText = [
+        `**Direct Answer:** Yes — I checked **${ctx.brand.name}**'s Brand Brain directly (no web search was run). You currently have **${ctx.confirmedFacts.length} confirmed fact(s)**${ctx.pendingFacts.length ? `, **${ctx.pendingFacts.length} extracted/pending fact(s)** awaiting confirmation` : ''}, and **${allDocs.length} uploaded/ingested document(s)** (**${confirmedDocs.length} confirmed**, **${extractedDocs.length} extracted**).`,
+        `**Brand Identity & Official Website:** ${entityLock.brandName}${entityLock.officialDomain ? ` — \`${entityLock.officialDomain}\`` : ' (website domain not yet confirmed)'}${entityLock.segments.length ? ` | **Segments:** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? ` | **Regions:** ${entityLock.regions.join(', ')}` : ''}`,
+        `**Confirmed Services & Solutions:**\n${serviceList}`,
+        `**Documents & Fact Titles:**\n- **Confirmed facts:** ${confirmedFactTitles.slice(0, 12).join(', ') || 'None'}\n${pendingFactTitles.length ? `- **EXTRACTED (not yet confirmed):** ${pendingFactTitles.slice(0, 8).join(', ')}\n` : ''}- **Documents:** ${allDocs.slice(0, 10).map((d) => `${d.title} (${d.extractionStatus})`).join(', ') || 'None'}`,
+        `**Readiness Gates:**\n- **Ready:** ${readyGates.join(', ') || 'None yet'}\n${missingLines.length ? missingLines.join('\n') : '- All onboarding readiness gates are satisfied.'}`,
+        `**Next Step:** ${missingLines.length ? 'Reply with the missing detail(s) listed above (for example, your target customer segments or monthly budget) so I can update Brand Brain immediately.' : 'Everything is ready — ask me to run targeted market-demand research or draft your Marketing Strategy.'}`,
+      ].join('\n\n');
+
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: replyText,
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          structuredPayload: {
+            type: 'CONSULTATIVE_REPLY',
+            routerIntent: 'META_SUFFICIENCY',
+            links: [
+              { label: 'Open Brand Brain', path: '/brands' },
+              { label: 'Open Uploads & URLs', path: '/brands?tab=uploads' },
+            ],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
+
+    if (primaryIntent?.kind === 'SUMMARY_OF_PRIOR') {
+      const storedJobs = await prisma.researchJob.findMany({
+        where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
+        include: { findings: true },
+        orderBy: { createdAt: 'desc' },
+        take: 12,
+      });
+      const allStoredFindings = storedJobs.flatMap((j) => j.findings || []);
+      const filteredOutCount = allStoredFindings.filter((f) => !verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok).length;
+      const allGaps = storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []));
+      const allRecs = storedJobs.flatMap((j) => (Array.isArray(j.recommendations) ? j.recommendations : []));
+      if (filteredOutCount > 0) {
+        allGaps.push(`Excluded ${filteredOutCount} irrelevant, wrong-company, or own-profile source(s) from this synthesis.`);
+      }
+
+      const contract = formatResearchOutputContract({
+        brandName: ctx.brand.name,
+        question: messageText,
+        findings: allStoredFindings,
+        gaps: allGaps,
+        recommendations: allRecs,
+        entityLock,
+        directAnswer:
+          allStoredFindings.length === 0
+            ? `No stored research jobs exist yet for **${ctx.brand.name}**. No new web research was started.`
+            : undefined,
+      });
+
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: contract.text,
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          structuredPayload: {
+            type: 'CONSULTATIVE_REPLY',
+            routerIntent: 'SUMMARY_OF_PRIOR',
+            researchFindings: contract.validFindings.slice(0, 8).map((f) => ({
+              claim: f.claim,
+              summary: f.summary,
+              sourceTitle: f.sourceTitle,
+              sourceUrl: f.sourceUrl,
+              publisher: f.publisher,
+              confidence: f.confidence,
+              isVerified: Boolean(f.isVerified),
+            })),
+            links: [{ label: 'Open Brand Brain Research', path: '/brands?tab=research' }],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
+
+    if (primaryIntent?.kind === 'CORRECTION' || primaryIntent?.kind === 'PROFILE_UPDATE') {
+      const isCorrection = primaryIntent.kind === 'CORRECTION';
+      const structuredWrite = await persistProfileUpdateOrCorrection({
+        tenantId,
+        businessId: conversation.businessId,
+        brandId: conversation.brandId,
+        conversationTitle: conversation.title,
+        messageText,
+        isCorrection,
+        userId,
+        correlationId,
+      });
+      const lines = [];
+      if (structuredWrite.savedFacts.length > 0) {
+        lines.push(
+          `**Updated in Brand Brain:**\n${structuredWrite.savedFacts.map((f) => `- **${f.title}**: ${f.value} (\`${f.provenance}\`)`).join('\n')}`
+        );
+      }
+      if (structuredWrite.unchanged.length > 0) {
+        lines.push(
+          `**Already Recorded (no duplicate created):**\n${structuredWrite.unchanged.map((f) => `- **${f.title}**: ${f.value}`).join('\n')}`
+        );
+      }
+      if (structuredWrite.conflicts.length > 0) {
+        lines.push(
+          `**Needs Confirmation (conflict with prior confirmed fact):**\n${structuredWrite.conflicts.map((c) => `- **${c.title}**: proposed "${c.proposedValue}" vs existing "${c.existingValue}". Reply to confirm which wins.`).join('\n')}`
+        );
+      }
+      if (lines.length === 0) {
+        lines.push(
+          `Noted your ${isCorrection ? 'correction' : 'profile update'} for **${ctx.brand.name}** (${structuredWrite.extracted.correctedDomain || entityLock.officialDomain || 'official profile'}).`
+        );
+      }
+      const exList = [
+        ...structuredWrite.extracted.excludedDomains,
+        ...structuredWrite.extracted.excludedTerms,
+      ];
+      if (isCorrection && exList.length > 0) {
+        lines.push(`**Disambiguation Locked:** I will permanently exclude **${exList.join(', ')}** from all future research and summaries.`);
+      }
+      const replyText = [
+        isCorrection
+          ? `**Correction Applied for ${ctx.brand.name}** (no new research job was launched):`
+          : `**Profile Saved to Brand Brain for ${ctx.brand.name}** (no research job was launched):`,
+        ...lines,
+        `**Next Step:** Say *"research demand for our services across our target segments and regions"* whenever you want a fresh entity-locked market-demand report, or ask to check readiness.`,
+      ].join('\n\n');
+
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: replyText,
+          intent: 'PROFILE_UPDATE',
+          riskClass: 'MATERIAL_RECORD_CHANGE',
+          structuredPayload: {
+            type: 'CONSULTATIVE_REPLY',
+            routerIntent: primaryIntent.kind,
+            savedFacts: structuredWrite.savedFacts,
+            conflicts: structuredWrite.conflicts,
+            links: [{ label: 'Open Brand Brain', path: '/brands' }],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
+
+    if (primaryIntent?.kind === 'GENERAL_QUESTION' && primaryIntent.brainFirstFocus === 'SERVICES') {
+      const confirmedServices = entityLock.services;
+      const pendingServices = (ctx.pendingFacts || [])
+        .slice(0, 6)
+        .map((f) => `${f.title}: ${f.value}`);
+      const serviceText = confirmedServices.length
+        ? confirmedServices.map((s, i) => `${i + 1}. **${s}**`).join('\n')
+        : 'No confirmed services or solutions are recorded in Brand Brain yet.';
+      const pendingNote = pendingServices.length
+        ? `\n\n**EXTRACTED (not yet confirmed):**\n${pendingServices.map((s) => `- ${s}`).join('\n')}`
+        : '';
+      const replyText = `Here are the actual services & solutions recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:\n\n${serviceText}${pendingNote}${entityLock.segments.length ? `\n\n**Target Segments:** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? `\n**Target Regions:** ${entityLock.regions.join(', ')}` : ''}\n\n**Next Step:** Ask to research demand mapped to these services, or let me know if any service needs updating.`;
+
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: replyText,
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          structuredPayload: {
+            type: 'CONSULTATIVE_REPLY',
+            routerIntent: 'GENERAL_QUESTION',
+            links: [{ label: 'Open Brand Brain', path: '/brands' }],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
+
+    if (primaryIntent?.kind === 'RESEARCH_REQUEST') {
+      forcedResearchRequest = true;
+    }
+  }
+
   const systemPrompt = `${AGENCY_MANAGER_CORE_PROMPT}
 
 Classify the client's message for brand "${ctx.brand.name}" using loaded Relationship Memory and pending clarification state.
@@ -1075,7 +1323,7 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
   if (
     !regenerateReply &&
     !pendingClarification &&
-    asksLiveWebResearch &&
+    (forcedResearchRequest || asksLiveWebResearch) &&
     analysis.intent !== 'PUBLISH_PREP' &&
     analysis.intent !== 'PERFORMANCE_ANALYSIS' &&
     analysis.intent !== 'AD_SIMULATION' &&
@@ -1094,7 +1342,9 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
         objective: messageText,
         researchCategory: /\bcompetitor/i.test(messageText)
           ? 'COMPETITOR'
-          : /\b(market|industry|packaging|trends|headlines)\b/i.test(messageText)
+          : /\b(demand|smb|startup|enterprise|audience|trends?)\b/i.test(messageText)
+          ? 'AUDIENCE_TREND'
+          : /\b(market|industry|packaging|headlines)\b/i.test(messageText)
           ? 'MARKET_INDUSTRY'
           : 'GENERAL_WEB',
       },
@@ -1164,7 +1414,7 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
         : recentJobs;
       const existingHttpFindings = prioritizedJobs
         .flatMap((j) => j.findings || [])
-        .filter((f) => f?.sourceUrl && /^https?:\/\//i.test(f.sourceUrl));
+        .filter((f) => f?.sourceUrl && /^https?:\/\//i.test(f.sourceUrl) && verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok);
 
       if (existingHttpFindings.length > 0) {
         retryResearchFindings = existingHttpFindings.slice(0, 5).map((f) => ({
@@ -1712,6 +1962,8 @@ Remember:
     cadencePerWeek: analysis.extractedParams?.cadencePerWeek || 3,
     researchCategory: analysis.extractedParams?.researchCategory || 'MARKET_INDUSTRY',
     targetUrls: analysis.extractedParams?.targetUrls || [],
+    entityLock,
+    inheritedResearchBrief: buildInheritedResearchBrief({ question: effectiveObjective, entityLock }),
   };
 
   const trimWorkflowLabel = (txt, maxLen = 78) => {

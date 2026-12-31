@@ -3,6 +3,11 @@ import { prisma } from '../config/db.js';
 import { assertBrandScope } from '../middleware/scope.js';
 import { getBrandContextPackage, upsertBrainFact } from './brainService.js';
 import { generateStructured } from './llmGateway.js';
+import {
+  extractCorrectionsFromMessage,
+  extractRegionsFromText,
+  extractSegmentsFromText,
+} from './researchIntelligence.js';
 
 export const PROMPT_SPEC_VERSION = '2.1.0';
 
@@ -301,8 +306,8 @@ export async function loadClientRelationshipMemory({
         OR: [{ brandId }, ...(brandCtx.brand.shareBusinessFacts ? [{ brandId: null }] : [])],
       },
       orderBy: { createdAt: 'desc' },
-      take: 5,
-      select: { id: true, title: true, extractionStatus: true },
+      take: 30,
+      select: { id: true, title: true, extractionStatus: true, sourceType: true, origin: true },
     }),
   ]);
 
@@ -850,4 +855,143 @@ Only extract facts clearly confirmed by the client in their message (product, au
   }
 
   return { savedFacts, conflicts };
+}
+
+/**
+ * Deterministically persists profile updates & user corrections (target segments, regions,
+ * official domain/website, and wrong-company exclusions) directly into Brand Brain and Brand/Business fields.
+ */
+export async function persistProfileUpdateOrCorrection({
+  tenantId,
+  businessId,
+  brandId,
+  conversationTitle,
+  messageText,
+  isCorrection = false,
+  userId = null,
+  correlationId = null,
+}) {
+  const extracted = extractCorrectionsFromMessage(messageText);
+  const savedFacts = [];
+  const conflicts = [];
+  const unchanged = [];
+
+  const brand = await prisma.brand.findFirst({
+    where: { id: brandId, tenantId },
+    include: { business: true },
+  });
+  if (!brand) return { savedFacts, conflicts, unchanged, extracted };
+
+  const upsertAndTrack = async ({ category, key, title, value, forceOverwrite = false, provenance = 'USER_CONFIRMED' }) => {
+    const existing = await prisma.brainFact.findFirst({
+      where: { tenantId, businessId, brandId, key, provenance: { not: 'SUPERSEDED' } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    if (existing && existing.value.trim().toLowerCase() === value.trim().toLowerCase()) {
+      unchanged.push({ title, value, provenance: existing.provenance });
+      return;
+    }
+    const res = await upsertBrainFact({
+      tenantId,
+      businessId,
+      brandId,
+      scopeType: 'BRAND',
+      category,
+      key,
+      title,
+      value,
+      origin: 'CLIENT_SUPPLIED',
+      provenance,
+      confidence: 1.0,
+      sourceType: 'CONVERSATION',
+      sourceRef: conversationTitle || (isCorrection ? 'Client correction in chat' : 'Client profile statement in chat'),
+      userId,
+      forceOverwrite,
+      correlationId,
+    });
+    if (res.conflictDetected) {
+      conflicts.push({ title, proposedValue: value, existingValue: res.fact.value });
+    } else {
+      savedFacts.push({
+        id: res.fact.id,
+        title: res.fact.title,
+        value: res.fact.value,
+        category: res.fact.category,
+        provenance: res.fact.provenance,
+      });
+    }
+  };
+
+  // Target segments -> Brain fact + Brand.targetAudience so onboarding readiness reflects immediately
+  const segs = extracted.segments || extractSegmentsFromText(messageText);
+  if (segs.length > 0) {
+    const mergedAudience = Array.from(new Set([...(Array.isArray(brand.targetAudience) ? brand.targetAudience : []), ...segs]));
+    await prisma.brand.update({
+      where: { id: brand.id },
+      data: { targetAudience: mergedAudience },
+    });
+    await upsertAndTrack({
+      category: 'AUDIENCE',
+      key: 'target_audience_segments',
+      title: 'Target Customers & Segments',
+      value: mergedAudience.join(', '),
+      forceOverwrite: true,
+    });
+  }
+
+  // Target regions -> Brain fact + Business.geography
+  const regs = extracted.regions || extractRegionsFromText(messageText);
+  if (regs.length > 0) {
+    const existingGeo = brand.business?.geography
+      ? String(brand.business.geography).split(/[,;|/]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const mergedGeo = Array.from(new Set([...existingGeo, ...regs]));
+    await prisma.business.update({
+      where: { id: brand.businessId },
+      data: { geography: mergedGeo.join(', ') },
+    });
+    await upsertAndTrack({
+      category: 'AUDIENCE',
+      key: 'target_regions',
+      title: 'Target Markets & Regions',
+      value: mergedGeo.join(', '),
+      forceOverwrite: true,
+    });
+  }
+
+  // Official website / corrected domain
+  if (extracted.correctedDomain) {
+    await upsertAndTrack({
+      category: 'PROFILE',
+      key: 'official_website_domain',
+      title: 'Official Website Domain',
+      value: `https://${extracted.correctedDomain}`,
+      forceOverwrite: Boolean(isCorrection),
+    });
+  }
+
+  // Excluded wrong-company domains/phrases stored as confirmed GUIDELINE constraints
+  if (extracted.excludedDomains.length > 0 || extracted.excludedTerms.length > 0) {
+    const existingExcl = await prisma.brainFact.findFirst({
+      where: { tenantId, businessId, brandId, key: 'research_entity_exclusions', provenance: { not: 'SUPERSEDED' } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    const prevParts = existingExcl?.value
+      ? existingExcl.value.split(/[;,|]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const newParts = [
+      ...extracted.excludedDomains.map((d) => `not ${d}`),
+      ...extracted.excludedTerms.map((t) => `not ${t}`),
+    ];
+    const combined = Array.from(new Set([...prevParts, ...newParts])).join('; ');
+    await upsertAndTrack({
+      category: 'GUIDELINES',
+      key: 'research_entity_exclusions',
+      title: 'Excluded Lookalike Companies & Domains',
+      value: combined,
+      forceOverwrite: true,
+    });
+  }
+
+  return { savedFacts, conflicts, unchanged, extracted };
 }

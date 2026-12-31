@@ -275,6 +275,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       question: task.objective,
       targetUrls: ctx.targetUrls || [],
       brandContextSummary: `${business.industry || ''}. ${brand.description || ''}. Audience: ${JSON.stringify(brand.targetAudience || [])} (Brand label: ${brand.name})`,
+      entityLock: ctx.entityLock || null,
       correlationId,
     });
 
@@ -293,6 +294,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       });
     }
 
+    const topClaim = res.findings[0]?.claim || 'No verified third-party market-demand findings matched the brand entity lock.';
     return buildOutputEnvelope({
       task,
       agentVersion,
@@ -304,15 +306,17 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
         findings: res.findings,
         gaps: res.job.gaps,
         recommendations: res.job.recommendations,
+        entityLock: ctx.entityLock || null,
       },
-      rationale: `Completed ${ctx.researchCategory || 'MARKET_INDUSTRY'} research with ${res.findings.length} recorded finding(s).`,
-      evidenceRefs: Array.from(new Set(res.findings.map((f) => `${f.sourceTitle} (${f.sourceUrl})`))),
+      rationale: topClaim,
+      evidenceRefs: Array.from(new Set(res.findings.map((f) => `${f.claim} — ${f.sourceTitle} (${f.sourceUrl})`))),
       assumptions: res.job.gaps || [],
       limitations: res.findings.some((f) => !f.isVerified)
         ? ['Unverified synthesized findings are explicitly labelled with LOW confidence.']
         : [],
       qualityChecks: [
         { check: 'research_permission_enforced', status: 'PASS', detail: 'Permission verified prior to research execution.' },
+        { check: 'entity_lock_applied', status: 'PASS', detail: 'Sources verified against brand domain, industry, and exclusions.' },
         { check: 'source_attribution_present', status: 'PASS', detail: `${res.findings.length} finding(s) carry source URL and access timestamp.` },
       ],
       downstreamHandoff: ['marketing_strategist', 'campaign_planner'],
