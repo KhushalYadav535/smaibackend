@@ -794,8 +794,12 @@ export async function runWorkflow(workflowId, correlationId = null) {
           entityLock,
           mode: 'REPORT',
           noEvidenceCells: researchReport.deliverable?.noEvidenceCells || [],
+          canonicalMappings: researchReport.deliverable?.canonicalMappings || null,
           displayLimit: 15,
-          nextStep: nextAction,
+          nextStep:
+            researchReport.deliverable?.noEvidenceCells?.length > 0
+              ? null
+              : nextAction,
         });
         summaryText = `${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
         if (contract.evidenceLines.length > 0) effectiveEvidence = contract.evidenceLines;

@@ -145,9 +145,20 @@ export function extractRegionsFromSource(source = {}) {
   return specific.length > 0 ? specific : out;
 }
 
+const REGION_WORD_PATTERNS = KNOWN_REGION_PATTERNS;
+
+function stripSmeEnterpriseTerms(text) {
+  return String(text || '')
+    .replace(/\b(?:micro,?\s+)?small\s*(?:and|&|to)\s*medium(?:-sized)?\s+enterprises?\b/gi, 'small business')
+    .replace(/\bmicro\s+enterprises?\b/gi, 'small business');
+}
+
 export function extractSegmentsFromText(text) {
+  const sanitized = stripSmeEnterpriseTerms(text);
   const raw = String(text || '');
-  return KNOWN_SEGMENT_PATTERNS.filter((p) => p.re.test(raw)).map((p) => p.label);
+  return KNOWN_SEGMENT_PATTERNS.filter((p) =>
+    p.label === 'Enterprises' ? p.re.test(sanitized) : p.re.test(raw)
+  ).map((p) => p.label);
 }
 
 export function extractSegmentsFromSource(source = {}) {
@@ -160,6 +171,69 @@ export function extractSegmentsFromSource(source = {}) {
   }
   const hay = `${source.sourceTitle || source.source_title || source.title || ''} ${source.publisher || ''} ${source.claim || ''} ${source.summary || ''} ${source.excerpt || ''} ${pathname.replace(/[/_-]+/g, ' ')}`;
   return extractSegmentsFromText(hay);
+}
+
+export function normalizeCanonicalUrl(url) {
+  const raw = String(url || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw);
+    u.hash = '';
+    const cleanHost = u.hostname.toLowerCase().replace(/^www\./, '');
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    return `${u.protocol.toLowerCase()}//${cleanHost}${cleanPath}${u.search}`;
+  } catch {
+    return raw.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+export function canonicalSourceObjectId(brandId, url) {
+  return `${brandId}:${normalizeCanonicalUrl(url)}`.slice(0, 220);
+}
+
+export function isStaleCoverageGapLine(line) {
+  return /\b(?:no\s+verified\s+(?:market-demand\s+)?evidence|missing\s+region(?:\(s\)|\s+evidence)|missing\s+segment(?:\(s\)|\s+evidence)|explicitly\s+searched\s*[—–-]|searched\s*\(\s*no\s+evidence\s*\)|no\s+specific\s+audience\s+insights\s+or\s+market\s+trends)\b/i.test(
+    String(line || '')
+  );
+}
+
+export function parseNoEvidenceGaps(gapLines = []) {
+  const byKey = new Map();
+  for (const raw of gapLines || []) {
+    const g = String(raw || '').trim();
+    // New format: Searched (no evidence) — cell: UAE × Startups | date: 2026-12-31 | queries: "q1"; "q2"
+    const mNew = g.match(/searched\s*\(\s*no\s+evidence\s*\)\s*[—–-]\s*cell:\s*([^×|]+?)\s*×\s*([^|]+?)(?:\s*\|\s*date:\s*([0-9-]+))?(?:\s*\|\s*queries:\s*(.+))?$/i);
+    if (mNew) {
+      const region = mNew[1].trim();
+      const segment = mNew[2].trim();
+      const key = `${region.toLowerCase()}::${segment.toLowerCase()}`;
+      const existing = byKey.get(key) || { region, segment, searchedDate: null, queries: [] };
+      const qParts = mNew[4]
+        ? mNew[4]
+            .split(/;\s*/)
+            .map((q) => q.replace(/^["']|["']\.?$/g, '').trim())
+            .filter(Boolean)
+        : [];
+      byKey.set(key, {
+        region,
+        segment,
+        searchedDate: mNew[3] || existing.searchedDate,
+        queries: dedupeStrings([...existing.queries, ...qParts]).slice(0, 4),
+      });
+      continue;
+    }
+    // Legacy format: Explicitly searched — no verified evidence found for cell: USA × Enterprises.
+    const mOld = g.match(/no\s+verified\s+evidence\s+found\s+for\s+cell:\s*([^×]+?)\s*×\s*([^.]+?)\.?$/i);
+    if (mOld) {
+      const region = mOld[1].trim();
+      const segment = mOld[2].trim();
+      const key = `${region.toLowerCase()}::${segment.toLowerCase()}`;
+      if (!byKey.has(key)) {
+        byKey.set(key, { region, segment, searchedDate: null, queries: [] });
+      }
+    }
+  }
+  return Array.from(byKey.values());
 }
 
 function dedupeStrings(arr) {
@@ -239,17 +313,22 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     );
   if (asksMetaSufficiency) return { kind: 'META_SUFFICIENCY' };
 
-  // 2. SUMMARY_OF_PRIOR: synthesize stored findings unless user explicitly requests NEW/FRESH research
+  // 2. SUMMARY_OF_PRIOR: synthesize stored findings ALWAYS unless user explicitly requests NEW/FRESH/AGAIN/GAP research
   const explicitlyRequestsFreshResearch =
-    /\b(?:new|fresh|another|run\s+(?:a\s+)?new|rerun|re-run|do\s+more|additional)\s+(?:web\s+|live\s+|market\s+)?(?:research|reserach|resarch|resear)\b/i.test(
+    /\b(?:(?:new|fresh|another|rerun|re-run|additional|more|targeted(?:\s+gap)?|gap)\s+(?:web\s+|live\s+|market\s+|cell\s+)?(?:research|reserach|resarch|resear)|run\s+(?:a\s+)?(?:new|fresh|targeted)\s+(?:research|search)|(?:research|search)\s+(?:this\s+|it\s+)?again|do\s+research\s+again)\b/i.test(
       raw
     );
+  const det = '(?:(?:all|of|the|our|my|prior|previous|existing|completed|stored|available|current|latest|so\\s+far)\\s+)*';
   const asksSummaryOfPrior =
     !explicitlyRequestsFreshResearch &&
-    /\b(?:summari[sz]e\s+(?:all\s+|the\s+|our\s+|prior\s+|previous\s+)?(?:research|findings?|outcomes?|results?)|summary\s+of\s+(?:all\s+|the\s+|prior\s+)?research|what\s+are\s+(?:the\s+|our\s+|your\s+)?(?:research\s+)?(?:findings?|outcomes?|takeaways?)|so\s+what\s+are\s+(?:the\s+)?(?:research\s+)?findings?|share\s+(?:the\s+)?(?:research\s+)?(?:findings?|summary|outcomes?)|recap\s+(?:the\s+)?research|all\s+research\s+outcomes?)\b/i.test(
-      raw
-    );
-  if (asksSummaryOfPrior || (!explicitlyRequestsFreshResearch && hasPriorResearch && /\bwhat\s+did\s+(?:you|we|the\s+research)\s+find\b/i.test(raw))) {
+    (new RegExp(
+      `\\b(?:summari[sz]e|summrize|summery|summary\\s+of|recap|synthesi[sz]e|give\\s+(?:me\\s+)?(?:a\\s+)?(?:summary|recap|overview)\\s+of|share|show\\s+(?:me\\s+)?|list)\\s+${det}(?:research|findings?|outcomes?|results?|takeaways?|insights?|sources?|reports?)\\b`,
+      'i'
+    ).test(raw) ||
+      /\b(?:what(?:'s|\s+are|\s+were)\s+(?:all\s+|the\s+|our\s+|your\s+|those\s+)*(?:research\s+)?(?:findings?|outcomes?|results?|takeaways?|conclusions?)|so\s+what\s+are\s+(?:all\s+|the\s+|our\s+)*(?:research\s+)?(?:findings?|outcomes?|results?)|research\s+(?:summary|recap|outcomes?|findings?)\b|what\s+did\s+(?:you|we|the\s+research)\s+find\b)/i.test(
+        raw
+      ));
+  if (asksSummaryOfPrior) {
     return { kind: 'SUMMARY_OF_PRIOR' };
   }
 
@@ -653,18 +732,75 @@ function scoreServiceMatches(hay, serviceTitles = []) {
 }
 
 /**
- * Maps a finding strictly from its own content & metadata (sourceUrl, title, publisher, claim, summary, excerpt).
+ * Deterministically scores regions from strongest evidence (URL host/path + title + claim = 3)
+ * vs weaker body mentions (summary + excerpt = 1) so multi-region sources never flip across jobs.
+ */
+function scoreRegionMatches(source = {}) {
+  const rawUrl = String(source.sourceUrl || source.source_url || source.url || '').trim();
+  const host = normalizeDomain(rawUrl) || '';
+  let pathname = '';
+  try {
+    if (/^https?:\/\//i.test(rawUrl)) pathname = new URL(rawUrl).pathname || '';
+  } catch {
+    pathname = '';
+  }
+  const strongText = `${source.sourceTitle || source.source_title || source.title || ''} ${source.publisher || ''} ${source.claim || ''} ${pathname.replace(/[/_-]+/g, ' ')}`;
+  const bodyText = `${source.summary || ''} ${source.excerpt || ''}`;
+  const scored = [];
+  for (const p of KNOWN_REGION_PATTERNS) {
+    if (p.label === 'Global') continue;
+    let score = 0;
+    if (p.hostRe && p.hostRe.test(host)) score += 4;
+    if (p.pathRe && p.pathRe.test(pathname)) score += 3;
+    if (p.re.test(strongText)) score += 3;
+    if (p.re.test(bodyText)) score += 1;
+    if (score > 0) scored.push({ label: p.label, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  return scored;
+}
+
+function scoreSegmentMatches(source = {}) {
+  const rawUrl = String(source.sourceUrl || source.source_url || source.url || '').trim();
+  let pathname = '';
+  try {
+    if (/^https?:\/\//i.test(rawUrl)) pathname = new URL(rawUrl).pathname || '';
+  } catch {
+    pathname = '';
+  }
+  const strongRaw = `${source.sourceTitle || source.source_title || source.title || ''} ${source.claim || ''} ${pathname.replace(/[/_-]+/g, ' ')}`;
+  const strongSanitized = stripSmeEnterpriseTerms(strongRaw);
+  const bodyRaw = `${source.summary || ''} ${source.excerpt || ''}`;
+  const bodySanitized = stripSmeEnterpriseTerms(bodyRaw);
+  const scored = [];
+  for (const p of KNOWN_SEGMENT_PATTERNS) {
+    if (!['SMBs', 'Startups', 'Enterprises', 'Mid-market', 'B2B', 'B2C', 'D2C', 'SaaS', 'E-commerce', 'Agencies', 'Founders'].includes(p.label)) continue;
+    let score = 0;
+    const isEnt = p.label === 'Enterprises';
+    if (p.re.test(isEnt ? strongSanitized : strongRaw)) score += 3;
+    if (p.re.test(isEnt ? bodySanitized : bodyRaw)) score += 1;
+    if (score > 0) scored.push({ label: p.label, score });
+  }
+  scored.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  return scored;
+}
+
+/**
+ * Maps a finding strictly from its own content & metadata (sourceUrl, title, publisher, claim, summary, excerpt),
+ * or reuses its locked canonical mapping record keyed by brandId + normalizedUrl when supplied.
  * NEVER fabricates entityLock regions or segments when absent from the source!
  */
-export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}) {
+export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}, canonicalOverride = null) {
   const hay = `${finding.sourceUrl || finding.source_url || finding.url || ''} ${finding.sourceTitle || finding.source_title || finding.title || ''} ${finding.publisher || ''} ${finding.claim || ''} ${finding.summary || ''} ${finding.excerpt || ''}`.toLowerCase();
   const cleanServiceTitles = dedupeStrings((entityLock.serviceTitles || []).filter((s) => !isSectionHeadingJunk(s)));
   const serviceScores = scoreServiceMatches(hay, cleanServiceTitles);
   const matchedServices = serviceScores.slice(0, 2).map((s) => s.title);
-  const matchedService = matchedServices[0] || (cleanServiceTitles.length === 1 ? cleanServiceTitles[0] : 'General Confirmed Services');
+  const computedService = matchedServices[0] || (cleanServiceTitles.length === 1 ? cleanServiceTitles[0] : 'General Confirmed Services');
 
-  const detectedRegions = extractRegionsFromSource(finding);
-  const detectedSegments = extractSegmentsFromSource(finding);
+  const regionScores = scoreRegionMatches(finding);
+  const segmentScores = scoreSegmentMatches(finding);
+  const detectedRegions = regionScores.map((r) => r.label);
+  const detectedSegments = segmentScores.map((s) => s.label);
 
   const targetRegionSet = new Set((entityLock.regions || []).map((r) => r.toLowerCase()));
   const targetSegmentSet = new Set((entityLock.segments || []).map((s) => s.toLowerCase()));
@@ -676,17 +812,18 @@ export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}) 
     ? detectedSegments.filter((s) => targetSegmentSet.has(s.toLowerCase()))
     : detectedSegments;
 
-  const primaryRegion = targetRegions[0] || null;
-  const primarySegment = targetSegments[0] || null;
+  const primaryRegion = canonicalOverride && canonicalOverride.region !== undefined ? canonicalOverride.region : (targetRegions[0] || null);
+  const primarySegment = canonicalOverride && canonicalOverride.segment !== undefined ? canonicalOverride.segment : (targetSegments[0] || null);
+  const mappedService = canonicalOverride?.service || computedService;
 
-  const mappedRegion = detectedRegions.length ? detectedRegions.join(', ') : 'Unspecified region';
-  const mappedSegment = detectedSegments.length ? detectedSegments.join(', ') : 'Unspecified segment';
+  const mappedRegion = primaryRegion || (detectedRegions.length ? detectedRegions.join(', ') : 'Unspecified region');
+  const mappedSegment = primarySegment || (detectedSegments.length ? detectedSegments.join(', ') : 'Unspecified segment');
 
-  const hasSpecificMatch = targetRegions.length > 0 || targetSegments.length > 0 || serviceScores.length > 0;
+  const hasSpecificMatch = Boolean(primaryRegion || primarySegment) || serviceScores.length > 0;
   const relevance = hasSpecificMatch ? 'HIGH' : finding.isVerified ? 'MEDIUM' : 'LOW';
 
   return {
-    mappedService: matchedService,
+    mappedService,
     matchedServices,
     mappedSegment,
     mappedRegion,
@@ -696,37 +833,60 @@ export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}) 
     targetSegments,
     primaryRegion,
     primarySegment,
+    regionScores,
+    segmentScores,
+    canonicalLocked: Boolean(canonicalOverride),
     relevance,
   };
 }
 
 /**
- * Deduplicates findings strictly by normalized sourceUrl + normalized claim so counts ALWAYS equal listed items.
+ * Deduplicates findings strictly by normalized URL (keeping richest verified entry) so the SAME URL
+ * never appears twice with conflicting segment/region labels across jobs.
  */
 export function deduplicateFindings(findings = []) {
-  const seen = new Set();
+  const byUrl = new Map();
   const out = [];
   for (const f of findings || []) {
-    const urlKey = String(f.sourceUrl || f.source_url || f.url || '').trim().toLowerCase().replace(/\/+$/, '');
-    const claimKey = String(f.claim || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').slice(0, 80);
-    const k = `${urlKey}::${claimKey}`;
-    if (seen.has(k)) continue;
-    seen.add(k);
-    out.push(f);
+    const urlKey = normalizeCanonicalUrl(f.sourceUrl || f.source_url || f.url || '');
+    if (!urlKey || !/^https?:\/\//i.test(urlKey)) {
+      const claimKey = String(f.claim || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').slice(0, 80);
+      const k = `${urlKey}::${claimKey}`;
+      if (!byUrl.has(k)) {
+        byUrl.set(k, f);
+        out.push(f);
+      }
+      continue;
+    }
+    if (!byUrl.has(urlKey)) {
+      byUrl.set(urlKey, out.length);
+      out.push(f);
+    } else {
+      // Keep the entry with richer summary/confidence without duplicating the URL
+      const prevIdx = byUrl.get(urlKey);
+      const prev = out[prevIdx];
+      const prevScore = (prev?.isVerified ? 2 : 0) + (prev?.summary?.length || 0) / 200;
+      const curScore = (f?.isVerified ? 2 : 0) + (f?.summary?.length || 0) / 200;
+      if (curScore > prevScore) {
+        out[prevIdx] = { ...prev, claim: prev.claim || f.claim, summary: f.summary.length > (prev.summary?.length || 0) ? f.summary : prev.summary };
+      }
+    }
   }
   return out;
 }
 
 /**
- * Single source of truth: annotates every unique external finding with validated content/metadata-derived
- * region, segment, and multi-service mappings, and assigns EACH mapped finding to EXACTLY ONE primary
- * (region, segment) target cell so matrix sum === mappedTotal with zero contradictions.
+ * Single source of truth: annotates every unique external finding with its canonical mapping
+ * (reusing canonicalMappings keyed by normalized URL whenever present, or deterministically
+ * scoring content/metadata WITHOUT job-dependent cell-count flipping!).
+ * Assigns EACH mapped finding to EXACTLY ONE primary (region, segment) target cell so matrix sum === mappedTotal.
  */
 export function buildCoverageMatrix({
   entityLock = {},
   findings = [],
   question = '',
   noEvidenceCells = [],
+  canonicalMappings = null,
 } = {}) {
   const qRegions = extractRegionsFromText(question);
   const qSegments = extractSegmentsFromText(question);
@@ -736,21 +896,37 @@ export function buildCoverageMatrix({
   const effectiveRegions = regions.length > 0 ? regions : [];
   const effectiveSegments = segments.length > 0 ? segments : [];
 
-  const noEvidenceKeySet = new Set(
-    (noEvidenceCells || []).map((c) => `${String(c.region || '').toLowerCase()}::${String(c.segment || '').toLowerCase()}`)
-  );
+  const noEvidenceMap = new Map();
+  for (const c of noEvidenceCells || []) {
+    const key = `${String(c.region || '').toLowerCase()}::${String(c.segment || '').toLowerCase()}`;
+    noEvidenceMap.set(key, {
+      searchedDate: c.searchedDate || null,
+      queries: Array.isArray(c.queries) ? c.queries : [],
+    });
+  }
+
+  const getCanonical = (url) => {
+    if (!canonicalMappings) return null;
+    const norm = normalizeCanonicalUrl(url);
+    if (!norm) return null;
+    if (canonicalMappings instanceof Map) return canonicalMappings.get(norm) || null;
+    return canonicalMappings[norm] || null;
+  };
 
   const cellMap = new Map();
   const cells = [];
   for (const r of effectiveRegions) {
     for (const s of effectiveSegments) {
       const key = `${r.toLowerCase()}::${s.toLowerCase()}`;
+      const nec = noEvidenceMap.get(key);
       const cell = {
         region: r,
         segment: s,
         count: 0,
         covered: false,
-        searchedNoEvidence: noEvidenceKeySet.has(key),
+        searchedNoEvidence: Boolean(nec),
+        searchedDate: nec?.searchedDate || null,
+        queries: nec?.queries || [],
         sourceUrls: [],
       };
       cells.push(cell);
@@ -762,63 +938,50 @@ export function buildCoverageMatrix({
   const mappedFindings = [];
   const unmappedFindings = [];
 
-  // Process single-region/single-segment findings first so multi-region/segment findings fill remaining gaps cleanly
-  const preliminary = (findings || []).map((f) => {
+  for (const f of findings || []) {
     const rawUrl = String(f.sourceUrl || f.source_url || f.url || '').trim();
     const isExternal = /^https?:\/\//i.test(rawUrl);
-    const map = mapFindingToServiceSegmentRegion(f, entityLock);
-    const candRegions = isExternal
-      ? map.detectedRegions.filter((dr) => effectiveRegions.some((er) => er.toLowerCase() === dr.toLowerCase()))
-      : [];
-    const candSegments = isExternal
-      ? map.detectedSegments.filter((ds) => effectiveSegments.some((es) => es.toLowerCase() === ds.toLowerCase()))
-      : [];
-    return { f, isExternal, map, candRegions, candSegments, specificity: candRegions.length * 10 + candSegments.length };
-  });
+    const canonical = isExternal ? getCanonical(rawUrl) : null;
+    const map = mapFindingToServiceSegmentRegion(f, entityLock, canonical);
 
-  const sortedForAssign = [...preliminary].sort((a, b) => a.specificity - b.specificity);
-  const assignedByRef = new Map();
-
-  for (const item of sortedForAssign) {
     let assignedRegion = null;
     let assignedSegment = null;
-    if (item.isExternal && item.candRegions.length > 0 && item.candSegments.length > 0) {
-      let bestCell = null;
-      for (const r of item.candRegions) {
-        for (const s of item.candSegments) {
-          const canonicalR = effectiveRegions.find((er) => er.toLowerCase() === r.toLowerCase()) || r;
-          const canonicalS = effectiveSegments.find((es) => es.toLowerCase() === s.toLowerCase()) || s;
-          const cell = cellMap.get(`${canonicalR.toLowerCase()}::${canonicalS.toLowerCase()}`);
-          if (!cell) continue;
-          if (!bestCell || cell.count < bestCell.count) {
-            bestCell = cell;
-          }
+    if (isExternal) {
+      if (canonical && canonical.region && canonical.segment) {
+        const canonicalCell = cellMap.get(`${canonical.region.toLowerCase()}::${canonical.segment.toLowerCase()}`);
+        if (canonicalCell) {
+          assignedRegion = canonicalCell.region;
+          assignedSegment = canonicalCell.segment;
+        }
+      } else if (map.primaryRegion && map.primarySegment) {
+        // Deterministic primary selection from source content/metadata scores ONLY (never job-order cell.count!)
+        const candCell = cellMap.get(`${map.primaryRegion.toLowerCase()}::${map.primarySegment.toLowerCase()}`);
+        if (candCell) {
+          assignedRegion = candCell.region;
+          assignedSegment = candCell.segment;
         }
       }
-      if (bestCell) {
-        bestCell.count += 1;
-        bestCell.covered = true;
-        bestCell.searchedNoEvidence = false;
-        const u = String(item.f.sourceUrl || item.f.source_url || item.f.url || '').trim();
-        if (u) bestCell.sourceUrls.push(u);
-        assignedRegion = bestCell.region;
-        assignedSegment = bestCell.segment;
-      }
     }
+
+    if (assignedRegion && assignedSegment) {
+      const cell = cellMap.get(`${assignedRegion.toLowerCase()}::${assignedSegment.toLowerCase()}`);
+      cell.count += 1;
+      cell.covered = true;
+      cell.searchedNoEvidence = false;
+      cell.searchedDate = null;
+      cell.queries = [];
+      if (rawUrl) cell.sourceUrls.push(rawUrl);
+    }
+
     const finalMap = {
-      ...item.map,
+      ...map,
       primaryRegion: assignedRegion,
       primarySegment: assignedSegment,
       mappedToCell: Boolean(assignedRegion && assignedSegment),
-      secondaryRegions: item.candRegions.filter((r) => !assignedRegion || r.toLowerCase() !== assignedRegion.toLowerCase()),
-      secondarySegments: item.candSegments.filter((s) => !assignedSegment || s.toLowerCase() !== assignedSegment.toLowerCase()),
+      secondaryRegions: map.targetRegions.filter((r) => !assignedRegion || r.toLowerCase() !== assignedRegion.toLowerCase()),
+      secondarySegments: map.targetSegments.filter((s) => !assignedSegment || s.toLowerCase() !== assignedSegment.toLowerCase()),
     };
-    assignedByRef.set(item.f, finalMap);
-  }
-
-  for (const item of preliminary) {
-    const finalMap = assignedByRef.get(item.f);
-    const entry = { finding: item.f, mapping: finalMap };
+    const entry = { finding: f, mapping: finalMap };
     annotatedFindings.push(entry);
     if (finalMap.mappedToCell) mappedFindings.push(entry);
     else unmappedFindings.push(entry);
@@ -851,7 +1014,9 @@ export function buildCoverageMatrix({
       const cols = effectiveSegments.map((s) => {
         const c = cellMap.get(`${r.toLowerCase()}::${s.toLowerCase()}`);
         if (c && c.covered) return `Covered (${c.count})`;
-        if (c && c.searchedNoEvidence) return 'No evidence found (searched)';
+        if (c && c.searchedNoEvidence) {
+          return c.searchedDate ? `No evidence found (searched ${c.searchedDate})` : 'No evidence found (searched)';
+        }
         return 'GAP (no evidence)';
       });
       return `| ${r} | ${cols.join(' | ')} |`;
@@ -901,6 +1066,7 @@ export function formatResearchOutputContract({
   nextStep = '',
   mode = 'REPORT',
   noEvidenceCells = [],
+  canonicalMappings = null,
   displayLimit = 10,
   sourceJobCount = null,
 }) {
@@ -925,6 +1091,7 @@ export function formatResearchOutputContract({
     findings: validFindings,
     question,
     noEvidenceCells,
+    canonicalMappings,
   });
 
   // Prioritize displayed findings so mapped sources covering diverse cells appear first
@@ -1022,25 +1189,46 @@ export function formatResearchOutputContract({
       .join('\n\n');
   }
 
+  // Material Gaps STRICTLY mirror the empty cells of the CURRENT matrix — never stale carried-over gaps!
   const coverageGaps = [];
-  if (coverage.missingRegions.length > 0) {
-    coverageGaps.push(`Missing region evidence: ${coverage.missingRegions.join(', ')} (no verified market-demand source mapped).`);
-  }
-  if (coverage.missingSegments.length > 0) {
-    coverageGaps.push(`Missing segment evidence: ${coverage.missingSegments.join(', ')} (no verified market-demand source mapped).`);
+  if (coverage.totalCells > 0) {
+    for (const c of coverage.missingCells) {
+      if (c.searchedNoEvidence) {
+        const meta = [
+          c.searchedDate ? `date: ${c.searchedDate}` : '',
+          c.queries?.length ? `queries: ${c.queries.map((q) => `"${q}"`).join('; ')}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ');
+        coverageGaps.push(`**${c.region} × ${c.segment}**: No evidence found (searched${meta ? ` — ${meta}` : ''}).`);
+      } else {
+        coverageGaps.push(`**${c.region} × ${c.segment}**: GAP (not yet searched).`);
+      }
+    }
+  } else {
+    if (coverage.missingRegions.length > 0) {
+      coverageGaps.push(`Missing region evidence: ${coverage.missingRegions.join(', ')}.`);
+    }
+    if (coverage.missingSegments.length > 0) {
+      coverageGaps.push(`Missing segment evidence: ${coverage.missingSegments.join(', ')}.`);
+    }
   }
   if (excludedCount > 0) {
     coverageGaps.push(`Excluded ${excludedCount} irrelevant/wrong-company/own-profile source(s) separately (${excludedSummary}).`);
   }
-  const cleanGaps = dedupeStrings([...coverageGaps, ...(gaps || [])]).slice(0, 8);
+  const nonStaleExtraGaps = (gaps || []).filter((g) => !isStaleCoverageGapLine(g));
+  const cleanGaps = dedupeStrings([...coverageGaps, ...nonStaleExtraGaps]);
   const gapSection = cleanGaps.length
     ? cleanGaps.map((g) => `- ${g}`).join('\n')
-    : '- Live market sources represent point-in-time snapshots; validate pricing/demand with active campaign metrics or client discovery calls.';
+    : coverage.totalCells > 0 && coverage.isComplete
+      ? `- All ${coverage.totalCells}/${coverage.totalCells} target region×segment cells have verified evidence.`
+      : '- Live market sources represent point-in-time snapshots; validate pricing/demand with active campaign metrics or client discovery calls.';
 
+  const missingCellLabels = coverage.missingCells.map((c) => `${c.region} × ${c.segment}`);
   const action =
     nextStep ||
-    (coverage.missingRegions.length || coverage.missingSegments.length
-      ? `Run targeted follow-up research for the missing cells (${[...coverage.missingRegions, ...coverage.missingSegments].join(', ')}) before finalizing your strategy.`
+    (missingCellLabels.length > 0
+      ? `Run targeted follow-up research for the **${missingCellLabels.length} empty cell(s)**: ${missingCellLabels.join(', ')} (or confirm if you want to proceed noting those explicit gaps).`
       : recommendations?.[0] ||
         (displayedFindings.length > 0
           ? 'Confirm whether to turn these mapped demand insights into a Marketing Strategy draft or a segment-specific Campaign Brief.'

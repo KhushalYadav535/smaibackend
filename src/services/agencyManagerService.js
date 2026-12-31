@@ -4,7 +4,7 @@ import { generateStructured, generateText } from './llmGateway.js';
 import { getBrandContextPackage } from './brainService.js';
 import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
-import { getOrCreateResearchPermission, searchPermittedWeb } from './researchService.js';
+import { getOrCreateResearchPermission, loadCanonicalSourceMappings, searchPermittedWeb } from './researchService.js';
 import { computeBrandReadiness } from './onboardingGateService.js';
 import {
   checkGuidelineViolationRequest,
@@ -30,6 +30,7 @@ import {
   extractBrandEntityLock,
   formatResearchOutputContract,
   isSectionHeadingJunk,
+  parseNoEvidenceGaps,
   TYPO_TOLERANT_RESEARCH_RE,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
@@ -553,7 +554,10 @@ function heuristicIntentClassification(messageText, ctx, pendingClarification, r
     };
   }
 
-  if (TYPO_TOLERANT_RESEARCH_RE.test(lower) || /\bcompetitor\s+(?:analysis|research|landscape|benchmark)\b/i.test(lower)) {
+  if (
+    (TYPO_TOLERANT_RESEARCH_RE.test(lower) || /\bcompetitor\s+(?:analysis|research|landscape|benchmark)\b/i.test(lower)) &&
+    !/\b(?:summari[sz]e|summrize|summery|summary\s+of|recap|synthesi[sz]e|what\s+are\s+.*(?:findings?|outcomes?)|so\s+what\s+are)\b/i.test(lower)
+  ) {
     return {
       intent: 'RESEARCH',
       riskClass: 'RECOMMENDATION',
@@ -939,7 +943,7 @@ async function executeHandleAgencyConversationMessage({
     const primaryIntent = classifyPrimaryRouterIntent(messageText, { hasPriorResearch: priorFindingsCount > 0 });
 
     if (primaryIntent?.kind === 'META_SUFFICIENCY') {
-      const [allDocs, storedJobs] = await Promise.all([
+      const [allDocs, storedJobs, canonicalMappings] = await Promise.all([
         prisma.knowledgeDocument.findMany({
           where: { tenantId, businessId: conversation.businessId, brandId: conversation.brandId },
           orderBy: { createdAt: 'desc' },
@@ -951,6 +955,7 @@ async function executeHandleAgencyConversationMessage({
           orderBy: { createdAt: 'desc' },
           take: 15,
         }),
+        loadCanonicalSourceMappings({ tenantId, brandId: conversation.brandId }),
       ]);
       const rawStored = storedJobs.flatMap((j) => j.findings || []);
       const validStored = deduplicateFindings(
@@ -958,12 +963,13 @@ async function executeHandleAgencyConversationMessage({
       );
       const excludedCount = rawStored.filter((f) => !verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok).length;
       const duplicateCount = rawStored.length - excludedCount - validStored.length;
-      const parsedNoEvidence = storedJobs
-        .flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []))
-        .map((g) => String(g || '').match(/no verified evidence found for cell:\s*([^×]+?)\s*×\s*([^.]+?)\.?$/i))
-        .filter(Boolean)
-        .map((m) => ({ region: m[1].trim(), segment: m[2].trim() }));
-      const coverage = buildCoverageMatrix({ entityLock, findings: validStored, noEvidenceCells: parsedNoEvidence });
+      const parsedNoEvidence = parseNoEvidenceGaps(storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : [])));
+      const coverage = buildCoverageMatrix({
+        entityLock,
+        findings: validStored,
+        noEvidenceCells: parsedNoEvidence,
+        canonicalMappings,
+      });
 
       const confirmedDocs = allDocs.filter((d) => ['CONFIRMED', 'APPROVED', 'IMPORTED'].includes(String(d.extractionStatus || '').toUpperCase()));
       const extractedDocs = allDocs.filter((d) => String(d.extractionStatus || '').toUpperCase() === 'EXTRACTED');
@@ -994,6 +1000,7 @@ async function executeHandleAgencyConversationMessage({
 
       const isResearchSufficient =
         validStored.length > 0 &&
+        coverage.missingCells.length === 0 &&
         coverage.missingRegions.length === 0 &&
         coverage.missingSegments.length === 0 &&
         missingLines.length === 0;
@@ -1003,15 +1010,36 @@ async function executeHandleAgencyConversationMessage({
       if (validStored.length === 0) {
         researchGapLines.push('- No verified third-party market-demand findings remain after filtering wrong-company and own-profile sources.');
       }
-      if (coverage.missingRegions.length > 0) {
-        researchGapLines.push(`- **Missing regions:** ${coverage.missingRegions.join(', ')} (no verified market-demand evidence yet).`);
-      }
-      if (coverage.missingSegments.length > 0) {
-        researchGapLines.push(`- **Missing segments:** ${coverage.missingSegments.join(', ')} (no verified market-demand evidence yet).`);
-      }
       if (coverage.totalCells > 0 && coverage.missingCells.length > 0) {
         researchGapLines.push(
-          `- **Uncovered region×segment cells:** ${coverage.coveredCells.length}/${coverage.totalCells} covered.`
+          `- **Uncovered region×segment cells (${coverage.coveredCells.length}/${coverage.totalCells} covered):**`
+        );
+        for (const c of coverage.missingCells) {
+          researchGapLines.push(
+            c.searchedNoEvidence
+              ? `  - **${c.region} × ${c.segment}**: No evidence found (searched${c.searchedDate ? ` on ${c.searchedDate}` : ''}${c.queries?.length ? `; queries: ${c.queries.map((q) => `"${q}"`).join('; ')}` : ''})`
+              : `  - **${c.region} × ${c.segment}**: GAP (not yet searched)`
+          );
+        }
+      } else {
+        if (coverage.missingRegions.length > 0) {
+          researchGapLines.push(`- **Missing regions:** ${coverage.missingRegions.join(', ')} (no verified market-demand evidence yet).`);
+        }
+        if (coverage.missingSegments.length > 0) {
+          researchGapLines.push(`- **Missing segments:** ${coverage.missingSegments.join(', ')} (no verified market-demand evidence yet).`);
+        }
+      }
+
+      const missingCellLabels = coverage.missingCells.map((c) => `${c.region} × ${c.segment}`);
+      const nextStepParts = [];
+      if (missingCellLabels.length > 0) {
+        nextStepParts.push(
+          `1) Run targeted gap research for the **${missingCellLabels.length} empty cell(s): ${missingCellLabels.join(', ')}** (reply *"run targeted research for ${missingCellLabels.map((l) => l.replace(' × ', ' ')).join(' and ')}"* to fill them or log searched-no-evidence)`
+        );
+      }
+      if (missingLines.length > 0) {
+        nextStepParts.push(
+          `${nextStepParts.length ? '2) ' : ''}Provide the missing profile input(s) listed above (for example, your monthly Budget or visual brand guidelines)`
         );
       }
 
@@ -1028,11 +1056,9 @@ async function executeHandleAgencyConversationMessage({
         `**Documents & Fact Titles:**\n- **Confirmed facts:** ${confirmedFactTitles.slice(0, 12).join(', ') || 'None'}\n${pendingFactTitles.length ? `- **EXTRACTED (not yet confirmed):** ${pendingFactTitles.slice(0, 8).join(', ')}\n` : ''}- **Documents:** ${allDocs.slice(0, 10).map((d) => `${d.title} (${d.extractionStatus})`).join(', ') || 'None'}`,
         `**Readiness Gates:**\n- **Ready:** ${readyGates.join(', ') || 'None yet'}\n${missingLines.length ? missingLines.join('\n') : '- All onboarding readiness gates are satisfied.'}`,
         `**Next Step:** ${
-          coverage.missingRegions.length || coverage.missingSegments.length
-            ? `Run targeted follow-up research for **${[...coverage.missingRegions, ...coverage.missingSegments].join(', ')}**${missingLines.length ? ' and provide the missing readiness inputs above (e.g. ad Budget)' : ''}.`
-            : missingLines.length
-              ? 'Provide the missing readiness detail(s) listed above (for example, your monthly Budget) so we can finalize strategy.'
-              : 'Everything is covered — proceed to generate your Marketing Strategy or Campaign Brief.'
+          nextStepParts.length > 0
+            ? `${nextStepParts.join('; then ')}.`
+            : 'Everything is covered — proceed to generate your Marketing Strategy or Campaign Brief.'
         }`,
       ].filter(Boolean).join('\n\n');
 
@@ -1060,19 +1086,18 @@ async function executeHandleAgencyConversationMessage({
     }
 
     if (primaryIntent?.kind === 'SUMMARY_OF_PRIOR') {
-      const storedJobs = await prisma.researchJob.findMany({
-        where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
-        include: { findings: true },
-        orderBy: { createdAt: 'desc' },
-        take: 15,
-      });
+      const [storedJobs, canonicalMappings] = await Promise.all([
+        prisma.researchJob.findMany({
+          where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
+          include: { findings: true },
+          orderBy: { createdAt: 'desc' },
+          take: 15,
+        }),
+        loadCanonicalSourceMappings({ tenantId, brandId: conversation.brandId }),
+      ]);
       const allStoredFindings = storedJobs.flatMap((j) => j.findings || []);
-      const allGaps = storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []));
       const allRecs = storedJobs.flatMap((j) => (Array.isArray(j.recommendations) ? j.recommendations : []));
-      const parsedNoEvidence = allGaps
-        .map((g) => String(g || '').match(/no verified evidence found for cell:\s*([^×]+?)\s*×\s*([^.]+?)\.?$/i))
-        .filter(Boolean)
-        .map((m) => ({ region: m[1].trim(), segment: m[2].trim() }));
+      const parsedNoEvidence = parseNoEvidenceGaps(storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : [])));
 
       const priorWasSummary = (conversation.messages || []).some(
         (m) => m.role === 'AGENCY_MANAGER' && m.structuredPayload?.routerIntent === 'SUMMARY_OF_PRIOR'
@@ -1080,15 +1105,17 @@ async function executeHandleAgencyConversationMessage({
       const isCumulativeAsk =
         priorWasSummary || /\b(?:so\s+what\s+are|overall|cumulative|takeaways?|what\s+did\s+we\s+learn)\b/i.test(messageText);
 
+      // NEVER carry over stale historical job gap lines — Material Gaps are derived strictly from the current matrix!
       const contract = formatResearchOutputContract({
         brandName: ctx.brand.name,
         question: messageText,
         findings: allStoredFindings,
-        gaps: allGaps,
+        gaps: [],
         recommendations: allRecs,
         entityLock,
         mode: isCumulativeAsk ? 'CUMULATIVE' : 'SUMMARY',
         noEvidenceCells: parsedNoEvidence,
+        canonicalMappings,
         displayLimit: 10,
         sourceJobCount: storedJobs.length,
         directAnswer:

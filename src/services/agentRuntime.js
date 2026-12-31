@@ -308,6 +308,7 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
         recommendations: res.job.recommendations,
         entityLock: res.entityLock || ctx.entityLock || null,
         noEvidenceCells: res.noEvidenceCells || [],
+        canonicalMappings: res.canonicalMappingsObj || null,
       },
       rationale: topClaim,
       evidenceRefs: Array.from(new Set(res.findings.map((f) => `${f.claim} — ${f.sourceTitle} (${f.sourceUrl})`))),

@@ -7,9 +7,97 @@ import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import {
   buildCoverageMatrix,
   buildInheritedResearchBrief,
+  canonicalSourceObjectId,
   extractBrandEntityLock,
+  mapFindingToServiceSegmentRegion,
+  normalizeCanonicalUrl,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
+
+/**
+ * Loads durable canonical source mappings keyed by brandId + normalizedUrl from AuditLog.
+ * Reclassification writes a newer RESEARCH_SOURCE_RECLASSIFIED record with a mandatory reason,
+ * so reading ascending and overwriting yields the latest canonical mapping per URL.
+ */
+export async function loadCanonicalSourceMappings({ tenantId, brandId }) {
+  const rows = await prisma.auditLog.findMany({
+    where: {
+      tenantId,
+      brandId,
+      objectType: 'RESEARCH_SOURCE_CANONICAL',
+      action: { in: ['RESEARCH_SOURCE_CANONICAL_MAPPED', 'RESEARCH_SOURCE_RECLASSIFIED'] },
+    },
+    orderBy: { createdAt: 'asc' },
+    take: 500,
+    select: { action: true, objectId: true, details: true, createdAt: true },
+  });
+  const map = new Map();
+  for (const r of rows) {
+    const d = r.details || {};
+    const normUrl = normalizeCanonicalUrl(d.normalizedUrl || d.url || '');
+    if (!normUrl) continue;
+    map.set(normUrl, {
+      normalizedUrl: normUrl,
+      region: d.region ?? null,
+      segment: d.segment ?? null,
+      service: d.service || null,
+      evidence: d.evidence || null,
+      reason: d.reason || (r.action === 'RESEARCH_SOURCE_RECLASSIFIED' ? 'Reclassified' : 'Initial canonical lock'),
+      lockedAt: r.createdAt?.toISOString?.() || null,
+      reclassified: r.action === 'RESEARCH_SOURCE_RECLASSIFIED',
+    });
+  }
+  return map;
+}
+
+/**
+ * Explicitly reclassifies a canonical source mapping (requires a logged reason).
+ */
+export async function reclassifyCanonicalSource({
+  tenantId,
+  businessId = null,
+  brandId,
+  url,
+  region = null,
+  segment = null,
+  service = null,
+  evidence = null,
+  reason,
+  userId = null,
+  correlationId = null,
+}) {
+  const cleanReason = String(reason || '').trim();
+  if (!cleanReason) {
+    throw new Error('A logged reason is required to reclassify a canonical research source mapping.');
+  }
+  const normUrl = normalizeCanonicalUrl(url);
+  if (!normUrl) throw new Error('A valid source URL is required for reclassification.');
+  const existing = (await loadCanonicalSourceMappings({ tenantId, brandId })).get(normUrl) || null;
+  await recordAudit({
+    tenantId,
+    businessId,
+    brandId,
+    actorId: userId,
+    actorType: userId ? 'USER' : 'AGENT',
+    action: 'RESEARCH_SOURCE_RECLASSIFIED',
+    objectType: 'RESEARCH_SOURCE_CANONICAL',
+    objectId: canonicalSourceObjectId(brandId, normUrl),
+    outcome: 'SUCCEEDED',
+    details: {
+      normalizedUrl: normUrl,
+      region,
+      segment,
+      service,
+      evidence,
+      reason: cleanReason,
+      previous: existing
+        ? { region: existing.region, segment: existing.segment, service: existing.service }
+        : null,
+    },
+    correlationId,
+  });
+  return { normalizedUrl: normUrl, region, segment, service, evidence, reason: cleanReason, previous: existing };
+}
 
 const ResearchOutputSchema = z.object({
   findings: z.array(
@@ -551,14 +639,70 @@ export async function executePermittedResearch({
     }
   }
 
+  // Load durable canonical URL+brand source mappings so repeated URLs never flip segment/region across jobs
+  const canonicalMappings = await loadCanonicalSourceMappings({ tenantId, brandId });
+  const searchDateIso = new Date().toISOString().slice(0, 10);
+
   // Per-cell coverage search loop: query every uncovered (region × segment) cell in parallel batches (up to 15 cells)
-  // prioritizing missing regions (e.g. USA, Australia) and missing segments (e.g. Startups, Enterprises).
+  // prioritizing missing regions (e.g. USA, Australia) and missing segments (e.g. Startups, Enterprises),
+  // plus a second alternate-query pass for stubborn empty cells (e.g. UAE × Startups, USA × Enterprises).
   const initialFiltered = [];
   for (const src of fetchedSources) {
     if (verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok) initialFiltered.push(src);
   }
-  const initialCoverage = buildCoverageMatrix({ entityLock, findings: initialFiltered, question });
-  const searchedCells = [];
+  const initialCoverage = buildCoverageMatrix({ entityLock, findings: initialFiltered, question, canonicalMappings });
+  const searchedCellMap = new Map();
+  const buildAltCellQuery = (cell, svcFallback) => {
+    const segLow = String(cell.segment || '').toLowerCase();
+    if (segLow.includes('startup')) {
+      return `AI startup ecosystem agents automation founders ${cell.region} ${searchDateIso.slice(0, 4)}`;
+    }
+    if (segLow.includes('enterprise')) {
+      return `enterprise AI agent adoption survey transformation ${cell.region} ${searchDateIso.slice(0, 4)}`;
+    }
+    if (segLow.includes('smb') || segLow.includes('sme')) {
+      return `small business SME AI automation adoption report ${cell.region} ${searchDateIso.slice(0, 4)}`;
+    }
+    return `${svcFallback} market demand ${cell.segment} ${cell.region} ${searchDateIso.slice(0, 4)}`;
+  };
+  const recordSearchedCell = (cell, q) => {
+    const key = `${cell.region.toLowerCase()}::${cell.segment.toLowerCase()}`;
+    const prev = searchedCellMap.get(key) || { region: cell.region, segment: cell.segment, queries: [], searchedDate: searchDateIso };
+    if (q && !prev.queries.includes(q)) prev.queries.push(q);
+    searchedCellMap.set(key, prev);
+  };
+
+  const runCellBatch = async (cells, queryBuilder) => {
+    const BATCH_SIZE = 4;
+    for (let i = 0; i < cells.length; i += BATCH_SIZE) {
+      const batch = cells.slice(i, i + BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map((cell, offset) => {
+          const cellQuery = queryBuilder(cell, i + offset);
+          recordSearchedCell(cell, cellQuery);
+          return searchPermittedWeb({
+            query: cellQuery,
+            brandContext: `${cell.region} ${cell.segment}`.slice(0, 140),
+            allowedDomains,
+            specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+            maxResults: 3,
+            timeoutMs: 20000,
+          }).then((items) => ({ cell, items }));
+        })
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          for (const s of r.value.items || []) {
+            if (s?.url && !seenSourceUrls.has(s.url)) {
+              seenSourceUrls.add(s.url);
+              fetchedSources.push(s);
+            }
+          }
+        }
+      }
+    }
+  };
+
   if (
     process.env.LLM_OFFLINE_MODE !== 'true' &&
     ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category) &&
@@ -576,35 +720,17 @@ export async function executePermittedResearch({
       return bRegMiss + bSegMiss - (aRegMiss + aSegMiss);
     }).slice(0, 15);
 
-    const BATCH_SIZE = 4;
-    for (let i = 0; i < prioritizedCells.length; i += BATCH_SIZE) {
-      const batch = prioritizedCells.slice(i, i + BATCH_SIZE);
-      const results = await Promise.allSettled(
-        batch.map((cell, offset) => {
-          // Rotate confirmed services across cell queries so multi-service evidence surfaces naturally
-          const rotatedSvc = svcList.length ? svcList[(i + offset) % svcList.length] : svcHint;
-          const cellQuery = `${rotatedSvc} ${entityLock.industry || 'AI automation'} market demand ${cell.segment} ${cell.region} 2026`.replace(/\s+/g, ' ').trim();
-          return searchPermittedWeb({
-            query: cellQuery,
-            brandContext: `${cell.region} ${cell.segment} ${svcHint}`.slice(0, 140),
-            allowedDomains,
-            specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
-            maxResults: 3,
-            timeoutMs: 20000,
-          }).then((items) => ({ cell, items }));
-        })
-      );
-      for (const r of results) {
-        if (r.status === 'fulfilled') {
-          searchedCells.push(r.value.cell);
-          for (const s of r.value.items || []) {
-            if (s?.url && !seenSourceUrls.has(s.url)) {
-              seenSourceUrls.add(s.url);
-              fetchedSources.push(s);
-            }
-          }
-        }
-      }
+    await runCellBatch(prioritizedCells, (cell, idx) => {
+      const rotatedSvc = svcList.length ? svcList[idx % svcList.length] : svcHint;
+      return `${rotatedSvc} ${entityLock.industry || 'AI automation'} market demand ${cell.segment} ${cell.region} ${searchDateIso.slice(0, 4)}`.replace(/\s+/g, ' ').trim();
+    });
+
+    // Second alternate-query pass for any cell still empty (e.g. UAE × Startups, USA × Enterprises)
+    const afterPass1Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
+    const afterPass1Coverage = buildCoverageMatrix({ entityLock, findings: afterPass1Filtered, question, canonicalMappings });
+    const stubbornCells = afterPass1Coverage.missingCells.slice(0, 4);
+    if (stubbornCells.length > 0) {
+      await runCellBatch(stubbornCells, (cell) => buildAltCellQuery(cell, svcHint));
     }
   }
 
@@ -903,11 +1029,113 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       /\b\d+\s+confirmed\s+(?:brand\s+)?brain\s+(?:fact\(s\)|facts?)(?:\(s\))*/gi,
       `${confirmedBrandFactCount} confirmed Brand Brain fact(s)`
     );
-  const prelimCoverage = buildCoverageMatrix({ entityLock, findings: createdFindings, question });
+  // Persist canonical URL+brand mapping on every newly verified external finding (never overwrites existing locked mapping!)
+  for (const created of createdFindings) {
+    const rawUrl = String(created.sourceUrl || '').trim();
+    if (!/^https?:\/\//i.test(rawUrl)) continue;
+    const normUrl = normalizeCanonicalUrl(rawUrl);
+    if (!normUrl || canonicalMappings.has(normUrl)) continue;
+    const mapped = mapFindingToServiceSegmentRegion(created, entityLock);
+    const record = {
+      normalizedUrl: normUrl,
+      region: mapped.primaryRegion || null,
+      segment: mapped.primarySegment || null,
+      service: mapped.mappedService || null,
+      evidence: `${created.sourceTitle || created.publisher}: ${String(created.claim || '').slice(0, 140)}`,
+      reason: 'Initial canonical source lock on first verified ingest',
+    };
+    canonicalMappings.set(normUrl, record);
+    await recordAudit({
+      tenantId,
+      businessId,
+      brandId,
+      actorId: userId,
+      actorType: userId ? 'USER' : 'AGENT',
+      action: 'RESEARCH_SOURCE_CANONICAL_MAPPED',
+      objectType: 'RESEARCH_SOURCE_CANONICAL',
+      objectId: canonicalSourceObjectId(brandId, normUrl),
+      outcome: 'SUCCEEDED',
+      details: record,
+      correlationId,
+    });
+  }
+
+  const prelimCoverage = buildCoverageMatrix({ entityLock, findings: createdFindings, question, canonicalMappings });
+  // If any target cell stayed empty after LLM extraction & wasn't queried yet (e.g. body text fooled initialCoverage), query it once now!
+  if (
+    process.env.LLM_OFFLINE_MODE !== 'true' &&
+    ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category)
+  ) {
+    const unsearchedEmpty = prelimCoverage.missingCells.filter(
+      (c) => !searchedCellMap.has(`${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
+    ).slice(0, 4);
+    if (unsearchedEmpty.length > 0) {
+      const svcFallback = entityLock.serviceTitles?.[0] || entityLock.industry || 'AI agents automation';
+      await runCellBatch(unsearchedEmpty, (cell) => buildAltCellQuery(cell, svcFallback));
+      for (const src of fetchedSources) {
+        const normUrl = normalizeCanonicalUrl(src.url || '');
+        if (!normUrl || emittedUrls.has(normUrl)) continue;
+        if (!verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok) continue;
+        const probeCov = buildCoverageMatrix({
+          entityLock,
+          findings: [{ sourceUrl: src.url, sourceTitle: src.title, publisher: src.hostname, claim: src.title, summary: src.excerpt }],
+          question,
+          canonicalMappings,
+        });
+        if (probeCov.mappedTotal > 0) {
+          const created = await prisma.researchFinding.create({
+            data: {
+              tenantId,
+              researchJobId: job.id,
+              brandId,
+              claim: `${src.title || src.hostname}`,
+              summary: String(src.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 320) || `Verified external source retrieved from ${src.hostname}.`,
+              sourceUrl: src.url,
+              sourceTitle: String(src.title || src.hostname).slice(0, 140),
+              publisher: src.hostname || src.url,
+              accessedAt: new Date(),
+              confidence: 'MEDIUM',
+              limitations: ['Excerpt captured directly from targeted gap-fill search to cover remaining region×segment cell.'],
+              isVerified: true,
+            },
+          });
+          createdFindings.push(created);
+          emittedUrls.add(normUrl);
+          if (!canonicalMappings.has(normUrl)) {
+            const mapped = mapFindingToServiceSegmentRegion(created, entityLock);
+            const record = {
+              normalizedUrl: normUrl,
+              region: mapped.primaryRegion || null,
+              segment: mapped.primarySegment || null,
+              service: mapped.mappedService || null,
+              evidence: `${created.sourceTitle || created.publisher}: ${String(created.claim || '').slice(0, 140)}`,
+              reason: 'Initial canonical source lock on targeted gap-fill ingest',
+            };
+            canonicalMappings.set(normUrl, record);
+            await recordAudit({
+              tenantId,
+              businessId,
+              brandId,
+              actorId: userId,
+              actorType: userId ? 'USER' : 'AGENT',
+              action: 'RESEARCH_SOURCE_CANONICAL_MAPPED',
+              objectType: 'RESEARCH_SOURCE_CANONICAL',
+              objectId: canonicalSourceObjectId(brandId, normUrl),
+              outcome: 'SUCCEEDED',
+              details: record,
+              correlationId,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const finalCheckCov = buildCoverageMatrix({ entityLock, findings: createdFindings, question, canonicalMappings });
   const coveredCellKeySet = new Set(
-    prelimCoverage.coveredCells.map((c) => `${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
+    finalCheckCov.coveredCells.map((c) => `${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
   );
-  const noEvidenceCells = searchedCells.filter(
+  const noEvidenceCells = Array.from(searchedCellMap.values()).filter(
     (c) => !coveredCellKeySet.has(`${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
   );
   const finalCoverage = buildCoverageMatrix({
@@ -915,16 +1143,26 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     findings: createdFindings,
     question,
     noEvidenceCells,
+    canonicalMappings,
   });
   const coverageGapLines = [];
-  if (finalCoverage.missingRegions.length > 0) {
-    coverageGapLines.push(`No verified market-demand evidence found yet for region(s): ${finalCoverage.missingRegions.join(', ')}.`);
-  }
-  if (finalCoverage.missingSegments.length > 0) {
-    coverageGapLines.push(`No verified market-demand evidence found yet for segment(s): ${finalCoverage.missingSegments.join(', ')}.`);
-  }
-  for (const nec of noEvidenceCells) {
-    coverageGapLines.push(`Explicitly searched — no verified evidence found for cell: ${nec.region} × ${nec.segment}.`);
+  if (finalCoverage.totalCells > 0) {
+    for (const cell of finalCoverage.missingCells) {
+      if (cell.searchedNoEvidence) {
+        coverageGapLines.push(
+          `Searched (no evidence) — cell: ${cell.region} × ${cell.segment} | date: ${cell.searchedDate || searchDateIso}${cell.queries?.length ? ` | queries: ${cell.queries.map((q) => `"${q}"`).join('; ')}` : ''}`
+        );
+      } else {
+        coverageGapLines.push(`GAP (not yet searched) — cell: ${cell.region} × ${cell.segment}.`);
+      }
+    }
+  } else {
+    if (finalCoverage.missingRegions.length > 0) {
+      coverageGapLines.push(`No verified market-demand evidence found yet for region(s): ${finalCoverage.missingRegions.join(', ')}.`);
+    }
+    if (finalCoverage.missingSegments.length > 0) {
+      coverageGapLines.push(`No verified market-demand evidence found yet for segment(s): ${finalCoverage.missingSegments.join(', ')}.`);
+    }
   }
   const completedGaps = Array.from(
     new Set([
@@ -932,7 +1170,6 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       ...coverageGapLines,
       ...(brainFactGap ? [brainFactGap] : []),
       ...(disambigGap ? [disambigGap] : []),
-      ...(result.data.gaps || []).map((g) => normalizeFactCountText(sanitizeCutoffDates(g))),
     ])
   );
   const completedJob = await prisma.researchJob.update({
@@ -959,6 +1196,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     correlationId,
   });
 
+  const canonicalMappingsObj = Object.fromEntries(canonicalMappings.entries());
   return {
     allowed: true,
     job: completedJob,
@@ -966,6 +1204,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     confirmedBrandFactCount,
     entityLock,
     noEvidenceCells,
+    canonicalMappingsObj,
     droppedCollisions,
     ownProfileCount: ownProfileSources.length,
   };
