@@ -246,6 +246,8 @@ export async function searchPermittedWeb({
   brandContext = '',
   allowedDomains = [],
   specifiedWebsitesOnly = false,
+  maxResults = 4,
+  timeoutMs = null,
 }) {
   if (process.env.LLM_OFFLINE_MODE === 'true') return [];
   const rawQuery = String(query || '').trim();
@@ -259,7 +261,8 @@ export async function searchPermittedWeb({
       brandContext: '',
       allowedDomains,
       specifiedWebsitesOnly,
-      maxResults: 4,
+      maxResults,
+      timeoutMs,
     });
     return exactSources.filter((s) => sourceMatchesTokens(s, queryTokens));
   }
@@ -283,7 +286,8 @@ export async function searchPermittedWeb({
     brandContext: domainKeywords,
     allowedDomains,
     specifiedWebsitesOnly,
-    maxResults: 4,
+    maxResults,
+    timeoutMs,
   });
   if (aiWebSources.length > 0) {
     return aiWebSources;
@@ -296,7 +300,8 @@ export async function searchPermittedWeb({
       brandContext: domainKeywords,
       allowedDomains,
       specifiedWebsitesOnly,
-      maxResults: 4,
+      maxResults,
+      timeoutMs,
     });
     if (unstrippedRetry.length > 0) {
       return unstrippedRetry;
@@ -510,8 +515,8 @@ export async function executePermittedResearch({
   const allConfirmedFactsForLock = await prisma.brainFact.findMany({
     where: confirmedFactWhere,
     orderBy: [{ confidence: 'desc' }, { updatedAt: 'desc' }],
-    take: 30,
-    select: { category: true, key: true, title: true, value: true },
+    take: 40,
+    select: { category: true, key: true, title: true, value: true, updatedAt: true, createdAt: true },
   });
   const brandRecordForLock = await prisma.brand.findFirst({
     where: { id: brandId, tenantId },
@@ -546,35 +551,58 @@ export async function executePermittedResearch({
     }
   }
 
-  // Targeted follow-up search loop to cover uncovered target regions & segments (bounded to 3 extra queries)
+  // Per-cell coverage search loop: query every uncovered (region × segment) cell in parallel batches (up to 15 cells)
+  // prioritizing missing regions (e.g. USA, Australia) and missing segments (e.g. Startups, Enterprises).
   const initialFiltered = [];
   for (const src of fetchedSources) {
     if (verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok) initialFiltered.push(src);
   }
   const initialCoverage = buildCoverageMatrix({ entityLock, findings: initialFiltered, question });
+  const searchedCells = [];
   if (
     process.env.LLM_OFFLINE_MODE !== 'true' &&
     ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category) &&
-    (initialCoverage.missingRegions.length > 0 || initialCoverage.missingSegments.length > 0)
+    initialCoverage.missingCells.length > 0
   ) {
-    const svcHint = entityLock.serviceTitles?.slice(0, 2).join(' ') || entityLock.industry || 'AI automation digital marketing';
-    const gapTargets = [
-      ...initialCoverage.missingRegions.slice(0, 2).map((r) => `${svcHint} demand ${initialCoverage.missingSegments.slice(0, 2).join(' ') || 'SMB startup enterprise'} ${r} 2026`),
-      ...(initialCoverage.missingSegments.length > 0 && initialCoverage.missingRegions.length < 2
-        ? [`${svcHint} adoption demand ${initialCoverage.missingSegments.slice(0, 2).join(' ')} ${entityLock.regions.slice(0, 3).join(' ')} 2026`]
-        : []),
-    ].slice(0, 3);
-    for (const gapQ of gapTargets) {
-      const more = await searchPermittedWeb({
-        query: gapQ,
-        brandContext: effectiveBrandContext,
-        allowedDomains,
-        specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
-      });
-      for (const s of more) {
-        if (s?.url && !seenSourceUrls.has(s.url)) {
-          seenSourceUrls.add(s.url);
-          fetchedSources.push(s);
+    const svcList = entityLock.serviceTitles?.length ? entityLock.serviceTitles : [];
+    const svcHint = svcList.slice(0, 3).join(' ') || entityLock.industry || 'AI agents automation consulting';
+    const missingRegSet = new Set(initialCoverage.missingRegions.map((r) => r.toLowerCase()));
+    const missingSegSet = new Set(initialCoverage.missingSegments.map((s) => s.toLowerCase()));
+    const prioritizedCells = [...initialCoverage.missingCells].sort((a, b) => {
+      const aRegMiss = missingRegSet.has(a.region.toLowerCase()) ? 2 : 0;
+      const bRegMiss = missingRegSet.has(b.region.toLowerCase()) ? 2 : 0;
+      const aSegMiss = missingSegSet.has(a.segment.toLowerCase()) ? 1 : 0;
+      const bSegMiss = missingSegSet.has(b.segment.toLowerCase()) ? 1 : 0;
+      return bRegMiss + bSegMiss - (aRegMiss + aSegMiss);
+    }).slice(0, 15);
+
+    const BATCH_SIZE = 4;
+    for (let i = 0; i < prioritizedCells.length; i += BATCH_SIZE) {
+      const batch = prioritizedCells.slice(i, i + BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map((cell, offset) => {
+          // Rotate confirmed services across cell queries so multi-service evidence surfaces naturally
+          const rotatedSvc = svcList.length ? svcList[(i + offset) % svcList.length] : svcHint;
+          const cellQuery = `${rotatedSvc} ${entityLock.industry || 'AI automation'} market demand ${cell.segment} ${cell.region} 2026`.replace(/\s+/g, ' ').trim();
+          return searchPermittedWeb({
+            query: cellQuery,
+            brandContext: `${cell.region} ${cell.segment} ${svcHint}`.slice(0, 140),
+            allowedDomains,
+            specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+            maxResults: 3,
+            timeoutMs: 20000,
+          }).then((items) => ({ cell, items }));
+        })
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          searchedCells.push(r.value.cell);
+          for (const s of r.value.items || []) {
+            if (s?.url && !seenSourceUrls.has(s.url)) {
+              seenSourceUrls.add(s.url);
+              fetchedSources.push(s);
+            }
+          }
         }
       }
     }
@@ -596,6 +624,33 @@ export async function executePermittedResearch({
     }
   }
   const usableSources = verifiedMarketSources;
+  // Cap prompt payload cleanly at 20 diverse verified sources (preferring cell-covering sources first)
+  const preCov = buildCoverageMatrix({
+    entityLock,
+    findings: usableSources.map((s) => ({ sourceUrl: s.url, sourceTitle: s.title, publisher: s.hostname, summary: s.excerpt, claim: s.title })),
+    question,
+  });
+  const prioritizedSources = [];
+  const addedSrcUrls = new Set();
+  for (const entry of preCov.annotatedFindings) {
+    if (entry.mapping.mappedToCell) {
+      const match = usableSources.find((s) => s.url === entry.finding.sourceUrl);
+      if (match && !addedSrcUrls.has(match.url)) {
+        addedSrcUrls.add(match.url);
+        prioritizedSources.push(match);
+      }
+    }
+  }
+  for (const s of usableSources) {
+    if (!addedSrcUrls.has(s.url)) {
+      addedSrcUrls.add(s.url);
+      prioritizedSources.push(s);
+    }
+  }
+  const sourcesForPrompt = prioritizedSources.slice(0, 20).map((s) => ({
+    ...s,
+    excerpt: String(s.excerpt || '').slice(0, prioritizedSources.length > 10 ? 700 : 1400),
+  }));
 
   const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';
   const activeSkill = await resolveActiveSkillInstructions({
@@ -619,7 +674,8 @@ ENTITY LOCK & DISAMBIGUATION (STRICT):
 - Explicitly EXCLUDE same-name or unrelated companies/domains/topics: ${inheritedBrief.exclusions.join(', ') || 'None specified'}.
 - Verify every source matches this brand's industry, services, target segments, and regions BEFORE citing it.
 - NEVER treat the brand's own website or LinkedIn page as market-demand evidence.
-- Map every demand finding to a specific confirmed service/solution x target segment x region.
+- Map every demand finding to a specific confirmed service/solution x target segment x region, preserving the exact region/segment mentioned in the source (do NOT fabricate regions or segments missing from the source).
+- When fetchedWebExcerpts contains sources across multiple regions/segments, emit 1 distinct finding for EVERY verified source representing distinct region×segment cells — do NOT stop at 8-10 sources when more verified sources exist.
 STRICT INTEGRITY RULE:
 - NEVER invent URLs, publishers, or statistics.
 - NEVER cite outdated training-cutoff dates (e.g. 2020–2024); when noting recency or gaps, reference the current date (${currentMonthYear}).
@@ -647,7 +703,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     brandContextSummary: effectiveBrandContext,
     confirmedBrandFactCount,
     confirmedBrandFacts,
-    fetchedWebExcerpts: usableSources,
+    fetchedWebExcerpts: sourcesForPrompt,
     ownProfileSourcesCount: ownProfileSources.length,
     specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
     allowedDomains,
@@ -659,6 +715,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     userPrompt,
     schema: ResearchOutputSchema,
     temperature: 0.2,
+    maxTokens: sourcesForPrompt.length > 8 ? 4200 : 2400,
     offlineFallback: () => ({
       findings: [
         {
@@ -753,6 +810,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   const fetchedUrlSet = new Set(usableSources.map((s) => s.url));
   const fetchedByUrl = new Map(usableSources.map((s) => [s.url, s]));
   const createdFindings = [];
+  const emittedUrls = new Set();
   for (const f of result.data.findings) {
     // Entity-lock guard on LLM-emitted findings: silently drop wrong-company collisions & own-profile pages
     const entityCheck = verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false });
@@ -792,6 +850,38 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       },
     });
     createdFindings.push(created);
+    if (f.source_url) emittedUrls.add(f.source_url.trim().toLowerCase().replace(/\/+$/, ''));
+  }
+
+  // Coverage safety-net: never lose a retrieved, verified cell-covering source just because LLM output stopped at 8-10 items
+  for (const src of prioritizedSources.slice(0, 20)) {
+    const normUrl = String(src.url || '').trim().toLowerCase().replace(/\/+$/, '');
+    if (!normUrl || emittedUrls.has(normUrl)) continue;
+    const probeCov = buildCoverageMatrix({
+      entityLock,
+      findings: [{ sourceUrl: src.url, sourceTitle: src.title, publisher: src.hostname, claim: src.title, summary: src.excerpt }],
+      question,
+    });
+    if (probeCov.mappedTotal > 0) {
+      const created = await prisma.researchFinding.create({
+        data: {
+          tenantId,
+          researchJobId: job.id,
+          brandId,
+          claim: `${src.title || src.hostname}`,
+          summary: String(src.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 320) || `Verified external source retrieved from ${src.hostname}.`,
+          sourceUrl: src.url,
+          sourceTitle: String(src.title || src.hostname).slice(0, 140),
+          publisher: src.hostname || src.url,
+          accessedAt: new Date(),
+          confidence: 'MEDIUM',
+          limitations: ['Excerpt captured directly from verified web search result to preserve region×segment cell coverage.'],
+          isVerified: true,
+        },
+      });
+      createdFindings.push(created);
+      emittedUrls.add(normUrl);
+    }
   }
 
   const partialErrorGaps = failedTargetUrls.map(
@@ -813,13 +903,28 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       /\b\d+\s+confirmed\s+(?:brand\s+)?brain\s+(?:fact\(s\)|facts?)(?:\(s\))*/gi,
       `${confirmedBrandFactCount} confirmed Brand Brain fact(s)`
     );
-  const finalCoverage = buildCoverageMatrix({ entityLock, findings: createdFindings, question });
+  const prelimCoverage = buildCoverageMatrix({ entityLock, findings: createdFindings, question });
+  const coveredCellKeySet = new Set(
+    prelimCoverage.coveredCells.map((c) => `${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
+  );
+  const noEvidenceCells = searchedCells.filter(
+    (c) => !coveredCellKeySet.has(`${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
+  );
+  const finalCoverage = buildCoverageMatrix({
+    entityLock,
+    findings: createdFindings,
+    question,
+    noEvidenceCells,
+  });
   const coverageGapLines = [];
   if (finalCoverage.missingRegions.length > 0) {
     coverageGapLines.push(`No verified market-demand evidence found yet for region(s): ${finalCoverage.missingRegions.join(', ')}.`);
   }
   if (finalCoverage.missingSegments.length > 0) {
     coverageGapLines.push(`No verified market-demand evidence found yet for segment(s): ${finalCoverage.missingSegments.join(', ')}.`);
+  }
+  for (const nec of noEvidenceCells) {
+    coverageGapLines.push(`Explicitly searched — no verified evidence found for cell: ${nec.region} × ${nec.segment}.`);
   }
   const completedGaps = Array.from(
     new Set([
@@ -850,9 +955,18 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     action: 'RESEARCH_JOB_EXECUTED',
     objectType: 'RESEARCH_JOB',
     objectId: completedJob.id,
-    details: { category, findingsCount: createdFindings.length, confirmedBrandFactCount },
+    details: { category, findingsCount: createdFindings.length, confirmedBrandFactCount, coveredCells: finalCoverage.coveredCells.length, totalCells: finalCoverage.totalCells },
     correlationId,
   });
 
-  return { allowed: true, job: completedJob, findings: createdFindings, confirmedBrandFactCount };
+  return {
+    allowed: true,
+    job: completedJob,
+    findings: createdFindings,
+    confirmedBrandFactCount,
+    entityLock,
+    noEvidenceCells,
+    droppedCollisions,
+    ownProfileCount: ownProfileSources.length,
+  };
 }

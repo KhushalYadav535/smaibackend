@@ -5049,7 +5049,7 @@ test('36. Run 16 QA regressions: Z13 no-undefined hydration, Z14 QA gate min-len
   assert.equal(/undefined/i.test(String(z13Ver.offerCta || '')), false, `Campaign offerCta leaked undefined: ${z13Ver.offerCta}`);
   assert.ok(
     String(z13CampRow.name || '').includes('TEST18 Hydration Brand') ||
-      String(z13Ver.coreMessage || '').includes('TEST18 Hydration Brand'),
+    String(z13Ver.coreMessage || '').includes('TEST18 Hydration Brand'),
     `Campaign brief should hydrate real brand context, got name="${z13CampRow.name}" audience="${z13Ver.audience}"`
   );
 
@@ -8166,7 +8166,7 @@ test('47. Run 27 QA fixes (TEST28): Z104 response draft confidence downgrades fr
   );
   assert.ok(
     String(draft.uncertaintyNotes || '').trim().length > 10 &&
-      !/^no\s+uncertainty/i.test(String(draft.uncertaintyNotes || '').trim()),
+    !/^no\s+uncertainty/i.test(String(draft.uncertaintyNotes || '').trim()),
     `Z104: Expected honest non-dismissive uncertaintyNotes, got "${draft.uncertaintyNotes}"`
   );
 
@@ -11517,9 +11517,16 @@ test('65. Run 46 QA fixes: Z218 chat over-block quotes/do-not-invent while still
   assert.equal(fullBlockRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
 });
 
-test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-intent router, Services vs Industries separation, coverage matrix (5 regions x 3 segments), truthful sufficiency, hyphen-insensitive own-domain + nutraceutical/wrong-entity filtering, count parity, and cumulative synthesis', async () => {
+test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: domain lock (sentientdigital.in), heading/Services separation, accurate region/segment & multi-service mapping, exact count reconciliation, coverage matrix, truthful sufficiency, and cumulative synthesis', async () => {
   const { handleAgencyConversationMessage } = await import('../src/services/agencyManagerService.js');
-  const { extractBrandEntityLock, verifySourceEntityMatch, formatResearchOutputContract, buildCoverageMatrix } = await import('../src/services/researchIntelligence.js');
+  const { extractProposedFactsFromText } = await import('../src/services/brainService.js');
+  const {
+    extractBrandEntityLock,
+    verifySourceEntityMatch,
+    formatResearchOutputContract,
+    buildCoverageMatrix,
+    mapFindingToServiceSegmentRegion,
+  } = await import('../src/services/researchIntelligence.js');
 
   const uniq = `r66_${Date.now()}`;
   const reg = await api('/auth/register', {
@@ -11542,20 +11549,56 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
 
   await prisma.brand.update({
     where: { id: brandId },
-    data: { description: 'AI automation and digital marketing agency.', targetAudience: [] },
+    data: { description: 'AI automation and agentic workflows agency.', targetAudience: [] },
   });
   await prisma.brainFact.createMany({
     data: [
       {
         tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PROFILE',
-        key: 'ai_capabilities', title: 'AI Agents & Agentic Workflows',
-        value: 'AI Agents & Agentic Workflows',
+        key: 'svc_agents', title: 'AI Agents & Agentic Workflows',
+        value: 'Autonomous AI agents and workflow orchestration.',
         origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
       },
       {
         tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
-        key: 'svc_perf_mkt', title: 'SEO & Performance Marketing',
-        value: 'Technical SEO, paid search, and B2B LinkedIn lead generation.',
+        key: 'svc_advisory', title: 'AI Advisory',
+        value: 'AI strategy, consulting and transformation roadmaps.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'svc_cx', title: 'Customer Service & Communication Automation',
+        value: 'Automated customer support, CX operations, and communications.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'svc_assess', title: 'AI Opportunity Assessment',
+        value: 'AI readiness, maturity benchmarking, and ROI opportunity audits.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'svc_custom', title: 'Custom AI Application Development',
+        value: 'Custom AI software builds, ERP/CRM integrations, and front-office apps.',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'junk_heading_1', title: 'Solutions Offered',
+        value: 'Solutions Offered',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PRODUCT',
+        key: 'junk_heading_2', title: 'Services Offered',
+        value: 'Services Offered',
+        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+      },
+      {
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PROFILE',
+        key: 'extracted_fact_1_profile', title: 'Industries',
+        value: 'Industries — Who We Serve',
         origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
       },
       {
@@ -11578,15 +11621,15 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
       },
       {
         tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PROFILE',
-        key: 'extracted_fact_1_profile', title: 'Industries',
-        value: 'Industries — Who We Serve',
+        key: 'official_website_domain', title: 'Official Website Domain',
+        value: 'https://sentientdigital.in',
         origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
       },
       {
-        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'PROFILE',
-        key: 'official_website_domain', title: 'Official Website Domain',
-        value: 'https://sentient-digital.in',
-        origin: 'CLIENT_SUPPLIED', provenance: 'USER_CONFIRMED', confidence: 1,
+        tenantId, businessId, brandId, scopeType: 'BRAND', category: 'OTHER',
+        key: 'pending_heading', title: 'Capabilities',
+        value: 'Capabilities',
+        origin: 'CLIENT_SUPPLIED', provenance: 'PENDING_CONFIRMATION', confidence: 0.7,
       },
       {
         tenantId, businessId, brandId, scopeType: 'BRAND', category: 'OTHER',
@@ -11603,21 +11646,24 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         sourceType: 'FILE_UPLOAD', mimeType: 'application/pdf', extractionStatus: 'CONFIRMED', uploadedById: userId,
       },
       {
-        tenantId, businessId, brandId, title: 'sentient-digital.in', originalFilename: 'sentient-digital.in',
+        tenantId, businessId, brandId, title: 'sentientdigital.in', originalFilename: 'sentientdigital.in',
         sourceType: 'REFERENCE_URL', mimeType: 'text/html', extractionStatus: 'EXTRACTED', uploadedById: userId,
       },
     ],
   });
 
-  // Seed 1 prior completed research job with 2 valid SMB demand findings (UAE + India), 1 duplicate,
-  // 1 nutraceutical irrelevant page on non-hyphenated own domain, 1 own-site page, 1 LinkedIn profile, and 2 wrong-company collisions
+  // Seed 1 prior completed research job:
+  // 12 valid unique sources + 1 duplicate + 5 excluded (nutraceutical, own-site, LinkedIn, sdi.ai, DOI) = 18 raw findings!
   const priorJob = await prisma.researchJob.create({
     data: {
       tenantId, businessId, brandId, category: 'MARKET_INDUSTRY',
-      question: 'SMB demand for AI automation and digital marketing',
+      question: 'Demand across SMBs, Startups, Enterprises in India, UAE, UK, USA, Australia',
       status: 'COMPLETED', permissionChecked: true,
-      gaps: ['Validate segment-level pricing with discovery calls.'],
-      recommendations: ['Run targeted follow-up research for uncovered regions.'],
+      gaps: [
+        'Validate segment-level pricing with discovery calls.',
+        'Explicitly searched — no verified evidence found for cell: USA × Enterprises.',
+      ],
+      recommendations: ['Run targeted follow-up research for uncovered cells.'],
       completedAt: new Date(),
     },
   });
@@ -11626,38 +11672,118 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
       {
         tenantId, researchJobId: priorJob.id, brandId,
         claim: 'AI agents are transforming customer service operations for SMBs in the UAE',
-        summary: 'Report shows UAE SMBs adopting AI agents to handle lead qualification.',
+        summary: 'UAE SMBs deploy agentic bots for lead qualification and customer support.',
         sourceUrl: 'https://www.khaleejtimes.com/business/ai-smb-uae',
         sourceTitle: 'How AI Agents Get Work Done in the UAE',
-        publisher: 'khaleejtimes.com',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'khaleejtimes.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
+        // Duplicate
         tenantId, researchJobId: priorJob.id, brandId,
         claim: 'AI agents are transforming customer service operations for SMBs in the UAE',
-        summary: 'Duplicate entry for dedupe parity verification.',
+        summary: 'Duplicate entry for reconciliation check.',
         sourceUrl: 'https://www.khaleejtimes.com/business/ai-smb-uae',
         sourceTitle: 'How AI Agents Get Work Done in the UAE',
-        publisher: 'khaleejtimes.com',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'khaleejtimes.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
         tenantId, researchJobId: priorJob.id, brandId,
-        claim: 'AI adoption is accelerating among SMBs in India in 2026',
-        summary: 'Small businesses in India adopt workflow automation to scale customer acquisition.',
+        claim: 'AI readiness assessments accelerate small business adoption in India',
+        summary: 'Indian SMBs use maturity benchmarking before automating workflows.',
         sourceUrl: 'https://cio.economictimes.indiatimes.com/news/ai-india-smb',
         sourceTitle: 'AI Reaching India Small Businesses',
-        publisher: 'cio.economictimes.indiatimes.com',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'cio.economictimes.indiatimes.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Can Aussie SMBs win at customer loyalty with CX automation',
+        summary: 'Australian small businesses invest in customer experience bots.',
+        sourceUrl: 'https://cxfocus.com.au/bots-budgets-aussie-smbs-cx/',
+        sourceTitle: 'Bots, budgets, and CX — Aussie SMBs',
+        publisher: 'cxfocus.com.au', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'UK financial services small businesses evaluate AI governance',
+        summary: 'Bank of England report covers SMB adoption and advisory roadmaps in the UK.',
+        sourceUrl: 'https://www.bankofengland.co.uk/report/2026/ai-uk-fs',
+        sourceTitle: 'AI in UK financial services 2026',
+        publisher: 'bankofengland.co.uk', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'US startups rapidly deploy autonomous agentic workflows',
+        summary: 'Early-stage startups in the United States adopt custom AI application builds.',
+        sourceUrl: 'https://techcrunch.com/2026/us-startups-ai-agents',
+        sourceTitle: 'US Startups Embrace Agentic Workflows',
+        publisher: 'techcrunch.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Australian enterprises demand AI consulting transformation roadmaps',
+        summary: 'Large organizations in Australia prioritize AI advisory strategy.',
+        sourceUrl: 'https://www.afr.com/technology/australian-enterprises-ai-roadmaps',
+        sourceTitle: 'Australian Enterprises Invest in AI Strategy',
+        publisher: 'afr.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'India startups integrate custom AI application platforms',
+        summary: 'Startups in Bengaluru build custom AI tools with CRM integrations.',
+        sourceUrl: 'https://inc42.com/buzz/india-startups-custom-ai-apps',
+        sourceTitle: 'India Startups Build Custom AI Applications',
+        publisher: 'inc42.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'UK enterprises conduct AI opportunity readiness audits',
+        summary: 'Enterprise firms in the United Kingdom benchmark ROI before rollout.',
+        sourceUrl: 'https://www.ft.com/content/uk-enterprises-ai-readiness',
+        sourceTitle: 'UK Enterprises Benchmark AI Readiness',
+        publisher: 'ft.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'UAE enterprises expand customer operations automation',
+        summary: 'Enterprise contact centers in Dubai scale automated customer support.',
+        sourceUrl: 'https://www.thenationalnews.com/business/uae-enterprises-cx-ai',
+        sourceTitle: 'UAE Enterprises Scale AI Support',
+        publisher: 'thenationalnews.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'UK small business customer communications explore AI',
+        summary: 'Small businesses across Britain streamline support replies.',
+        sourceUrl: 'https://itbrief.co.uk/story/uk-smb-ai-customer-comms',
+        sourceTitle: 'UK SMB AI Customer Comms',
+        publisher: 'itbrief.co.uk', confidence: 'MEDIUM', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        // Unmapped (segment SMBs, NO region!) — must NOT be forced into India/UAE/UK!
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Small businesses globally assess AI maturity for front-office work',
+        summary: 'Global survey of SMB AI trends with no specific target country.',
+        sourceUrl: 'https://www.salesforce.com/news/stories/smb-ai-trends/',
+        sourceTitle: 'SMB AI Trends Survey',
+        publisher: 'salesforce.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      {
+        // Unmapped (region India, NO segment!) — must NOT fabricate Startups or SMBs!
+        tenantId, researchJobId: priorJob.id, brandId,
+        claim: 'Agentic AI transforms GCC customer experience in India',
+        summary: 'India technology review on agentic customer support operations.',
+        sourceUrl: 'https://gcc.economictimes.indiatimes.com/news/agentic-ai-india',
+        sourceTitle: 'GCC 2026 Review: Agentic AI in India',
+        publisher: 'gcc.economictimes.indiatimes.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+      },
+      // 5 excluded sources
       {
         tenantId, researchJobId: priorJob.id, brandId,
         claim: 'Sentient Digital addresses nutraceutical e-commerce pain points',
-        summary: 'Nutraceutical industry growth plan on non-hyphenated own site.',
+        summary: 'Nutraceutical industry growth plan.',
         sourceUrl: 'https://sentientdigital.in/nutraceutical-ai-plan',
         sourceTitle: 'Nutraceutical Industry Growth',
-        publisher: 'sentientdigital.in',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'sentientdigital.in', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
         tenantId, researchJobId: priorJob.id, brandId,
@@ -11665,8 +11791,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         summary: 'Own company profile page.',
         sourceUrl: 'https://sentientdigital.in/reduce-costs',
         sourceTitle: 'Sentient Digital Private Limited',
-        publisher: 'sentientdigital.in',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'sentientdigital.in', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
         tenantId, researchJobId: priorJob.id, brandId,
@@ -11674,8 +11799,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         summary: 'Own LinkedIn company page.',
         sourceUrl: 'https://linkedin.com/company/sentient-digital-pvt-ltd',
         sourceTitle: 'Sentient Digital Pvt. Ltd.',
-        publisher: 'linkedin.com',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'linkedin.com', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
         tenantId, researchJobId: priorJob.id, brandId,
@@ -11683,8 +11807,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         summary: 'CMMC Level 2 defense contractor.',
         sourceUrl: 'https://sdi.ai/undersea-warfare',
         sourceTitle: 'Sentient Digital Inc Defense News',
-        publisher: 'sdi.ai',
-        confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'sdi.ai', confidence: 'HIGH', isVerified: true, limitations: [], accessedAt: new Date(),
       },
       {
         tenantId, researchJobId: priorJob.id, brandId,
@@ -11692,14 +11815,13 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         summary: 'Journal paper on underwater acoustics.',
         sourceUrl: 'https://doi.org/10.1121/limacon-acoustics',
         sourceTitle: 'JASA Limaçon Acoustics',
-        publisher: 'doi.org',
-        confidence: 'MEDIUM', isVerified: true, limitations: [], accessedAt: new Date(),
+        publisher: 'doi.org', confidence: 'MEDIUM', isVerified: true, limitations: [], accessedAt: new Date(),
       },
     ],
   });
 
   const conv = await prisma.conversation.create({
-    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest', createdById: userId },
+    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest 2', createdById: userId },
   });
 
   const origOffline = process.env.LLM_OFFLINE_MODE;
@@ -11711,28 +11833,43 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
         correlationId: `corr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       });
 
-    // Q1: Documents question -> Brain-cited answer, no job
+    // Fix 4 direct check: Brain heuristic extraction strips headings and keeps industry verticals in PROFILE
+    const ext = await extractProposedFactsFromText({
+      text: 'Solutions Offered\nIndustries — Who We Serve\n- Banking & Financial Services\n- Custom AI Application Development for SMBs',
+      brandName: 'Sentient Digital',
+      tenantId, businessId, brandId,
+    });
+    assert.ok(!ext.facts.some((f) => /^(?:Solutions Offered|Industries)/i.test(f.value)), 'Heading must not be extracted as fact');
+    const bfs = ext.facts.find((f) => /Banking & Financial Services/i.test(f.value));
+    if (bfs) assert.equal(bfs.category, 'PROFILE', 'Industry vertical must not be tagged PRODUCT');
+
+    // Q1: Documents question -> exact domain sentientdigital.in (NO hyphen!) from Turn 1
     const t1 = await send('Have you checked our documents?');
     assert.equal(t1.workflow, null);
+    assert.match(t1.assistantMessage.content, /sentientdigital\.in/i);
+    assert.ok(!/sentient-digital\.in/i.test(t1.assistantMessage.content), 'Q1 must NEVER invent hyphenated domain');
     assert.match(t1.assistantMessage.content, /Services Deck\.pdf/i);
     assert.match(t1.assistantMessage.content, /1 confirmed/i);
     assert.match(t1.assistantMessage.content, /1 extracted/i);
+    assert.ok(!/Solutions Offered|Services Offered|Capabilities/i.test(t1.assistantMessage.content), 'Q1 must drop heading junk');
 
-    // Q2: Services profile -> strictly separates Services from Industries, preserves "&", strips "- " and header junk
+    // Q2: Services profile -> strictly separates Services from Industries, drops Solutions Offered / Services Offered / Capabilities headings
     const t2 = await send('What are our services and solutions?');
     assert.equal(t2.workflow, null);
+    assert.match(t2.assistantMessage.content, /sentientdigital\.in/i);
+    assert.ok(!/sentient-digital\.in/i.test(t2.assistantMessage.content), 'Q2 must NEVER invent hyphenated domain');
     const [svcBlock, indBlock] = t2.assistantMessage.content.split('**Industries / Solutions Served:**');
     assert.match(svcBlock, /AI Agents & Agentic Workflows/i);
-    assert.match(svcBlock, /SEO & Performance Marketing/i);
-    assert.ok(!/Professional Services|Retail|Banking|Who We Serve/i.test(svcBlock), 'Q2 Services section must NOT include industry verticals or header junk');
+    assert.match(svcBlock, /AI Advisory/i);
+    assert.ok(!/Solutions Offered|Services Offered|Capabilities|Professional Services|Retail|Banking|Who We Serve/i.test(svcBlock), 'Q2 Services section must exclude headings and industry verticals');
     assert.ok(indBlock, 'Q2 must render separate Industries / Solutions Served section');
     assert.match(indBlock, /Retail & Consumer Services/i);
     assert.match(indBlock, /Banking & Financial Services/i);
     assert.match(indBlock, /Professional Services/i);
-    assert.ok(!/-\s*-\s*Retail\b|-\s*-\s*Banking\b|-\s*-\s*Professional\b/i.test(indBlock), 'Q2 must strip leading "- " bullet characters from fact names');
+    assert.ok(!/-\s*-\s*(?:Retail|Banking|Professional)/i.test(indBlock), 'Q2 must strip leading bullet characters');
     assert.match(t2.assistantMessage.content, /EXTRACTED/i);
 
-    // Q3: Target statement -> PROFILE_UPDATE, no research job, Brain filled
+    // Q3: Target statement -> PROFILE_UPDATE, no research job (PASS guard)
     const jobsBeforeT3 = await prisma.researchJob.count({ where: { tenantId, brandId } });
     const t3 = await send('Our target customers are SMBs, startups, and enterprises across India, UAE, UK, USA, and Australia.');
     assert.equal(t3.workflow, null);
@@ -11741,7 +11878,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
     const updatedBrand = await prisma.brand.findUnique({ where: { id: brandId } });
     assert.ok(updatedBrand.targetAudience.includes('SMBs') && updatedBrand.targetAudience.includes('Startups') && updatedBrand.targetAudience.includes('Enterprises'));
 
-    // Q4: Typo research request -> single RESEARCH job completes with 5 regions x 3 segments coverage matrix
+    // Q4: Typo research request -> single RESEARCH job completes with 5x3 matrix and sentientdigital.in
     const t4 = await send('Resear on nature services SMB demanding');
     assert.ok(t4.workflow && t4.workflow.intent === 'RESEARCH');
     let finalWfState = null;
@@ -11750,95 +11887,127 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: 7-inte
       if (finalWfState && ['COMPLETED', 'WAITING_FOR_APPROVAL', 'WAITING_FOR_USER', 'FAILED', 'CANCELLED'].includes(finalWfState.status)) break;
       await new Promise((r) => setTimeout(r, 250));
     }
-    if (finalWfState?.status !== 'COMPLETED') {
-      const failTasks = await prisma.workflowTask.findMany({ where: { workflowId: t4.workflow.id }, select: { assignedCapability: true, status: true, errorMessage: true } });
-      assert.fail(`Turn 4 workflow expected COMPLETED, got ${finalWfState?.status}: ${JSON.stringify(failTasks)}`);
-    }
+    assert.equal(finalWfState?.status, 'COMPLETED');
     const convMsgs = await prisma.conversationMessage.findMany({
       where: { conversationId: conv.id, role: 'AGENCY_MANAGER' },
       orderBy: { createdAt: 'desc' },
     });
     const wfCardMsg = convMsgs.find((m) => m.structuredPayload?.type === 'RECOMMENDATION_CARD' && m.structuredPayload?.workflowId === t4.workflow.id);
     assert.ok(wfCardMsg);
+    assert.match(wfCardMsg.content, /sentientdigital\.in/i);
+    assert.ok(!/sentient-digital\.in/i.test(wfCardMsg.content), 'Q4 must NEVER invent hyphenated domain');
     assert.match(wfCardMsg.content, /Coverage Matrix \(Region × Segment\):/i);
     for (const regName of ['India', 'UAE', 'UK', 'USA', 'Australia']) {
       assert.ok(wfCardMsg.content.includes(`| ${regName} |`), `Q4 matrix missing region ${regName}`);
     }
-    assert.match(wfCardMsg.content, /SMBs.*Startups.*Enterprises/);
-    assert.match(wfCardMsg.content, /GAP \(no evidence\)/i);
+    assert.match(wfCardMsg.content, /Source Count Reconciliation:/i);
 
-    // Q5: "Are you satisfied, do you have enough data?" -> truthful No, names USA/Australia/UK & Startups/Enterprises + Budget gaps
+    // Q5: Sufficiency check -> truthful No, reflects Australia & Startups/Enterprises mapped accurately, names Budget gate (PASS guard)
     const jobsBeforeT5 = await prisma.researchJob.count({ where: { tenantId, brandId } });
     const t5 = await send('Are you satisfied, do you have enough data to move forward?');
     assert.equal(t5.workflow, null);
     assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT5);
     assert.match(t5.assistantMessage.content, /No — not yet sufficient/i);
-    assert.match(t5.assistantMessage.content, /USA/i);
-    assert.match(t5.assistantMessage.content, /Australia/i);
-    assert.match(t5.assistantMessage.content, /Startups/i);
-    assert.match(t5.assistantMessage.content, /Enterprises/i);
     assert.match(t5.assistantMessage.content, /Budget/i);
+    assert.match(t5.assistantMessage.content, /No evidence found \(searched\)/i, 'Explicitly searched zero-hit cell must show No evidence found (searched)');
+    assert.ok(!/sentient-digital\.in/i.test(t5.assistantMessage.content));
     assert.ok(!/sdi\.ai|nutraceutical/i.test(t5.assistantMessage.content));
 
-    // Q6: "Summarize all research outcomes" -> exact count === listed sources, drops duplicate, nutraceutical, own-site (non-hyphenated), LinkedIn, sdi.ai, DOI
+    // Q6: Summary -> STRICT reconciliation invariants + accurate Australia/Startups mapping + multi-service mapping!
     const jobsBeforeT6 = await prisma.researchJob.count({ where: { tenantId, brandId } });
     const t6 = await send('Summarize all research outcomes');
     assert.equal(t6.workflow, null);
     assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT6);
-    const listedQ6 = t6.assistantMessage.structuredPayload?.researchFindings || [];
-    const headerCountQ6 = Number((t6.assistantMessage.content.match(/Key Findings & Claim-Level Citations \((\d+) listed\)/) || [])[1]);
-    assert.equal(headerCountQ6, listedQ6.length, 'Q6 header count must strictly equal listed sources');
-    assert.ok(t6.assistantMessage.content.includes(`**${listedQ6.length} verified relevant source(s)**`), 'Q6 Direct Answer count must equal listed sources');
-    assert.ok(!/nutraceutical|sentientdigital\.in|sentient-digital\.in\/about|linkedin\.com\/company\/sentient-digital|sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(t6.assistantMessage.content));
-    assert.match(t6.assistantMessage.content, /khaleejtimes\.com/i);
-    assert.match(t6.assistantMessage.content, /cio\.economictimes\.indiatimes\.com/i);
+    const recQ6 = t6.assistantMessage.structuredPayload?.reconciliation;
+    const covQ6 = t6.assistantMessage.structuredPayload?.coverage;
+    assert.ok(recQ6 && covQ6);
+    assert.equal(recQ6.rawTotal, recQ6.total + recQ6.duplicateCount + recQ6.excludedCount, 'rawTotal === total + duplicateCount + excludedCount');
+    assert.equal(recQ6.total, recQ6.listed + recQ6.hidden, 'total === listed + hidden');
+    assert.equal(recQ6.total, recQ6.mappedTotal + recQ6.unmappedTotal, 'total === mappedTotal + unmappedTotal');
+    assert.equal(recQ6.matrixSum, recQ6.mappedTotal, 'matrixSum === mappedTotal');
+    assert.equal(recQ6.excludedCount, 5, '5 excluded wrong-company/own-profile/vertical-drift sources');
+    assert.equal(recQ6.duplicateCount, 1, '1 duplicate source removed');
+    assert.ok(covQ6.coveredCells.length >= 9, `Expected >= 9 covered cells from accurate mapping, got ${covQ6.coveredCells.length}`);
+    assert.match(t6.assistantMessage.content, /Source Count Reconciliation:/i);
+    assert.match(t6.assistantMessage.content, /\(10 listed, \d+ hidden\)/i);
+    // Australian source MUST map to Australia (never India, UAE, UK!)
+    const ausLine = t6.assistantMessage.content.split('\n').find((l) => /cxfocus\.com\.au/i.test(l));
+    assert.ok(ausLine, 'Q6 must list cxfocus.com.au');
+    const ausMapLine = t6.assistantMessage.content.slice(t6.assistantMessage.content.indexOf('cxfocus.com.au')).split('\n').slice(0, 2).join(' ');
+    assert.match(ausMapLine, /Australia/i, 'cxfocus.com.au MUST map to Australia');
+    assert.ok(!/India, UAE, UK/i.test(ausMapLine), 'cxfocus.com.au must NEVER be mis-mapped to India, UAE, UK');
+    // Unspecified-region & unspecified-segment sources must NOT fabricate India/UAE/UK or Startups!
+    assert.ok(!/×\s*India,\s*UAE,\s*UK\b/i.test(t6.assistantMessage.content), 'No fabricated India, UAE, UK fallback allowed in mapping');
+    assert.ok(!/×\s*SMBs,\s*Startups\b/i.test(t6.assistantMessage.content), 'No fabricated SMBs, Startups fallback allowed in mapping');
+    // Multi-service mapping across confirmed services (not single service for all!)
+    const matchedSvcSet = new Set(
+      (t6.assistantMessage.content.match(/(?:\*\*Mapping:\*\*|\|)\s+([^×|\n]+?)\s+×\s+(?:SMBs|Startups|Enterprises|Unspecified segment)/g) || [])
+        .map((m) => m.replace(/^(?:\*\*Mapping:\*\*|\|)\s+/, '').split(' × ')[0].trim())
+    );
+    assert.ok(matchedSvcSet.size >= 3, `Expected >= 3 distinct confirmed services mapped across findings, got: ${JSON.stringify([...matchedSvcSet])}`);
+    assert.ok(!/sentient-digital\.in/i.test(t6.assistantMessage.content));
+    const findingsBodyQ6 = (t6.assistantMessage.content.split('**Material Gaps & Assumptions:**')[0] || '').split('**Key Findings & Claim-Level Citations')[1] || '';
+    assert.ok(findingsBodyQ6.length > 0, 'Q6 must include Key Findings section');
+    assert.ok(!/nutraceutical|sentientdigital\.in\/|linkedin\.com\/company\/sentient-digital|sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(findingsBodyQ6), 'Excluded sources must never appear in Q6 findings/citations');
+    assert.match(t6.assistantMessage.content, /Excluded separately: 5 \(/i);
 
-    // Q7: Correction -> applied & locked
+    // Q7: Correction -> syncs Business.websiteUrl and permanently locks sdi.ai & Sentient Digital Inc (PASS guard)
     const jobsBeforeT7 = await prisma.researchJob.count({ where: { tenantId, brandId } });
-    const t7 = await send('Correction: our domain is sentient-digital.in, not sdi.ai and not Sentient Digital Inc.');
+    const t7 = await send('Correction: not Sentient Digital Inc, correct website is https://sentientdigital.in');
     assert.equal(t7.workflow, null);
     assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT7);
     assert.match(t7.assistantMessage.content, /Disambiguation Locked/i);
+    assert.match(t7.assistantMessage.content, /sdi\.ai/i);
+    const bizAfterT7 = await prisma.business.findUnique({ where: { id: businessId }, select: { websiteUrl: true } });
+    assert.equal(bizAfterT7.websiteUrl, 'https://sentientdigital.in');
 
-    // Q8: Repeat target + site -> deduped, Already Recorded, no duplicate job
+    // Q8: Repeat target + site -> deduped, Already Recorded (PASS guard)
     const jobsBeforeT8 = await prisma.researchJob.count({ where: { tenantId, brandId } });
-    const t8 = await send('Target SMB, startup, enterprise; official site sentient-digital.in');
+    const t8 = await send('Target SMB, startup, enterprise; official site sentientdigital.in');
     assert.equal(t8.workflow, null);
     assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT8);
     assert.match(t8.assistantMessage.content, /Already Recorded/i);
 
-    // Q9: "So what are research findings" -> CUMULATIVE regional synthesis (distinct from Q6), count === listed, zero nutraceutical/wrong-entity
+    // Q9: Cumulative regional synthesis -> distinct from Q6, reconciles identically, zero sentient-digital.in / wrong-entity in findings
     const t9 = await send('So what are research findings');
     assert.equal(t9.workflow, null);
     assert.match(t9.assistantMessage.content, /Cumulative synthesis across/i);
-    assert.notEqual(t9.assistantMessage.content, t6.assistantMessage.content, 'Q9 must synthesize cumulatively instead of repeating Q6 verbatim');
-    const listedQ9 = t9.assistantMessage.structuredPayload?.researchFindings || [];
-    const headerCountQ9 = Number((t9.assistantMessage.content.match(/Key Findings & Claim-Level Citations \((\d+) listed\)/) || [])[1]);
-    assert.equal(headerCountQ9, listedQ9.length, 'Q9 header count must strictly equal listed sources');
-    assert.ok(!/nutraceutical|sentientdigital\.in|linkedin\.com\/company\/sentient-digital|sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(t9.assistantMessage.content));
+    assert.notEqual(t9.assistantMessage.content, t6.assistantMessage.content);
+    const recQ9 = t9.assistantMessage.structuredPayload?.reconciliation;
+    assert.equal(recQ9.rawTotal, recQ9.total + recQ9.duplicateCount + recQ9.excludedCount);
+    assert.equal(recQ9.total, recQ9.listed + recQ9.hidden);
+    assert.equal(recQ9.matrixSum, recQ9.mappedTotal);
+    assert.ok(!/sentient-digital\.in/i.test(t9.assistantMessage.content));
+    const findingsBodyQ9 = (t9.assistantMessage.content.split('**Material Gaps & Assumptions:**')[0] || '').split('**Key Findings & Claim-Level Citations')[1] || '';
+    assert.ok(!/nutraceutical|sentientdigital\.in\/|linkedin\.com\/company\/sentient-digital|sdi\.ai|undersea warfare|limacon|lima[cç]on/i.test(findingsBodyQ9), 'Excluded sources must never appear in Q9 findings/citations');
 
-    // Direct helper verification: >8 findings still keeps lead count === displayed count ("showing 8 of 10")
-    const manyLock = extractBrandEntityLock({
+    // Direct helper verification: non-hyphen officialDomain via business.websiteUrl, Aussie host detection, and zero contradictions
+    const bizLock = extractBrandEntityLock({
       brand: { name: 'Sentient Digital' },
-      business: { industry: 'AI Automation' },
-      confirmedFacts: [{ category: 'PROFILE', key: 'site', title: 'Official Website', value: 'https://sentient-digital.in' }],
+      business: { websiteUrl: 'https://sentientdigital.in', industry: 'AI Automation' },
+      confirmedFacts: [
+        { category: 'PRODUCT', key: 'h1', title: 'Solutions Offered', value: 'Solutions Offered' },
+        { category: 'PROFILE', key: 's1', title: 'AI Agents & Agentic Workflows', value: 'Autonomous agents.' },
+        { category: 'PRODUCT', key: 's2', title: 'AI Advisory', value: 'Strategy & consulting roadmaps.' },
+      ],
     });
-    assert.equal(verifySourceEntityMatch({ url: 'https://sentientdigital.in/nutraceutical-ai-plan', title: 'Nutraceutical' }, manyLock).ok, false);
-    const tenFindings = Array.from({ length: 10 }, (_, i) => ({
-      claim: `Demand claim ${i + 1} for SMB AI automation`,
-      summary: `Summary ${i + 1}`,
-      sourceUrl: `https://report-${i + 1}.example.org/ai`,
-      sourceTitle: `Report ${i + 1}`,
-      publisher: `report-${i + 1}.example.org`,
-      confidence: 'HIGH',
-      isVerified: true,
-    }));
-    const tenContract = formatResearchOutputContract({ brandName: 'Sentient Digital', question: 'demand', findings: tenFindings, entityLock: manyLock });
-    assert.match(tenContract.text, /showing 8 of 10 deduplicated verified source\(s\)/i);
-    assert.match(tenContract.text, /\(8 listed\)/i);
-    const covCheck = buildCoverageMatrix({ entityLock: { regions: ['India', 'UAE', 'UK', 'USA', 'Australia'], segments: ['SMBs', 'Startups', 'Enterprises'] }, findings: [] });
-    assert.equal(covCheck.totalCells, 15);
-    assert.equal(covCheck.missingCells.length, 15);
+    assert.equal(bizLock.officialDomain, 'sentientdigital.in');
+    assert.ok(!bizLock.services.some((s) => /Solutions Offered/i.test(s)));
+    assert.equal(verifySourceEntityMatch({ url: 'https://sentient-digital.in/about', title: 'About' }, bizLock).ok, false);
+    const ausMap = mapFindingToServiceSegmentRegion(
+      { sourceUrl: 'https://cxfocus.com.au/cx', sourceTitle: 'Can Aussie SMBs win at CX?', claim: 'AI CX for SMBs', summary: '' },
+      { ...bizLock, regions: ['India', 'UAE', 'UK', 'USA', 'Australia'], segments: ['SMBs', 'Startups', 'Enterprises'] }
+    );
+    assert.equal(ausMap.primaryRegion, 'Australia');
+    assert.equal(ausMap.primarySegment, 'SMBs');
+    const emptyCov = buildCoverageMatrix({
+      entityLock: { regions: ['India', 'UAE', 'UK', 'USA', 'Australia'], segments: ['SMBs', 'Startups', 'Enterprises'] },
+      findings: [],
+      noEvidenceCells: [{ region: 'USA', segment: 'Enterprises' }],
+    });
+    assert.equal(emptyCov.totalCells, 15);
+    assert.equal(emptyCov.matrixSum, 0);
+    assert.match(emptyCov.markdownTable, /No evidence found \(searched\)/i);
   } finally {
     if (origOffline === undefined) delete process.env.LLM_OFFLINE_MODE;
     else process.env.LLM_OFFLINE_MODE = origOffline;

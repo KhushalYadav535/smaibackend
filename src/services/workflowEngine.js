@@ -793,6 +793,8 @@ export async function runWorkflow(workflowId, correlationId = null) {
           recommendations: researchReport.deliverable?.recommendations || [],
           entityLock,
           mode: 'REPORT',
+          noEvidenceCells: researchReport.deliverable?.noEvidenceCells || [],
+          displayLimit: 15,
           nextStep: nextAction,
         });
         summaryText = `${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
@@ -814,7 +816,7 @@ export async function runWorkflow(workflowId, correlationId = null) {
             workflowId: wf.id,
             ...(structuredFindings.length > 0
               ? {
-                  researchFindings: structuredFindings.slice(0, 8).map((f) => ({
+                  researchFindings: structuredFindings.slice(0, 15).map((f) => ({
                     claim: f.claim,
                     summary: f.summary,
                     sourceTitle: f.sourceTitle,

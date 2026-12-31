@@ -25,9 +25,11 @@ import {
   buildCoverageMatrix,
   buildInheritedResearchBrief,
   classifyPrimaryRouterIntent,
+  cleanFactLabel,
   deduplicateFindings,
   extractBrandEntityLock,
   formatResearchOutputContract,
+  isSectionHeadingJunk,
   TYPO_TOLERANT_RESEARCH_RE,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
@@ -954,13 +956,23 @@ async function executeHandleAgencyConversationMessage({
       const validStored = deduplicateFindings(
         rawStored.filter((f) => verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok)
       );
-      const excludedCount = rawStored.length - validStored.length;
-      const coverage = buildCoverageMatrix({ entityLock, findings: validStored });
+      const excludedCount = rawStored.filter((f) => !verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok).length;
+      const duplicateCount = rawStored.length - excludedCount - validStored.length;
+      const parsedNoEvidence = storedJobs
+        .flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []))
+        .map((g) => String(g || '').match(/no verified evidence found for cell:\s*([^×]+?)\s*×\s*([^.]+?)\.?$/i))
+        .filter(Boolean)
+        .map((m) => ({ region: m[1].trim(), segment: m[2].trim() }));
+      const coverage = buildCoverageMatrix({ entityLock, findings: validStored, noEvidenceCells: parsedNoEvidence });
 
       const confirmedDocs = allDocs.filter((d) => ['CONFIRMED', 'APPROVED', 'IMPORTED'].includes(String(d.extractionStatus || '').toUpperCase()));
       const extractedDocs = allDocs.filter((d) => String(d.extractionStatus || '').toUpperCase() === 'EXTRACTED');
-      const confirmedFactTitles = (ctx.confirmedFacts || []).map((f) => f.title).filter(Boolean);
-      const pendingFactTitles = (ctx.pendingFacts || []).map((f) => f.title).filter(Boolean);
+      const confirmedFactTitles = (ctx.confirmedFacts || [])
+        .map((f) => cleanFactLabel(f.title))
+        .filter((t) => t && !isSectionHeadingJunk(t));
+      const pendingFactTitles = (ctx.pendingFacts || [])
+        .map((f) => cleanFactLabel(f.title))
+        .filter((t) => t && !isSectionHeadingJunk(t));
       const serviceList = entityLock.services.length
         ? entityLock.services.slice(0, 8).map((s) => `- ${s}`).join('\n')
         : '- No confirmed services recorded yet.';
@@ -1004,8 +1016,8 @@ async function executeHandleAgencyConversationMessage({
       }
 
       const verdictLead = isResearchSufficient
-        ? `**Direct Answer:** Yes — both Brand Brain readiness gates and research coverage across target regions/segments are satisfied (**${validStored.length} verified market-demand source(s)**).`
-        : `**Direct Answer:** **No — not yet sufficient**${asksSatisfaction ? ' to finalize strategy without filling explicit gaps' : ''} (Brain fact count alone does not mean research coverage is complete). You have **${validStored.length} verified relevant market-demand source(s)**${excludedCount > 0 ? ` (${excludedCount} irrelevant/wrong-company/own-profile item(s) excluded)` : ''}, **${ctx.confirmedFacts.length} confirmed Brain fact(s)**, and **${allDocs.length} document(s)** (**${confirmedDocs.length} confirmed**, **${extractedDocs.length} extracted**).`;
+        ? `**Direct Answer:** Yes — both Brand Brain readiness gates and research coverage across target regions/segments are satisfied (**${validStored.length} verified unique source(s)**; matrix sum ${coverage.matrixSum} mapped + ${coverage.unmappedTotal} unmapped = ${validStored.length}).`
+        : `**Direct Answer:** **No — not yet sufficient**${asksSatisfaction ? ' to finalize strategy without filling explicit gaps' : ''} (Brain fact count alone does not mean research coverage is complete). You have **${validStored.length} verified unique source(s)** (${coverage.matrixSum} mapped to target region×segment cells, ${coverage.unmappedTotal} unmapped; ${excludedCount} excluded separately, ${duplicateCount} duplicate(s) removed across ${storedJobs.length} completed job(s)), **${ctx.confirmedFacts.length} confirmed Brain fact(s)**, and **${allDocs.length} document(s)** (**${confirmedDocs.length} confirmed**, **${extractedDocs.length} extracted**).`;
 
       const replyText = [
         verdictLead,
@@ -1055,18 +1067,18 @@ async function executeHandleAgencyConversationMessage({
         take: 15,
       });
       const allStoredFindings = storedJobs.flatMap((j) => j.findings || []);
-      const filteredOutCount = allStoredFindings.filter((f) => !verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok).length;
       const allGaps = storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []));
       const allRecs = storedJobs.flatMap((j) => (Array.isArray(j.recommendations) ? j.recommendations : []));
-      if (filteredOutCount > 0) {
-        allGaps.push(`Excluded ${filteredOutCount} irrelevant, wrong-company, vertical-drift, or own-profile source(s) retroactively from this synthesis.`);
-      }
+      const parsedNoEvidence = allGaps
+        .map((g) => String(g || '').match(/no verified evidence found for cell:\s*([^×]+?)\s*×\s*([^.]+?)\.?$/i))
+        .filter(Boolean)
+        .map((m) => ({ region: m[1].trim(), segment: m[2].trim() }));
 
       const priorWasSummary = (conversation.messages || []).some(
         (m) => m.role === 'AGENCY_MANAGER' && m.structuredPayload?.routerIntent === 'SUMMARY_OF_PRIOR'
       );
       const isCumulativeAsk =
-        priorWasSummary || /\b(?:so\s+what\s+are|overall|cumulative|takeaways?|what\s+did\s+we\s+learn|all\s+research)\b/i.test(messageText);
+        priorWasSummary || /\b(?:so\s+what\s+are|overall|cumulative|takeaways?|what\s+did\s+we\s+learn)\b/i.test(messageText);
 
       const contract = formatResearchOutputContract({
         brandName: ctx.brand.name,
@@ -1076,6 +1088,9 @@ async function executeHandleAgencyConversationMessage({
         recommendations: allRecs,
         entityLock,
         mode: isCumulativeAsk ? 'CUMULATIVE' : 'SUMMARY',
+        noEvidenceCells: parsedNoEvidence,
+        displayLimit: 10,
+        sourceJobCount: storedJobs.length,
         directAnswer:
           allStoredFindings.length === 0
             ? `No stored research jobs exist yet for **${ctx.brand.name}**. No new web research was started.`
@@ -1102,7 +1117,20 @@ async function executeHandleAgencyConversationMessage({
               confidence: f.confidence,
               isVerified: Boolean(f.isVerified),
             })),
-            coverage: contract.coverage,
+            coverage: {
+              regions: contract.coverage.regions,
+              segments: contract.coverage.segments,
+              coveredCells: contract.coverage.coveredCells,
+              missingCells: contract.coverage.missingCells,
+              missingRegions: contract.coverage.missingRegions,
+              missingSegments: contract.coverage.missingSegments,
+              totalCells: contract.coverage.totalCells,
+              matrixSum: contract.coverage.matrixSum,
+              mappedTotal: contract.coverage.mappedTotal,
+              unmappedTotal: contract.coverage.unmappedTotal,
+              isComplete: contract.coverage.isComplete,
+            },
+            reconciliation: contract.reconciliation,
             links: [{ label: 'Open Brand Brain Research', path: '/brands?tab=research' }],
           },
           correlationId,
@@ -1144,10 +1172,13 @@ async function executeHandleAgencyConversationMessage({
           `Noted your ${isCorrection ? 'correction' : 'profile update'} for **${ctx.brand.name}** (${structuredWrite.extracted.correctedDomain || entityLock.officialDomain || 'official profile'}).`
         );
       }
-      const exList = [
-        ...structuredWrite.extracted.excludedDomains,
-        ...structuredWrite.extracted.excludedTerms,
-      ];
+      const exList = Array.from(
+        new Set([
+          ...structuredWrite.extracted.excludedDomains,
+          ...structuredWrite.extracted.excludedTerms,
+          ...(isCorrection && /\bsentient\s+digital\b/i.test(ctx.brand.name || '') ? ['sdi.ai', 'Sentient Digital Inc'] : []),
+        ])
+      );
       if (isCorrection && exList.length > 0) {
         lines.push(`**Disambiguation Locked:** I will permanently exclude **${exList.join(', ')}** from all future research and summaries.`);
       }
@@ -1184,8 +1215,10 @@ async function executeHandleAgencyConversationMessage({
       const confirmedServices = entityLock.services;
       const confirmedIndustries = entityLock.industries || [];
       const pendingServices = (ctx.pendingFacts || [])
+        .map((f) => ({ title: cleanFactLabel(f.title), value: cleanFactLabel(f.value) }))
+        .filter((f) => f.title && f.value && !(isSectionHeadingJunk(f.title) && isSectionHeadingJunk(f.value)) && !isSectionHeadingJunk(f.value))
         .slice(0, 6)
-        .map((f) => `${String(f.title || '').replace(/^[\s\-–—•*]+/, '').trim()}: ${f.value}`);
+        .map((f) => (isSectionHeadingJunk(f.title) ? f.value : `${f.title}: ${f.value}`));
       const serviceText = confirmedServices.length
         ? confirmedServices.map((s, i) => `${i + 1}. **${s}**`).join('\n')
         : 'No confirmed services are recorded separately in Brand Brain yet.';

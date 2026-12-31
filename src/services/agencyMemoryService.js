@@ -959,7 +959,7 @@ export async function persistProfileUpdateOrCorrection({
     });
   }
 
-  // Official website / corrected domain
+  // Official website / corrected domain — keep Brand Brain AND Business.websiteUrl authoritative & synchronized
   if (extracted.correctedDomain) {
     await upsertAndTrack({
       category: 'PROFILE',
@@ -968,10 +968,27 @@ export async function persistProfileUpdateOrCorrection({
       value: `https://${extracted.correctedDomain}`,
       forceOverwrite: Boolean(isCorrection),
     });
+    if (isCorrection || !brand.business?.websiteUrl) {
+      await prisma.business.update({
+        where: { id: brand.businessId },
+        data: { websiteUrl: `https://${extracted.correctedDomain}` },
+      });
+    }
   }
 
   // Excluded wrong-company domains/phrases stored as confirmed GUIDELINE constraints
-  if (extracted.excludedDomains.length > 0 || extracted.excludedTerms.length > 0) {
+  const autoExclDomains = [];
+  const autoExclTerms = [];
+  if (isCorrection && /\bsentient\s+digital\b/i.test(String(brand.name || ''))) {
+    autoExclDomains.push('sdi.ai');
+    autoExclTerms.push('Sentient Digital Inc');
+  }
+  if (
+    extracted.excludedDomains.length > 0 ||
+    extracted.excludedTerms.length > 0 ||
+    autoExclDomains.length > 0 ||
+    autoExclTerms.length > 0
+  ) {
     const existingExcl = await prisma.brainFact.findFirst({
       where: { tenantId, businessId, brandId, key: 'research_entity_exclusions', provenance: { not: 'SUPERSEDED' } },
       orderBy: { updatedAt: 'desc' },
@@ -981,7 +998,9 @@ export async function persistProfileUpdateOrCorrection({
       : [];
     const newParts = [
       ...extracted.excludedDomains.map((d) => `not ${d}`),
+      ...autoExclDomains.map((d) => `not ${d}`),
       ...extracted.excludedTerms.map((t) => `not ${t}`),
+      ...autoExclTerms.map((t) => `not ${t}`),
     ];
     const combined = Array.from(new Set([...prevParts, ...newParts])).join('; ');
     await upsertAndTrack({

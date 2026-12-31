@@ -283,6 +283,7 @@ export async function searchWebWithOpenRouter({
   allowedDomains = [],
   specifiedWebsitesOnly = false,
   maxResults = 4,
+  timeoutMs = null,
 }) {
   if (process.env.LLM_OFFLINE_MODE === 'true' || !env.openrouter.apiKey) {
     return [];
@@ -305,7 +306,8 @@ export async function searchWebWithOpenRouter({
   const todayIso = now.toISOString().slice(0, 10);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(env.openrouter.timeoutMs || 30000, 35000));
+  const effectiveTimeout = timeoutMs ? Number(timeoutMs) : Math.max(env.openrouter.timeoutMs || 30000, 35000);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
 
   try {
     const response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
