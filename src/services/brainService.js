@@ -422,8 +422,9 @@ function extractStructuredKeyValueLines(rawText, defaultScope = 'BRAND') {
 
 function buildCleanFactTitle(line, category, idx) {
   const firstClause = String(line || '')
+    .replace(/^[\s\-–—•*·]+/, '')
     .split(/[:.!?;]|(?:\s[-–—|]\s)/)[0]
-    .replace(/[^A-Za-z0-9\s-]/g, ' ')
+    .replace(/[^A-Za-z0-9&\s-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const words = firstClause.split(/\s+/).filter(Boolean);
@@ -457,13 +458,16 @@ function heuristicExtractFacts(rawText, defaultScope = 'BRAND') {
   return {
     summary: `Extracted ${lines.length} verbatim statement(s) from supplied reference material.`,
     facts: lines.map((line, idx) => {
-      const category = classifyCategoryFromLabelAndText(line);
+      const cleanedLine = line.replace(/^[\s\-–—•*·]+/, '').trim();
+      const rawCat = classifyCategoryFromLabelAndText(cleanedLine);
+      const isIndustryLine = /\b(?:industries?\s*[—–-]|who\s+we\s+serve|professional\s+services|retail\s*(?:&|and)?\s*consumer|banking\s*(?:&|and)?\s*financial|financial\s+services|healthcare\s*(?:&|and)?\s*life\s*sciences|distribution\s*(?:&|and)?\s*logistics)\b/i.test(cleanedLine);
+      const category = isIndustryLine && rawCat === 'PRODUCT' ? 'PROFILE' : rawCat;
       return {
         scopeType: defaultScope,
         category,
         key: `extracted_fact_${idx + 1}_${category.toLowerCase()}`,
-        title: buildCleanFactTitle(line, category, idx),
-        value: line.slice(0, 350),
+        title: buildCleanFactTitle(cleanedLine, category, idx),
+        value: cleanedLine.slice(0, 350),
         confidence: 0.78,
       };
     }),

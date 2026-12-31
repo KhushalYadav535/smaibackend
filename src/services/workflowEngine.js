@@ -792,6 +792,7 @@ export async function runWorkflow(workflowId, correlationId = null) {
           gaps: researchReport.deliverable?.gaps || [],
           recommendations: researchReport.deliverable?.recommendations || [],
           entityLock,
+          mode: 'REPORT',
           nextStep: nextAction,
         });
         summaryText = `${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;

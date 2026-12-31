@@ -5,6 +5,7 @@ import { recordAudit } from './auditService.js';
 import { validateSafePublicUrl } from '../utils/crypto.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
 import {
+  buildCoverageMatrix,
   buildInheritedResearchBrief,
   extractBrandEntityLock,
   verifySourceEntityMatch,
@@ -545,8 +546,42 @@ export async function executePermittedResearch({
     }
   }
 
+  // Targeted follow-up search loop to cover uncovered target regions & segments (bounded to 3 extra queries)
+  const initialFiltered = [];
+  for (const src of fetchedSources) {
+    if (verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok) initialFiltered.push(src);
+  }
+  const initialCoverage = buildCoverageMatrix({ entityLock, findings: initialFiltered, question });
+  if (
+    process.env.LLM_OFFLINE_MODE !== 'true' &&
+    ['GENERAL_WEB', 'MARKET_INDUSTRY', 'COMPETITOR', 'AUDIENCE_TREND'].includes(category) &&
+    (initialCoverage.missingRegions.length > 0 || initialCoverage.missingSegments.length > 0)
+  ) {
+    const svcHint = entityLock.serviceTitles?.slice(0, 2).join(' ') || entityLock.industry || 'AI automation digital marketing';
+    const gapTargets = [
+      ...initialCoverage.missingRegions.slice(0, 2).map((r) => `${svcHint} demand ${initialCoverage.missingSegments.slice(0, 2).join(' ') || 'SMB startup enterprise'} ${r} 2026`),
+      ...(initialCoverage.missingSegments.length > 0 && initialCoverage.missingRegions.length < 2
+        ? [`${svcHint} adoption demand ${initialCoverage.missingSegments.slice(0, 2).join(' ')} ${entityLock.regions.slice(0, 3).join(' ')} 2026`]
+        : []),
+    ].slice(0, 3);
+    for (const gapQ of gapTargets) {
+      const more = await searchPermittedWeb({
+        query: gapQ,
+        brandContext: effectiveBrandContext,
+        allowedDomains,
+        specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+      });
+      for (const s of more) {
+        if (s?.url && !seenSourceUrls.has(s.url)) {
+          seenSourceUrls.add(s.url);
+          fetchedSources.push(s);
+        }
+      }
+    }
+  }
+
   // Entity lock & homonym disambiguation: drop wrong-company lookalikes (e.g. sdi.ai / undersea warfare / acoustics)
-  // and separate own website/LinkedIn profile pages from third-party market-demand findings.
+  // and separate own website/LinkedIn profile pages (hyphen-insensitive) from third-party market-demand findings.
   const verifiedMarketSources = [];
   const ownProfileSources = [];
   const droppedCollisions = [];
@@ -775,12 +810,21 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       : null;
   const normalizeFactCountText = (text) =>
     String(text || '').replace(
-      /\b\d+\s+confirmed\s+(?:brand\s+)?brain\s+fact(?:\(s\)|s)?\b/gi,
+      /\b\d+\s+confirmed\s+(?:brand\s+)?brain\s+(?:fact\(s\)|facts?)(?:\(s\))*/gi,
       `${confirmedBrandFactCount} confirmed Brand Brain fact(s)`
     );
+  const finalCoverage = buildCoverageMatrix({ entityLock, findings: createdFindings, question });
+  const coverageGapLines = [];
+  if (finalCoverage.missingRegions.length > 0) {
+    coverageGapLines.push(`No verified market-demand evidence found yet for region(s): ${finalCoverage.missingRegions.join(', ')}.`);
+  }
+  if (finalCoverage.missingSegments.length > 0) {
+    coverageGapLines.push(`No verified market-demand evidence found yet for segment(s): ${finalCoverage.missingSegments.join(', ')}.`);
+  }
   const completedGaps = Array.from(
     new Set([
       ...partialErrorGaps,
+      ...coverageGapLines,
       ...(brainFactGap ? [brainFactGap] : []),
       ...(disambigGap ? [disambigGap] : []),
       ...(result.data.gaps || []).map((g) => normalizeFactCountText(sanitizeCutoffDates(g))),

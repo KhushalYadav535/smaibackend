@@ -22,8 +22,10 @@ import {
   persistProfileUpdateOrCorrection,
 } from './agencyMemoryService.js';
 import {
+  buildCoverageMatrix,
   buildInheritedResearchBrief,
   classifyPrimaryRouterIntent,
+  deduplicateFindings,
   extractBrandEntityLock,
   formatResearchOutputContract,
   TYPO_TOLERANT_RESEARCH_RE,
@@ -935,21 +937,39 @@ async function executeHandleAgencyConversationMessage({
     const primaryIntent = classifyPrimaryRouterIntent(messageText, { hasPriorResearch: priorFindingsCount > 0 });
 
     if (primaryIntent?.kind === 'META_SUFFICIENCY') {
-      const allDocs = await prisma.knowledgeDocument.findMany({
-        where: { tenantId, businessId: conversation.businessId, brandId: conversation.brandId },
-        orderBy: { createdAt: 'desc' },
-        select: { id: true, title: true, extractionStatus: true, sourceType: true },
-      });
+      const [allDocs, storedJobs] = await Promise.all([
+        prisma.knowledgeDocument.findMany({
+          where: { tenantId, businessId: conversation.businessId, brandId: conversation.brandId },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, title: true, extractionStatus: true, sourceType: true },
+        }),
+        prisma.researchJob.findMany({
+          where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
+          include: { findings: true },
+          orderBy: { createdAt: 'desc' },
+          take: 15,
+        }),
+      ]);
+      const rawStored = storedJobs.flatMap((j) => j.findings || []);
+      const validStored = deduplicateFindings(
+        rawStored.filter((f) => verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok)
+      );
+      const excludedCount = rawStored.length - validStored.length;
+      const coverage = buildCoverageMatrix({ entityLock, findings: validStored });
+
       const confirmedDocs = allDocs.filter((d) => ['CONFIRMED', 'APPROVED', 'IMPORTED'].includes(String(d.extractionStatus || '').toUpperCase()));
       const extractedDocs = allDocs.filter((d) => String(d.extractionStatus || '').toUpperCase() === 'EXTRACTED');
       const confirmedFactTitles = (ctx.confirmedFacts || []).map((f) => f.title).filter(Boolean);
       const pendingFactTitles = (ctx.pendingFacts || []).map((f) => f.title).filter(Boolean);
       const serviceList = entityLock.services.length
         ? entityLock.services.slice(0, 8).map((s) => `- ${s}`).join('\n')
-        : '- No confirmed services/solutions recorded yet.';
+        : '- No confirmed services recorded yet.';
+      const industryList = entityLock.industries?.length
+        ? entityLock.industries.slice(0, 8).map((s) => `- ${s}`).join('\n')
+        : '';
       const gateEntries = [
-        ['Research', readiness?.gates?.research],
-        ['Content', readiness?.gates?.content],
+        ['Research Permissions', readiness?.gates?.research],
+        ['Content Claims & Proof', readiness?.gates?.content],
         ['Strategy', readiness?.gates?.strategy],
         ['Campaigns & Plans', readiness?.gates?.channels],
         ['Creative / Visual', readiness?.gates?.creative],
@@ -960,14 +980,49 @@ async function executeHandleAgencyConversationMessage({
         .filter(([, g]) => g && !g.ready)
         .map(([label, g]) => `- **${label}**: missing ${(g.missing || []).map((m) => `${m.label} (${m.question})`).join('; ')}`);
 
+      const isResearchSufficient =
+        validStored.length > 0 &&
+        coverage.missingRegions.length === 0 &&
+        coverage.missingSegments.length === 0 &&
+        missingLines.length === 0;
+      const asksSatisfaction = /\b(?:satisfied|enough\s+(?:data|research)|ready\s+to\s+move\s+forward)\b/i.test(messageText);
+
+      const researchGapLines = [];
+      if (validStored.length === 0) {
+        researchGapLines.push('- No verified third-party market-demand findings remain after filtering wrong-company and own-profile sources.');
+      }
+      if (coverage.missingRegions.length > 0) {
+        researchGapLines.push(`- **Missing regions:** ${coverage.missingRegions.join(', ')} (no verified market-demand evidence yet).`);
+      }
+      if (coverage.missingSegments.length > 0) {
+        researchGapLines.push(`- **Missing segments:** ${coverage.missingSegments.join(', ')} (no verified market-demand evidence yet).`);
+      }
+      if (coverage.totalCells > 0 && coverage.missingCells.length > 0) {
+        researchGapLines.push(
+          `- **Uncovered region×segment cells:** ${coverage.coveredCells.length}/${coverage.totalCells} covered.`
+        );
+      }
+
+      const verdictLead = isResearchSufficient
+        ? `**Direct Answer:** Yes — both Brand Brain readiness gates and research coverage across target regions/segments are satisfied (**${validStored.length} verified market-demand source(s)**).`
+        : `**Direct Answer:** **No — not yet sufficient**${asksSatisfaction ? ' to finalize strategy without filling explicit gaps' : ''} (Brain fact count alone does not mean research coverage is complete). You have **${validStored.length} verified relevant market-demand source(s)**${excludedCount > 0 ? ` (${excludedCount} irrelevant/wrong-company/own-profile item(s) excluded)` : ''}, **${ctx.confirmedFacts.length} confirmed Brain fact(s)**, and **${allDocs.length} document(s)** (**${confirmedDocs.length} confirmed**, **${extractedDocs.length} extracted**).`;
+
       const replyText = [
-        `**Direct Answer:** Yes — I checked **${ctx.brand.name}**'s Brand Brain directly (no web search was run). You currently have **${ctx.confirmedFacts.length} confirmed fact(s)**${ctx.pendingFacts.length ? `, **${ctx.pendingFacts.length} extracted/pending fact(s)** awaiting confirmation` : ''}, and **${allDocs.length} uploaded/ingested document(s)** (**${confirmedDocs.length} confirmed**, **${extractedDocs.length} extracted**).`,
+        verdictLead,
+        coverage.markdownTable ? `**Research Coverage Matrix (Region × Segment):**\n${coverage.markdownTable}` : '',
+        researchGapLines.length ? `**Research Evidence Gaps:**\n${researchGapLines.join('\n')}` : '',
         `**Brand Identity & Official Website:** ${entityLock.brandName}${entityLock.officialDomain ? ` — \`${entityLock.officialDomain}\`` : ' (website domain not yet confirmed)'}${entityLock.segments.length ? ` | **Segments:** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? ` | **Regions:** ${entityLock.regions.join(', ')}` : ''}`,
-        `**Confirmed Services & Solutions:**\n${serviceList}`,
+        `**Services:**\n${serviceList}${industryList ? `\n\n**Industries / Solutions Served:**\n${industryList}` : ''}`,
         `**Documents & Fact Titles:**\n- **Confirmed facts:** ${confirmedFactTitles.slice(0, 12).join(', ') || 'None'}\n${pendingFactTitles.length ? `- **EXTRACTED (not yet confirmed):** ${pendingFactTitles.slice(0, 8).join(', ')}\n` : ''}- **Documents:** ${allDocs.slice(0, 10).map((d) => `${d.title} (${d.extractionStatus})`).join(', ') || 'None'}`,
         `**Readiness Gates:**\n- **Ready:** ${readyGates.join(', ') || 'None yet'}\n${missingLines.length ? missingLines.join('\n') : '- All onboarding readiness gates are satisfied.'}`,
-        `**Next Step:** ${missingLines.length ? 'Reply with the missing detail(s) listed above (for example, your target customer segments or monthly budget) so I can update Brand Brain immediately.' : 'Everything is ready — ask me to run targeted market-demand research or draft your Marketing Strategy.'}`,
-      ].join('\n\n');
+        `**Next Step:** ${
+          coverage.missingRegions.length || coverage.missingSegments.length
+            ? `Run targeted follow-up research for **${[...coverage.missingRegions, ...coverage.missingSegments].join(', ')}**${missingLines.length ? ' and provide the missing readiness inputs above (e.g. ad Budget)' : ''}.`
+            : missingLines.length
+              ? 'Provide the missing readiness detail(s) listed above (for example, your monthly Budget) so we can finalize strategy.'
+              : 'Everything is covered — proceed to generate your Marketing Strategy or Campaign Brief.'
+        }`,
+      ].filter(Boolean).join('\n\n');
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
@@ -980,6 +1035,7 @@ async function executeHandleAgencyConversationMessage({
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
             routerIntent: 'META_SUFFICIENCY',
+            coverage,
             links: [
               { label: 'Open Brand Brain', path: '/brands' },
               { label: 'Open Uploads & URLs', path: '/brands?tab=uploads' },
@@ -996,15 +1052,21 @@ async function executeHandleAgencyConversationMessage({
         where: { tenantId, brandId: conversation.brandId, status: 'COMPLETED' },
         include: { findings: true },
         orderBy: { createdAt: 'desc' },
-        take: 12,
+        take: 15,
       });
       const allStoredFindings = storedJobs.flatMap((j) => j.findings || []);
       const filteredOutCount = allStoredFindings.filter((f) => !verifySourceEntityMatch(f, entityLock, { allowOwnProfile: false }).ok).length;
       const allGaps = storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : []));
       const allRecs = storedJobs.flatMap((j) => (Array.isArray(j.recommendations) ? j.recommendations : []));
       if (filteredOutCount > 0) {
-        allGaps.push(`Excluded ${filteredOutCount} irrelevant, wrong-company, or own-profile source(s) from this synthesis.`);
+        allGaps.push(`Excluded ${filteredOutCount} irrelevant, wrong-company, vertical-drift, or own-profile source(s) retroactively from this synthesis.`);
       }
+
+      const priorWasSummary = (conversation.messages || []).some(
+        (m) => m.role === 'AGENCY_MANAGER' && m.structuredPayload?.routerIntent === 'SUMMARY_OF_PRIOR'
+      );
+      const isCumulativeAsk =
+        priorWasSummary || /\b(?:so\s+what\s+are|overall|cumulative|takeaways?|what\s+did\s+we\s+learn|all\s+research)\b/i.test(messageText);
 
       const contract = formatResearchOutputContract({
         brandName: ctx.brand.name,
@@ -1013,6 +1075,7 @@ async function executeHandleAgencyConversationMessage({
         gaps: allGaps,
         recommendations: allRecs,
         entityLock,
+        mode: isCumulativeAsk ? 'CUMULATIVE' : 'SUMMARY',
         directAnswer:
           allStoredFindings.length === 0
             ? `No stored research jobs exist yet for **${ctx.brand.name}**. No new web research was started.`
@@ -1030,7 +1093,7 @@ async function executeHandleAgencyConversationMessage({
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
             routerIntent: 'SUMMARY_OF_PRIOR',
-            researchFindings: contract.validFindings.slice(0, 8).map((f) => ({
+            researchFindings: contract.validFindings.map((f) => ({
               claim: f.claim,
               summary: f.summary,
               sourceTitle: f.sourceTitle,
@@ -1039,6 +1102,7 @@ async function executeHandleAgencyConversationMessage({
               confidence: f.confidence,
               isVerified: Boolean(f.isVerified),
             })),
+            coverage: contract.coverage,
             links: [{ label: 'Open Brand Brain Research', path: '/brands?tab=research' }],
           },
           correlationId,
@@ -1118,16 +1182,20 @@ async function executeHandleAgencyConversationMessage({
 
     if (primaryIntent?.kind === 'GENERAL_QUESTION' && primaryIntent.brainFirstFocus === 'SERVICES') {
       const confirmedServices = entityLock.services;
+      const confirmedIndustries = entityLock.industries || [];
       const pendingServices = (ctx.pendingFacts || [])
         .slice(0, 6)
-        .map((f) => `${f.title}: ${f.value}`);
+        .map((f) => `${String(f.title || '').replace(/^[\s\-–—•*]+/, '').trim()}: ${f.value}`);
       const serviceText = confirmedServices.length
         ? confirmedServices.map((s, i) => `${i + 1}. **${s}**`).join('\n')
-        : 'No confirmed services or solutions are recorded in Brand Brain yet.';
+        : 'No confirmed services are recorded separately in Brand Brain yet.';
+      const industryText = confirmedIndustries.length
+        ? `\n\n**Industries / Solutions Served:**\n${confirmedIndustries.map((ind) => `- ${ind}`).join('\n')}`
+        : '';
       const pendingNote = pendingServices.length
         ? `\n\n**EXTRACTED (not yet confirmed):**\n${pendingServices.map((s) => `- ${s}`).join('\n')}`
         : '';
-      const replyText = `Here are the actual services & solutions recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:\n\n${serviceText}${pendingNote}${entityLock.segments.length ? `\n\n**Target Segments:** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? `\n**Target Regions:** ${entityLock.regions.join(', ')}` : ''}\n\n**Next Step:** Ask to research demand mapped to these services, or let me know if any service needs updating.`;
+      const replyText = `Here is the confirmed profile recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:\n\n**Services:**\n${serviceText}${industryText}${pendingNote}${entityLock.segments.length ? `\n\n**Target Segments:** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? `\n**Target Regions:** ${entityLock.regions.join(', ')}` : ''}\n\n**Next Step:** Ask to research demand mapped to these services, or let me know if any service or industry needs updating.`;
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
