@@ -33,6 +33,7 @@ import {
   parseNoEvidenceGaps,
   TYPO_TOLERANT_RESEARCH_RE,
   validateAndCleanServicesSection,
+  validateNoInventedObjectivesChannels,
   validateSummaryCompleteness,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
@@ -1138,7 +1139,12 @@ async function executeHandleAgencyConversationMessage({
             : undefined,
       });
       const completenessCheck = validateSummaryCompleteness(contract.text, entityLock);
-      const validatedSummaryText = validateAndCleanServicesSection(contract.text, entityLock).text;
+      const cleanSvcText = validateAndCleanServicesSection(contract.text, entityLock).text;
+      const objChanGuard = validateNoInventedObjectivesChannels(cleanSvcText, {
+        confirmedFacts: ctx.confirmedFacts || [],
+        threadMessages: conversation.messages || [],
+      });
+      const validatedSummaryText = objChanGuard.text;
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
@@ -1213,8 +1219,35 @@ async function executeHandleAgencyConversationMessage({
       }
       if (lines.length === 0) {
         lines.push(
-          `Noted your ${isCorrection ? 'correction' : 'profile update'} for **${ctx.brand.name}** (${structuredWrite.extracted.correctedDomain || entityLock.officialDomain || 'official profile'}).`
+          `Noted your ${isCorrection ? 'correction' : 'profile update'} for **${ctx.brand.name}**.`
         );
+      }
+      // ALWAYS echo exact recorded profile values (segments, regions, domain, services) — "Already Recorded" alone is NEVER sufficient!
+      const freshBrandFacts = await prisma.brainFact.findMany({
+        where: {
+          tenantId,
+          businessId: conversation.businessId,
+          OR: [{ brandId: conversation.brandId }, { brandId: null, scopeType: 'BUSINESS' }],
+          isArchived: false,
+          provenance: { in: ['USER_CONFIRMED', 'SOURCE_VERIFIED'] },
+        },
+        orderBy: [{ updatedAt: 'desc' }],
+      });
+      const freshBusiness = await prisma.business.findFirst({ where: { id: conversation.businessId, tenantId } });
+      const freshBrand = await prisma.brand.findFirst({ where: { id: conversation.brandId, tenantId } });
+      const freshLock = extractBrandEntityLock({
+        brand: freshBrand || ctx.brand,
+        business: freshBusiness || ctx.business,
+        confirmedFacts: freshBrandFacts,
+        threadMessages: conversation.messages || [],
+      });
+      const echoLines = [];
+      if (freshLock.officialDomain) echoLines.push(`- **Official Website:** \`${freshLock.officialDomain}\``);
+      if (freshLock.segments.length) echoLines.push(`- **Target Segments (${freshLock.segments.length}):** ${freshLock.segments.join(', ')}`);
+      if (freshLock.regions.length) echoLines.push(`- **Target Regions (${freshLock.regions.length}):** ${freshLock.regions.join(', ')}`);
+      if (freshLock.serviceTitles.length) echoLines.push(`- **Confirmed Services (${freshLock.serviceTitles.length}):** ${freshLock.serviceTitles.join(', ')}`);
+      if (echoLines.length > 0) {
+        lines.push(`**Current Recorded Profile Values:**\n${echoLines.join('\n')}`);
       }
       const exList = Array.from(
         new Set([
@@ -1247,6 +1280,39 @@ async function executeHandleAgencyConversationMessage({
             routerIntent: primaryIntent.kind,
             savedFacts: structuredWrite.savedFacts,
             conflicts: structuredWrite.conflicts,
+            links: [{ label: 'Open Brand Brain', path: '/brands' }],
+          },
+          correlationId,
+        },
+      });
+      return { userMessage, assistantMessage: assistantMsg, workflow: null };
+    }
+
+    if (primaryIntent?.kind === 'GENERAL_QUESTION' && primaryIntent.brainFirstFocus === 'AUDIENCE') {
+      const replyText = [
+        `Here is the confirmed target audience recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:`,
+        entityLock.segments.length
+          ? `**Target Segments (${entityLock.segments.length}):**\n${entityLock.segments.map((s, i) => `${i + 1}. **${s}**`).join('\n')}`
+          : '**Target Segments:** None confirmed yet.',
+        entityLock.regions.length
+          ? `**Target Regions (${entityLock.regions.length}):**\n${entityLock.regions.map((r, i) => `${i + 1}. **${r}**`).join('\n')}`
+          : '**Target Regions:** None confirmed yet.',
+        entityLock.officialDomain ? `**Official Website:** \`${entityLock.officialDomain}\`` : '',
+        `**Next Step:** Say *"research demand for our services across our target segments and regions"* to check demand across these exact segments and regions.`,
+      ].filter(Boolean).join('\n\n');
+
+      const assistantMsg = await prisma.conversationMessage.create({
+        data: {
+          tenantId,
+          conversationId: conversation.id,
+          role: 'AGENCY_MANAGER',
+          content: replyText,
+          intent: 'GENERAL_QUESTION',
+          riskClass: 'INFORMATIONAL',
+          structuredPayload: {
+            type: 'CONSULTATIVE_REPLY',
+            routerIntent: 'GENERAL_QUESTION',
+            brainFirstFocus: 'AUDIENCE',
             links: [{ label: 'Open Brand Brain', path: '/brands' }],
           },
           correlationId,
@@ -2030,7 +2096,10 @@ Remember:
       brand: ctx.brand,
       confirmedFacts: ctx.confirmedFacts,
     });
-    const validatedFreeform = validateAndCleanServicesSection(rawFinalReplyText, entityLock).text;
+    const validatedFreeform = validateNoInventedObjectivesChannels(
+      validateAndCleanServicesSection(rawFinalReplyText, entityLock).text,
+      { confirmedFacts: ctx.confirmedFacts || [], threadMessages: conversation.messages || [] }
+    ).text;
     const finalReplyText = sanitizeStaleCurrentDates(
       sanitizeProhibitedClaims(
         stripInternalMarkup(validatedFreeform),

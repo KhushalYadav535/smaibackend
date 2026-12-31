@@ -328,14 +328,14 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     /\b(?:(?:new|fresh|another|rerun|re-run|additional|more|targeted(?:\s+gap)?|gap)\s+(?:web\s+|live\s+|market\s+|cell\s+)?(?:research|reserach|resarch|resear)|run\s+(?:a\s+)?(?:new|fresh|targeted)\s+(?:research|search)|(?:research|search)\s+(?:this\s+|it\s+)?again|do\s+research\s+again)\b/i.test(
       raw
     );
-  const det = '(?:(?:all|of|the|our|my|prior|previous|existing|completed|stored|available|current|latest|so\\s+far)\\s+)*';
+  const det = '(?:(?:all|of|the|our|my|prior|previous|existing|completed|stored|available|current|latest|so\\s+far|everything)\\s+)*';
   const asksSummaryOfPrior =
     !explicitlyRequestsFreshResearch &&
     (new RegExp(
-      `\\b(?:summari[sz]e|summrize|summery|summary\\s+of|recap|synthesi[sz]e|give\\s+(?:me\\s+)?(?:a\\s+)?(?:summary|recap|overview)\\s+of|share|show\\s+(?:me\\s+)?|list)\\s+${det}(?:research|findings?|outcomes?|results?|takeaways?|insights?|sources?|reports?|what\\s+we(?:'ve|\\s+have)\\s+discussed|our\\s+discussion|this\\s+conversation|the\\s+conversation|this\\s+thread)\\b`,
+      `\\b(?:summari[sz]e|summrize|summery|summary\\s+of|recap|synthesi[sz]e|give\\s+(?:me\\s+)?(?:a\\s+)?(?:summary|recap|overview)\\s+of|share|show\\s+(?:me\\s+)?|list)\\s+${det}(?:research|findings?|outcomes?|results?|takeaways?|insights?|sources?|reports?|what\\s+we(?:'ve|\\s+have)\\s+discussed|what\\s+you\\s+know|everything\\s+you\\s+know|our\\s+discussion|this\\s+conversation|the\\s+conversation|this\\s+thread)\\b`,
       'i'
     ).test(raw) ||
-      /\b(?:what(?:'s|\s+are|\s+were)\s+(?:all\s+|the\s+|our\s+|your\s+|those\s+)*(?:research\s+)?(?:findings?|outcomes?|results?|takeaways?|conclusions?)|so\s+what\s+are\s+(?:all\s+|the\s+|our\s+)*(?:research\s+)?(?:findings?|outcomes?|results?)|research\s+(?:summary|recap|outcomes?|findings?)\b|what\s+did\s+(?:you|we|the\s+research)\s+find\b|what\s+have\s+we\s+discussed\s+and\s+found\b)/i.test(
+      /\b(?:what(?:'s|\s+are|\s+were)\s+(?:all\s+|the\s+|our\s+|your\s+|those\s+)*(?:research\s+)?(?:findings?|outcomes?|results?|takeaways?|conclusions?)|so\s+what\s+are\s+(?:all\s+|the\s+|our\s+)*(?:research\s+)?(?:findings?|outcomes?|results?)|research\s+(?:summary|recap|outcomes?|findings?)\b|what\s+did\s+(?:you|we|the\s+research)\s+find\b|what\s+have\s+we\s+discussed\s+and\s+found\b|what\s+do\s+you\s+know\s+about\b)/i.test(
         raw
       ));
   if (asksSummaryOfPrior) {
@@ -366,7 +366,20 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     return { kind: 'RESEARCH_REQUEST' };
   }
 
-  // 5. PROFILE_UPDATE: user shares target segments, regions, website, services, objectives, tone, or repeats target+site
+  // 5. Question form about own brand audience/target/segments/regions/services/profile -> GENERAL_QUESTION (NEVER PROFILE_UPDATE!)
+  const isQuestionForm =
+    /\?/.test(raw) ||
+    /^(?:who|what|which|where|when|how|list|show|tell\s+me)\b/i.test(raw);
+  const asksAboutOwnAudience =
+    isQuestionForm &&
+    /\b(?:target\s+(?:audience|customers?|segments?|markets?|regions?)|ideal\s+customers?|who\s+(?:is|are)\s+.*target|which\s+(?:segments?|regions?|markets?|customers?))\b/i.test(
+      raw
+    );
+  if (asksAboutOwnAudience) {
+    return { kind: 'GENERAL_QUESTION', brainFirstFocus: 'AUDIENCE' };
+  }
+
+  // 6. PROFILE_UPDATE: user STATEMENTS sharing target segments, regions, website, services, objectives, tone, or repeating target+site
   const hasProfileLabels =
     /\b(?:target(?:ing|ed)?\s*(?:audience|customers?|segments?|market|clients?|regions?)?|regions?\s*[:=-]|markets?\s*[:=-]|geograph(?:y|ies)\s*[:=-]|we\s+(?:sell|offer|serve|target|build|provide|operate\s+in|work\s+with|focus\s+on)|our\s+(?:main\s+|core\s+|flagship\s+)?(?:products?|services?|solutions?|customers?|target|segments?|regions?|website|domain|goal|objective|brand\s+voice|tone)|update\s+(?:our\s+)?(?:brand\s+)?(?:profile|brain)|remember\s+(?:for|that)|official\s+(?:website|domain))\b/i.test(
       raw
@@ -380,13 +393,13 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
   if (
     (hasProfileLabels || looksLikeBareProfileStatement) &&
     !hasOperationalDeliverableVerb &&
-    !/\?$/.test(raw) &&
+    !isQuestionForm &&
     !/\b(?:what\s+are|list\s+our|tell\s+me|show\s+me|explain|describe)\b/i.test(lower)
   ) {
     return { kind: 'PROFILE_UPDATE' };
   }
 
-  // 6. Brain-first services/profile question -> GENERAL_QUESTION (never RESEARCH!)
+  // 7. Brain-first services/profile question -> GENERAL_QUESTION (never RESEARCH!)
   const asksAboutOwnBrandOrServices =
     /\b(?:what\s+(?:are|is)\s+(?:our|my|the|[a-z0-9\s'&-]{1,40}'s)\s+(?:confirmed\s+)?(?:services?|solutions?|products?|offerings?|brand\s+profile|target|segments?|website)|what\s+services?\s+does\s+[^?]{1,50}\b(?:offer|provide|sell|have|deliver)\b|list\s+(?:only\s+)?(?:the\s+|our\s+|my\s+)?(?:confirmed\s+)?(?:services?|solutions?|products?|offerings?|facts?)|only\s+(?:the\s+)?confirmed\s+services?|tell\s+me\s+(?:about\s+)?(?:our|my)\s+(?:brand|services?|solutions?|business)|services?\s+profile|our\s+services\??$)\b/i.test(
       raw
@@ -702,7 +715,7 @@ export function buildInheritedResearchBrief({ question, entityLock = {} }) {
   };
 }
 
-export const CLASSIFIER_VERSION = 'v2';
+export const CLASSIFIER_VERSION = 'v2.1';
 
 // Funding / VC listicle / press release / valuation headlines — never infer delivery-service demand from body mentions!
 const FUNDING_OR_GENERAL_NEWS_RE =
@@ -718,23 +731,23 @@ const SERVICE_STOPWORDS = new Set([
 const SERVICE_SYNONYM_GROUPS = [
   {
     keyRe: /agent|agentic|workflow|orchestrat/,
-    textRe: /\b(?:ai\s+agents?|agentic\s+ai|agentic\s+workflows?|autonomous\s+agents?|workflow\s+orchestration|ai\s+orchestration|voice\s+agents?|task[- ]?executing\s+agents?)\b/i,
+    textRe: /\b(?:ai\s+agents?|agentic\s+ai|agentic\s+workflows?|autonomous\s+agents?|workflow\s+orchestration|ai\s+orchestration|voice\s+agents?|task[- ]?executing\s+agents?|agentforce|moves?\s+from\s+informing\s+decisions\s+to\s+taking\s+action)\b/i,
   },
   {
     keyRe: /advisory|consult|strategy|roadmap/,
-    textRe: /\b(?:ai\s+advisory|ai\s+consulting|ai\s+strategy|strategic\s+priority|transformation\s+roadmaps?|ai\s+governance|ai\s+oversight|ai\s+spending\s+(?:plan|surge|budget)|without\s+oversight|governance\s+gaps?)\b/i,
+    textRe: /\b(?:ai\s+advisory|ai\s+consulting|ai\s+strategy|strategic\s+priority|transformation\s+roadmaps?|ai\s+governance|ai\s+oversight|ai\s+spending\s+(?:plan|surge|budget)|without\s+oversight|governance\s+gaps?|faster\s+than\s+they\s+can\s+govern|govern\s+it|data\s+governance)\b/i,
   },
   {
     keyRe: /assessment|opportunity|readiness|audit|maturity/,
-    textRe: /\b(?:readiness\s+(?:gap|audit|assessment|report|index)|ai\s+readiness|maturity\s+(?:index|benchmark|gap)|opportunity\s+assessment|capability\s+gaps?|roi\s+(?:audit|assessment)|data\s+gaps?\s+and\s+trust)\b/i,
+    textRe: /\b(?:readiness\s+(?:gap|audit|assessment|report|index)|ai\s+readiness|maturity\s+(?:index|benchmark|gap)|advanced\s+maturity|opportunity\s+(?:assessment|report)|ai\s+opportunity|unlocking\s+new\s+opportunities\s+with\s+ai|capability\s+gaps?|roi\s+(?:audit|assessment)|data\s+gaps?\s+and\s+trust)\b/i,
   },
   {
     keyRe: /customer|support|communication|contact|cx|loyalty/,
-    textRe: /\b(?:customer\s+(?:service|support|experience|operations|communications?|loyalty)|\bcx\b\s+(?:automation|trends?|bots?)|contact\s+center|front[- ]?office\s+(?:operations|automation)|multilingual\s+ai\s+chatbots?|support\s+automation|customer\s+service\s+bots?)\b/i,
+    textRe: /\b(?:customer\s+(?:service|support|experience|operations|communications?|loyalty)|\bcx\b\s+(?:automation|trends?|bots?)|contact\s+center|front[- ]?office\s+(?:operations|automation)|multilingual\s+ai\s+chatbots?|support\s+automation|customer\s+service\s+bots?|voice\s+ai\s+market)\b/i,
   },
   {
     keyRe: /application|development|software|build|app|integrat/,
-    textRe: /\b(?:custom\s+ai\s+(?:app|application|software|solution|tool|build)|build(?:ing)?\s+(?:their\s+own\s+)?ai\s+tools?|in[- ]?house\s+ai\s+(?:development|tools?)|ai\s+application\s+development|erp\/crm\s+integration|custom[- ]?built\s+ai)\b/i,
+    textRe: /\b(?:custom\s+ai\s+(?:app|application|software|solution|tool|build)|build(?:ing)?\s+(?:their\s+own\s+)?ai\s+tools?|building\s+ai\s+faster|lets?\s+non[- ]?tech\s+staff\s+build\s+apps|in[- ]?house\s+ai\s+(?:development|tools?)|ai\s+application\s+development|erp\/crm\s+integration|custom[- ]?built\s+ai)\b/i,
   },
   {
     keyRe: /seo|ppc|paid|marketing|lead|growth|campaign/,
@@ -1027,13 +1040,17 @@ export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}, 
 
   const mappedRegion = primaryRegion || (detectedRegions.length ? `${detectedRegions.join(', ')} (unmapped)` : 'Unmapped region');
   const mappedSegment = primarySegment || (detectedSegments.length ? `${detectedSegments.join(', ')} (unmapped)` : 'Unmapped segment');
-  const mappedServiceDisplay = mappedService || (isFundingOrGeneral ? 'Unmapped service (funding/general news)' : 'Unmapped service');
+  const unmappedServiceReason = isFundingOrGeneral
+    ? 'funding/investment/press-release news — no specific service demand'
+    : 'general AI news — no explicit confirmed-service demand';
+  const mappedServiceDisplay = mappedService || `Unmapped service (${unmappedServiceReason})`;
 
   const relevance = mappingConfidence === 'HIGH' && mappedService ? 'HIGH' : mappingConfidence !== 'LOW' ? 'MEDIUM' : 'LOW';
 
   return {
     mappedService,
     mappedServiceDisplay,
+    unmappedServiceReason: mappedService ? null : unmappedServiceReason,
     matchedServices,
     mappedSegment,
     mappedRegion,
@@ -1329,6 +1346,68 @@ export function validateAndCleanServicesSection(text, entityLock = {}) {
 /**
  * Validator ensuring summaries never truncate Brain sets (all regions, all segments, all services present).
  */
+/**
+ * Validator stripping any invented Objectives, Goals, or Preferred Channels lines/sections
+ * that are NOT grounded in a confirmed BrainFact or explicit USER message in the thread.
+ */
+export function validateNoInventedObjectivesChannels(text, { confirmedFacts = [], threadMessages = [] } = {}) {
+  const raw = String(text || '');
+  if (!raw) return { text: raw, stripped: [] };
+
+  const objFacts = (confirmedFacts || []).filter((f) => f.category === 'OBJECTIVE' || /\b(?:objective|goal)\b/i.test(`${f.key || ''} ${f.title || ''}`));
+  const chanFacts = (confirmedFacts || []).filter((f) => /\b(?:channel|platform|linkedin|instagram|facebook|twitter|x\.com|youtube)\b/i.test(`${f.key || ''} ${f.title || ''}`));
+  const userText = (threadMessages || [])
+    .filter((m) => m.role === 'USER')
+    .map((m) => String(m.content || ''))
+    .join('\n')
+    .toLowerCase();
+
+  const hasGroundedObjective = objFacts.length > 0 || /\b(?:objective|goal|build\s+brand\s+presence|qualified\s+demand|lead\s+generation)\b/i.test(userText);
+  const hasGroundedChannel = chanFacts.length > 0 || /\b(?:linkedin|instagram|facebook|youtube|preferred\s+channels?|social\s+channels?)\b/i.test(userText);
+
+  const stripped = [];
+  const lines = raw.split('\n');
+  let skippingSection = null;
+  const out = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const isHeader = /^(?:#{1,4}\s+|\*\*[A-Z][^*\n]{2,40}:?\*\*)/.test(trimmed);
+    if (/^(?:#{1,4}\s*|\*\*)?(?:marketing\s+)?(?:objectives?|goals?):?\s*(?:\*\*)?$/i.test(trimmed)) {
+      if (!hasGroundedObjective) {
+        skippingSection = 'OBJECTIVE';
+        stripped.push(trimmed);
+        continue;
+      }
+      skippingSection = null;
+    } else if (/^(?:#{1,4}\s*|\*\*)?(?:preferred\s+)?channels?:?\s*(?:\*\*)?$/i.test(trimmed)) {
+      if (!hasGroundedChannel) {
+        skippingSection = 'CHANNEL';
+        stripped.push(trimmed);
+        continue;
+      }
+      skippingSection = null;
+    } else if (isHeader && skippingSection) {
+      skippingSection = null;
+    }
+
+    if (skippingSection) {
+      stripped.push(trimmed);
+      continue;
+    }
+    if (!hasGroundedObjective && /^(?:[-*•]\s*)?(?:\*\*)?(?:marketing\s+)?(?:objectives?|goals?)\s*:?(?:\*\*)?\s*:?\s+.+/i.test(trimmed) && /\b(?:objectives?|goals?)\s*:/i.test(trimmed)) {
+      stripped.push(trimmed);
+      continue;
+    }
+    if (!hasGroundedChannel && /^(?:[-*•]\s*)?(?:\*\*)?(?:preferred\s+)?channels?\s*:?(?:\*\*)?\s*:?\s+.+/i.test(trimmed) && /\b(?:preferred\s+)?channels?\s*:/i.test(trimmed)) {
+      stripped.push(trimmed);
+      continue;
+    }
+    out.push(line);
+  }
+  return { text: out.join('\n').replace(/\n{3,}/g, '\n\n').trim(), stripped };
+}
+
 export function validateSummaryCompleteness(text, entityLock = {}) {
   const low = String(text || '').toLowerCase();
   const missingRegions = (entityLock.regions || []).filter((r) => !low.includes(String(r).toLowerCase()));
