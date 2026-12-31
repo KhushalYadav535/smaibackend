@@ -1293,16 +1293,22 @@ async function executeHandleAgencyConversationMessage({
       return { userMessage, assistantMessage: assistantMsg, workflow: null };
     }
 
-    if (primaryIntent?.kind === 'GENERAL_QUESTION' && primaryIntent.brainFirstFocus === 'AUDIENCE') {
+    if (primaryIntent?.kind === 'GENERAL_QUESTION' && ['AUDIENCE', 'PROFILE'].includes(primaryIntent.brainFirstFocus)) {
+      const isProfileRead = primaryIntent.brainFirstFocus === 'PROFILE';
       const replyText = [
-        `Here is the confirmed target audience recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:`,
+        isProfileRead
+          ? `Here is the exact recorded profile in **${ctx.brand.name}**'s Brand Brain (read-only — no changes were saved):`
+          : `Here is the confirmed target audience recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:`,
+        entityLock.officialDomain ? `**Official Website:** \`${entityLock.officialDomain}\`` : '',
         entityLock.segments.length
           ? `**Target Segments (${entityLock.segments.length}):**\n${entityLock.segments.map((s, i) => `${i + 1}. **${s}**`).join('\n')}`
           : '**Target Segments:** None confirmed yet.',
         entityLock.regions.length
           ? `**Target Regions (${entityLock.regions.length}):**\n${entityLock.regions.map((r, i) => `${i + 1}. **${r}**`).join('\n')}`
           : '**Target Regions:** None confirmed yet.',
-        entityLock.officialDomain ? `**Official Website:** \`${entityLock.officialDomain}\`` : '',
+        isProfileRead && entityLock.serviceTitles.length
+          ? `**Confirmed Services (${entityLock.serviceTitles.length}):** ${entityLock.serviceTitles.join(', ')}`
+          : '',
         `**Next Step:** Say *"research demand for our services across our target segments and regions"* to check demand across these exact segments and regions.`,
       ].filter(Boolean).join('\n\n');
 
@@ -1317,7 +1323,8 @@ async function executeHandleAgencyConversationMessage({
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
             routerIntent: 'GENERAL_QUESTION',
-            brainFirstFocus: 'AUDIENCE',
+            brainFirstFocus: primaryIntent.brainFirstFocus,
+            readOnly: true,
             links: [{ label: 'Open Brand Brain', path: '/brands' }],
           },
           correlationId,
@@ -2201,7 +2208,8 @@ Remember:
   let taskDefinitions = [];
 
   if (effectiveIntent === 'RESEARCH') {
-    workflowTitle = `Research: ${trimWorkflowLabel(effectiveObjective, 72)}`;
+    const cleanedResearchObj = effectiveObjective.replace(/^(?:research|reserach|resarch|resear)\s+/i, '').trim() || effectiveObjective;
+    workflowTitle = `Research: ${trimWorkflowLabel(cleanedResearchObj, 84)}`;
     taskDefinitions = [
       {
         weight: 100,

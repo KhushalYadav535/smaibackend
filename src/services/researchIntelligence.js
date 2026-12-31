@@ -278,6 +278,17 @@ export function sanitizeExclusionEntry(rawEntry, officialDomain = null) {
   if (/^(?:our|the|this|that|a|an|my|it|they|we|just|only|yet|here|there|now|any\s+other\s+company|other\s+company|sdi)$/i.test(clean)) {
     return null;
   }
+  // Reject imperative/policy negative instructions ("use any lookalike", "alter the domain", "change anything") —
+  // only concrete company names or domain names belong in research_entity_exclusions!
+  if (/^(?:use|cite|include|invent|add|change|save|alter|truncate|modify|guess|assume|fabricate|hallucinate|mix|merge|confuse|reference|show|say|return|output|make|put|treat|pick|select|rely|depend|fall\s+back|touch|mention|list|drop|lose|omit|create|run|start|with|without|no\s+truncat|no\s+alter|exact(?:ly)?|nothing)\b/i.test(clean)) {
+    return null;
+  }
+  if (/^(?:any|some|other|wrong|fake|all|the|unverified|unrelated|external|third[- ]party)?\s*lookalikes?(?:\s+(?:compan(?:y|ies)|domains?|sites?|brands?|entit(?:y|ies)|sources?))?$/i.test(clean)) {
+    return null;
+  }
+  if (/^(?:any|some|other|wrong|fake|unverified|unrelated|external|third[- ]party)\s+(?:compan(?:y|ies)|domains?|sites?|brands?|entit(?:y|ies)|sources?)$/i.test(clean)) {
+    return null;
+  }
   if (/https?:\/\//i.test(clean)) return null;
   if (officialDomain) {
     const offLow = String(officialDomain).toLowerCase().replace(/^www\./, '');
@@ -409,8 +420,9 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
   }
 
   // 3. CORRECTION: explicit fix/override of wrong company, wrong domain, typo, or previously missed profile info
+  // Note: avoid trailing \b after ":" because ":" followed by space never satisfies \b!
   const hasCorrectionCue =
-    /\b(?:wrong\s+(?:company|domain|site|website|brand|source|entity)|not\s+(?:sdi\.ai|that\s+company|sentient\s+digital,?\s+inc)|correction[:\s]|that\s+(?:domain|site|website|url)\s+is\s+(?:wrong|incorrect)|incorrect\s+(?:domain|site|website|url)|misspelled|typo|i\s+(?:already|previously)\s+(?:told|shared|gave)\s+you|our\s+actual\s+(?:website|domain|site)|fix\s+(?:the\s+|that\s+)?(?:domain|website|url|name)|stop\s+citing|we\s+are\s+not\s+|actually,?\s+(?:our|the|it'?s)|no,?\s+(?:our|the)\s+(?:website|domain|site|correct|company))\b/i.test(
+    /\b(?:wrong\s+(?:company|domain|site|website|brand|source|entity)|not\s+(?:sdi\.ai|that\s+company|sentient\s+digital,?\s+inc)|that\s+(?:domain|site|website|url)\s+is\s+(?:wrong|incorrect)|incorrect\s+(?:domain|site|website|url)|misspelled|typo|i\s+(?:already|previously)\s+(?:told|shared|gave)\s+you|our\s+actual\s+(?:website|domain|site)|fix\s+(?:the\s+|that\s+)?(?:domain|website|url|name)|stop\s+citing|we\s+are\s+not\s+|actually,?\s+(?:our|the|it'?s)|no,?\s+(?:our|the)\s+(?:website|domain|site|correct|company))\b|\bcorrection\s*[:\s]/i.test(
       raw
     );
   if (hasCorrectionCue && !/\b(?:create|draft|write|generate|build)\s+(?:a\s+|an\s+|new\s+)?(?:post|campaign|strategy|calendar)\b/i.test(raw)) {
@@ -432,10 +444,17 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     return { kind: 'RESEARCH_REQUEST' };
   }
 
-  // 5. Question form about own brand audience/target/segments/regions/services/profile -> GENERAL_QUESTION (NEVER PROFILE_UPDATE!)
+  // 5. Read-only repeat/echo/show/question form about own brand profile/audience/segments/regions/domain -> GENERAL_QUESTION (NEVER PROFILE_UPDATE, zero Brain writes!)
+  const isReadOnlyEchoRequest =
+    /\b(?:repeat(?:\s+back)?|read\s+back|echo(?:\s+back)?|restate|recite)\b/i.test(raw) ||
+    /\b(?:change\s+(?:or\s+add\s+)?nothing|add\s+nothing|save\s+nothing|modify\s+nothing|read[- ]only|do\s+not\s+(?:save|update|change|add|modify|write))\b/i.test(raw) ||
+    /\b(?:please\s+)?confirm\s+(?:exactly\s+)?(?:our|what\s+(?:you\s+have|is\s+recorded))\b/i.test(raw);
   const isQuestionForm =
     /\?/.test(raw) ||
-    /^(?:who|what|which|where|when|how|list|show|tell\s+me)\b/i.test(raw);
+    /^(?:who|what|which|where|when|how|list|show|tell\s+me|repeat|read\s+back|echo|restate|please\s+(?:repeat|read\s+back|echo|list|show|tell\s+me|confirm))\b/i.test(raw);
+  if (isReadOnlyEchoRequest && !hasOperationalDeliverableVerb) {
+    return { kind: 'GENERAL_QUESTION', brainFirstFocus: 'PROFILE' };
+  }
   const asksAboutOwnAudience =
     isQuestionForm &&
     /\b(?:target\s+(?:audience|customers?|segments?|markets?|regions?)|ideal\s+customers?|who\s+(?:is|are)\s+.*target|which\s+(?:segments?|regions?|markets?|customers?))\b/i.test(
@@ -445,7 +464,17 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     return { kind: 'GENERAL_QUESTION', brainFirstFocus: 'AUDIENCE' };
   }
 
-  // 6. PROFILE_UPDATE: user STATEMENTS sharing target segments, regions, website, services, objectives, tone, or repeating target+site
+  // Negative policy instruction without new profile assertion (e.g. "do not use any lookalike domain") -> never PROFILE_UPDATE!
+  const isPureNegativePolicy =
+    /\b(?:do\s+not|don't|never|avoid)\s+(?:use|cite|include|invent|assume|mix|merge|reference)\b/i.test(raw) &&
+    extractDomainsFromText(raw).length === 0 &&
+    extractSegmentsFromText(raw).length === 0 &&
+    extractRegionsFromText(raw).length === 0;
+  if (isPureNegativePolicy && !hasOperationalDeliverableVerb) {
+    return { kind: 'CORRECTION' };
+  }
+
+  // 6. PROFILE_UPDATE: user STATEMENTS asserting new/changed target segments, regions, website, services, objectives, or tone
   const hasProfileLabels =
     /\b(?:target(?:ing|ed)?\s*(?:audience|customers?|segments?|market|clients?|regions?)?|regions?\s*[:=-]|markets?\s*[:=-]|geograph(?:y|ies)\s*[:=-]|we\s+(?:sell|offer|serve|target|build|provide|operate\s+in|work\s+with|focus\s+on)|our\s+(?:main\s+|core\s+|flagship\s+)?(?:products?|services?|solutions?|customers?|target|segments?|regions?|website|domain|goal|objective|brand\s+voice|tone)|update\s+(?:our\s+)?(?:brand\s+)?(?:profile|brain)|remember\s+(?:for|that)|official\s+(?:website|domain))\b/i.test(
       raw
@@ -460,6 +489,7 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
     (hasProfileLabels || looksLikeBareProfileStatement) &&
     !hasOperationalDeliverableVerb &&
     !isQuestionForm &&
+    !isReadOnlyEchoRequest &&
     !/\b(?:what\s+are|list\s+our|tell\s+me|show\s+me|explain|describe)\b/i.test(lower)
   ) {
     return { kind: 'PROFILE_UPDATE' };
@@ -821,18 +851,83 @@ const SERVICE_SYNONYM_GROUPS = [
   },
 ];
 
+/**
+ * Snaps a text excerpt cleanly to word boundaries (never clips leading letters or ends mid-word).
+ */
+export function snapSnippetToWordBoundaries(text, maxLen = 320) {
+  const clean = String(text || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[#\-*•|:\s]+/, '')
+    .trim();
+  if (!clean) return '';
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  // Look for the last whitespace so we never cut mid-word
+  const lastSpace = slice.lastIndexOf(' ');
+  const bounded = lastSpace >= Math.floor(maxLen * 0.4) ? slice.slice(0, lastSpace) : slice;
+  return bounded.replace(/[,;:\-–—\s]+$/, '').trim();
+}
+
+/**
+ * Normalizes a stored source title without hard-truncating mid-word or leaving trailing ellipsis.
+ */
+export function sanitizeStoredTitle(title, fallback = 'Source') {
+  const clean = String(title || fallback || 'Source')
+    .replace(/\s+/g, ' ')
+    .replace(/(?:\.\.\.|…)+$/g, '')
+    .trim();
+  return clean || String(fallback || 'Source').trim();
+}
+
+/**
+ * Validates that no stored research finding title ends with an ellipsis ("…" or "...").
+ */
+export function validateNoTruncatedTitles(findings = []) {
+  const truncated = [];
+  for (const f of findings || []) {
+    const t = String(f?.sourceTitle ?? f?.source_title ?? '').trim();
+    if (/(?:…|\.{3})$/.test(t)) {
+      truncated.push(t);
+    }
+  }
+  return { ok: truncated.length === 0, truncated };
+}
+
 function extractEvidenceSnippet(text, matchRe = null) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  const clean = String(text || '')
+    .replace(/\s+/g, ' ')
+    .replace(/^[#\-*•|:\s]+/, '')
+    .trim();
   if (!clean) return '';
   if (matchRe) {
     const m = clean.match(matchRe);
     if (m && typeof m.index === 'number') {
-      const start = Math.max(0, m.index - 45);
-      const end = Math.min(clean.length, m.index + m[0].length + 75);
-      return clean.slice(start, end).trim();
+      let start = Math.max(0, m.index - 45);
+      // Never start mid-word (clipping leading letters): move backward to word start, or forward to next space
+      if (start > 0 && !/\s/.test(clean[start - 1])) {
+        const prevSpace = clean.lastIndexOf(' ', start);
+        if (prevSpace >= 0 && start - prevSpace <= 24) {
+          start = prevSpace + 1;
+        } else {
+          const nextSpace = clean.indexOf(' ', start);
+          start = nextSpace >= 0 && nextSpace < m.index ? nextSpace + 1 : m.index;
+        }
+      }
+      let end = Math.min(clean.length, m.index + m[0].length + 75);
+      if (end < clean.length && !/\s/.test(clean[end])) {
+        const prevEndSpace = clean.lastIndexOf(' ', end);
+        const matchEnd = m.index + m[0].length;
+        if (prevEndSpace >= matchEnd) {
+          end = prevEndSpace;
+        } else {
+          const nextEndSpace = clean.indexOf(' ', end);
+          end = nextEndSpace >= 0 ? nextEndSpace : clean.length;
+        }
+      }
+      return clean.slice(start, end).replace(/^[#\-*•|:\s,;.]+/, '').replace(/[,;:\-–—\s]+$/, '').trim();
     }
   }
-  return clean.slice(0, 140);
+  return snapSnippetToWordBoundaries(clean, 140);
 }
 
 function scoreServiceMatchesDetailed(source = {}, serviceTitles = []) {
@@ -1614,7 +1709,7 @@ export function formatResearchOutputContract({
         const regDisplay = map.primaryRegion || map.mappedRegion;
         const segDisplay = map.primarySegment || map.mappedSegment;
         const svcDisplay = map.mappedServiceDisplay || map.mappedService || 'Unmapped service';
-        const quoteNote = map.evidenceQuote ? ` | Evidence: "${map.evidenceQuote.slice(0, 100)}"` : '';
+        const quoteNote = map.evidenceQuote ? ` | Evidence: "${snapSnippetToWordBoundaries(map.evidenceQuote, 140)}"` : '';
         const extraNote = map.secondaryRegions.length ? ` (also mentions: ${map.secondaryRegions.join(', ')})` : '';
         return `  ${serial}. **${f.claim}** — ${citation} | Source Conf: ${f.confidence || (f.isVerified ? 'MEDIUM' : 'LOW')} | Mapping Conf: ${map.mappingConfidence} | ${svcDisplay} × ${segDisplay} × ${regDisplay}${extraNote}${quoteNote}`;
       });
@@ -1631,7 +1726,7 @@ export function formatResearchOutputContract({
         const regDisplay = map.primaryRegion || map.mappedRegion;
         const segDisplay = map.primarySegment || map.mappedSegment;
         const svcDisplay = map.mappedServiceDisplay || map.mappedService || 'Unmapped service';
-        const quoteNote = map.evidenceQuote ? ` | **Evidence:** "${map.evidenceQuote.slice(0, 120)}"` : '';
+        const quoteNote = map.evidenceQuote ? ` | **Evidence:** "${snapSnippetToWordBoundaries(map.evidenceQuote, 160)}"` : '';
         const extraNote = map.secondaryRegions.length ? ` (also mentions: ${map.secondaryRegions.join(', ')})` : '';
         return `${idx + 1}. **${f.claim}**\n   - ${f.summary}\n   - **Source:** ${citation} | **Confidence:** ${conf} | **Mapping Conf:** ${map.mappingConfidence} | **Relevance:** ${map.relevance}\n   - **Mapping:** ${svcDisplay} × ${segDisplay} × ${regDisplay}${extraNote}${quoteNote}`;
       })

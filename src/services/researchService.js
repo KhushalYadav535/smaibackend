@@ -13,6 +13,9 @@ import {
   extractBrandEntityLock,
   mapFindingToServiceSegmentRegion,
   normalizeCanonicalUrl,
+  sanitizeStoredTitle,
+  snapSnippetToWordBoundaries,
+  validateNoTruncatedTitles,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
 
@@ -813,16 +816,27 @@ export async function executePermittedResearch({
     }).slice(0, 15);
 
     await runCellBatch(prioritizedCells, (cell, idx) => {
-      const rotatedSvc = svcList.length ? svcList[idx % svcList.length] : svcHint;
-      return `${rotatedSvc} ${entityLock.industry || 'AI automation'} market demand ${cell.segment} ${cell.region} ${searchDateIso.slice(0, 4)}`.replace(/\s+/g, ' ').trim();
+      const shortSvc = svcList.length ? svcList[idx % svcList.length].split('&')[0].trim() : 'AI automation';
+      return `${shortSvc} ${cell.segment} ${cell.region} AI adoption report ${searchDateIso.slice(0, 4)}`.replace(/\s+/g, ' ').trim();
     });
 
-    // Second alternate-query pass for stubborn empty cells (up to 6 cells, parallel batches of 4)
+    // Second alternate-query pass for ALL remaining empty cells (parallel batches of 4, up to 12 cells)
     const afterPass1Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
     const afterPass1Coverage = buildCoverageMatrix({ entityLock, findings: afterPass1Filtered, question, canonicalMappings });
-    const stubbornCells = afterPass1Coverage.missingCells.slice(0, 6);
+    const stubbornCells = afterPass1Coverage.missingCells.slice(0, 12);
     if (stubbornCells.length > 0) {
       await runCellBatch(stubbornCells, (cell) => buildAltCellQuery(cell, svcHint));
+    }
+
+    // Third high-recall benchmark/survey pass for any cell still empty after pass 2 (up to 6 cells)
+    const afterPass2Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
+    const afterPass2Coverage = buildCoverageMatrix({ entityLock, findings: afterPass2Filtered, question, canonicalMappings });
+    const stillEmptyCells = afterPass2Coverage.missingCells.slice(0, 6);
+    if (stillEmptyCells.length > 0) {
+      await runCellBatch(stillEmptyCells, (cell) => {
+        const segTerm = /startup/i.test(cell.segment) ? 'startups' : /enterprise/i.test(cell.segment) ? 'enterprises' : 'SMEs small business';
+        return `${cell.region} ${segTerm} AI survey statistics ${searchDateIso.slice(0, 4)}`;
+      });
     }
   }
 
@@ -880,9 +894,9 @@ export async function executePermittedResearch({
       prioritizedSources.push(s);
     }
   }
-  const sourcesForPrompt = prioritizedSources.slice(0, 24).map((s) => ({
+  const sourcesForPrompt = prioritizedSources.slice(0, 30).map((s) => ({
     ...s,
-    excerpt: String(s.excerpt || '').slice(0, prioritizedSources.length > 12 ? 580 : 1200),
+    excerpt: snapSnippetToWordBoundaries(s.excerpt || '', prioritizedSources.length > 12 ? 580 : 1200),
   }));
 
   const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';
@@ -950,35 +964,39 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     temperature: 0.2,
     maxTokens: sourcesForPrompt.length > 8 ? 4200 : 2400,
     offlineFallback: () => ({
-      findings: [
-        {
-          claim: `Initial ${category.toLowerCase().replace('_', ' ')} framing for: ${question}`,
-          summary:
-            usableSources.length > 0
-              ? `Observed source material from ${usableSources.map((s) => s.hostname).join(', ')}: ${usableSources[0].excerpt.slice(0, 240)}`
-              : confirmedBrandFacts.length > 0
-              ? `No live third-party market-demand sources matched entity lock; directional framing grounded in confirmed Brand Brain facts (${confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; ').slice(0, 240)}).`
-              : `No live external URLs were provided; synthesized directional insights from confirmed brand context only.`,
-          source_url:
-            usableSources[0]?.url ||
-            (confirmedBrandFacts.length > 0 ? 'internal://brand-brain' : 'internal://brain-and-domain-synthesis'),
-          source_title:
-            usableSources[0]?.title ||
-            (confirmedBrandFacts.length > 0 ? 'Confirmed Brand Brain Facts' : 'Confirmed Brand Brain Context'),
-          publisher:
-            usableSources[0]?.hostname ||
-            (confirmedBrandFacts.length > 0
-              ? 'Verified Internal Brand Brain (No external web source)'
-              : 'Agency Domain Synthesis (No live web fetch)'),
-          confidence: usableSources.length > 0 ? 'MEDIUM' : 'LOW',
-          limitations:
-            usableSources.length > 0
-              ? ['Excerpt reflects point-in-time page snapshot only.']
-              : confirmedBrandFactCount > 0
-              ? [`Live external web search returned no verified third-party sources matching entity lock; directional context used ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`]
-              : ['Live external web search returned no verified sources and 0 confirmed Brand Brain facts exist for this brand.'],
-        },
-      ],
+      findings:
+        prioritizedSources.length > 0
+          ? prioritizedSources.slice(0, 30).map((src) => ({
+              claim: sanitizeStoredTitle(src.title, src.hostname),
+              summary:
+                snapSnippetToWordBoundaries(src.excerpt || '', 320) ||
+                `Verified external source retrieved from ${src.hostname}.`,
+              source_url: src.url,
+              source_title: sanitizeStoredTitle(src.title, src.hostname),
+              publisher: src.hostname || src.url,
+              confidence: 'MEDIUM',
+              limitations: ['Excerpt captured directly from verified web search result (word-boundary normalized).'],
+            }))
+          : [
+              {
+                claim: `Directional ${category.toLowerCase().replace('_', ' ')} summary from Brand Brain`,
+                summary:
+                  confirmedBrandFacts.length > 0
+                    ? `No live third-party market-demand sources matched entity lock; grounded in confirmed Brand Brain facts (${snapSnippetToWordBoundaries(confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; '), 260)}).`
+                    : `No live external URLs were provided; synthesized directional insights from confirmed brand context only.`,
+                source_url: confirmedBrandFacts.length > 0 ? 'internal://brand-brain' : 'internal://brain-and-domain-synthesis',
+                source_title: confirmedBrandFacts.length > 0 ? 'Confirmed Brand Brain Facts' : 'Confirmed Brand Brain Context',
+                publisher:
+                  confirmedBrandFacts.length > 0
+                    ? 'Verified Internal Brand Brain (No external web source)'
+                    : 'Agency Domain Synthesis (No live web fetch)',
+                confidence: 'LOW',
+                limitations:
+                  confirmedBrandFactCount > 0
+                    ? [`Live external web search returned no verified third-party sources matching entity lock; directional context used ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`]
+                    : ['Live external web search returned no verified sources and 0 confirmed Brand Brain facts exist for this brand.'],
+              },
+            ],
       gaps:
         usableSources.length === 0
           ? confirmedBrandFactCount > 0
@@ -1066,15 +1084,19 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       : !isRelevant
       ? ['Low topical overlap with the exact query terms; verify relevance before citing.']
       : [];
+    const cleanTitle = sanitizeStoredTitle(f.source_title, matchedSrc?.title || f.publisher || 'Source');
+    const cleanSummary = snapSnippetToWordBoundaries(f.summary, 420) || f.summary;
+    const titleCheck = validateNoTruncatedTitles([{ sourceTitle: cleanTitle }]);
+    if (!titleCheck.ok) continue;
     const created = await prisma.researchFinding.create({
       data: {
         tenantId,
         researchJobId: job.id,
         brandId,
-        claim: f.claim,
-        summary: f.summary,
+        claim: sanitizeStoredTitle(f.claim, cleanTitle),
+        summary: cleanSummary,
         sourceUrl: f.source_url,
-        sourceTitle: f.source_title,
+        sourceTitle: cleanTitle,
         publisher: f.publisher,
         accessedAt: new Date(),
         confidence: effectiveConfidence,
@@ -1087,7 +1109,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   }
 
   // Coverage safety-net: never lose a retrieved, verified cell-covering source just because LLM output stopped at 8-10 items
-  for (const src of prioritizedSources.slice(0, 24)) {
+  for (const src of prioritizedSources.slice(0, 30)) {
     const normUrl = String(src.url || '').trim().toLowerCase().replace(/\/+$/, '');
     if (!normUrl || emittedUrls.has(normUrl)) continue;
     const probeCov = buildCoverageMatrix({
@@ -1096,15 +1118,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       question,
     });
     if (probeCov.mappedTotal > 0) {
+      const fullTitle = sanitizeStoredTitle(src.title, src.hostname);
       const created = await prisma.researchFinding.create({
         data: {
           tenantId,
           researchJobId: job.id,
           brandId,
-          claim: `${src.title || src.hostname}`,
-          summary: String(src.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 320) || `Verified external source retrieved from ${src.hostname}.`,
+          claim: fullTitle,
+          summary: snapSnippetToWordBoundaries(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
           sourceUrl: src.url,
-          sourceTitle: String(src.title || src.hostname).slice(0, 140),
+          sourceTitle: fullTitle,
           publisher: src.hostname || src.url,
           accessedAt: new Date(),
           confidence: 'MEDIUM',
@@ -1196,15 +1219,16 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           canonicalMappings,
         });
         if (probeCov.mappedTotal > 0) {
+          const fullTitle = sanitizeStoredTitle(src.title, src.hostname);
           const created = await prisma.researchFinding.create({
             data: {
               tenantId,
               researchJobId: job.id,
               brandId,
-              claim: `${src.title || src.hostname}`,
-              summary: String(src.excerpt || '').replace(/\s+/g, ' ').trim().slice(0, 320) || `Verified external source retrieved from ${src.hostname}.`,
+              claim: fullTitle,
+              summary: snapSnippetToWordBoundaries(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
               sourceUrl: src.url,
-              sourceTitle: String(src.title || src.hostname).slice(0, 140),
+              sourceTitle: fullTitle,
               publisher: src.hostname || src.url,
               accessedAt: new Date(),
               confidence: 'MEDIUM',

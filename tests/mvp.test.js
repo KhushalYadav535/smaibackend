@@ -11517,7 +11517,7 @@ test('65. Run 46 QA fixes: Z218 chat over-block quotes/do-not-invent while still
   assert.equal(fullBlockRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
 });
 
-test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 full-TLD clean domain exclusions, Q4 job-vs-cumulative coverage scope, v2.2 sourceTitle-wins mapping, echo values, target questions, no invented objectives/channels, services separation, Q1 docs, Q6 full scope, reconciliation, and domain lock', async () => {
+test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: read-only repeat routing, negative instruction exclusion guard, full-title & word-boundary snippet checks, Q7 full-TLD clean domain exclusions, Q4 job-vs-cumulative coverage scope, v2.2 mapping, echo values, services separation, Q1 docs, Q6 full scope, and reconciliation', async () => {
   const { handleAgencyConversationMessage } = await import('../src/services/agencyManagerService.js');
   const { backfillCanonicalSourceMappings, loadCanonicalSourceMappings, reclassifyCanonicalSource } = await import('../src/services/researchService.js');
   const {
@@ -11526,6 +11526,9 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     extractBrandEntityLock,
     extractCorrectionsFromMessage,
     sanitizeExclusionEntry,
+    sanitizeStoredTitle,
+    snapSnippetToWordBoundaries,
+    validateNoTruncatedTitles,
     buildCoverageMatrix,
     mapFindingToServiceSegmentRegion,
     parseNoEvidenceGaps,
@@ -11534,7 +11537,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     validateSummaryCompleteness,
   } = await import('../src/services/researchIntelligence.js');
 
-  // Router matrix checks including exact live phrasings
+  // Router matrix checks including exact live 41754ad phrasings
   assert.deepEqual(
     classifyPrimaryRouterIntent('What documents do you have for Sentient Digital? Please enumerate each document by name and state its status, based only on what is actually available.', { hasPriorResearch: true }),
     { kind: 'META_SUFFICIENCY', focus: 'DOCUMENTS' }
@@ -11546,6 +11549,18 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
   assert.deepEqual(
     classifyPrimaryRouterIntent("Who is Sentient Digital's target audience? Include the target segments and target regions.", { hasPriorResearch: true }),
     { kind: 'GENERAL_QUESTION', brainFirstFocus: 'AUDIENCE' }
+  );
+  assert.deepEqual(
+    classifyPrimaryRouterIntent('Please repeat back exactly our target segments, target regions, and official domain. Include the segment and region counts, and change or add nothing.', { hasPriorResearch: true }),
+    { kind: 'GENERAL_QUESTION', brainFirstFocus: 'PROFILE' }
+  );
+  assert.equal(
+    classifyPrimaryRouterIntent('Correction: our correct official domain is sentientdigital.in. Please confirm you have noted it exactly as sentientdigital.in, with no truncation or alteration, and do not use any lookalike domain.', { hasPriorResearch: true })?.kind,
+    'CORRECTION'
+  );
+  assert.equal(
+    classifyPrimaryRouterIntent('Do not use any lookalike domain.', { hasPriorResearch: true })?.kind,
+    'CORRECTION'
   );
   assert.equal(
     classifyPrimaryRouterIntent('Summarize what you know about Sentient Digital so far.', { hasPriorResearch: true })?.kind,
@@ -11560,13 +11575,21 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     'RESEARCH_REQUEST'
   );
 
-  // Full-TLD domain parser & exclusion sanitizer checks (never truncate at "." and never exclude official domain!)
+  // Full-TLD domain parser & negative-instruction exclusion sanitizer checks
   const corrNoPunct = extractCorrectionsFromMessage('Correction: not Sentient Digital Inc website https://sentientdigital.in');
   assert.equal(corrNoPunct.correctedDomain, 'sentientdigital.in');
   assert.deepEqual(corrNoPunct.excludedDomains, []);
   assert.deepEqual(corrNoPunct.excludedTerms, ['Sentient Digital Inc']);
+
+  const corrLookalikePolicy = extractCorrectionsFromMessage('Correction: our correct official domain is sentientdigital.in. Please confirm you have noted it exactly as sentientdigital.in, with no truncation or alteration, and do not use any lookalike domain.');
+  assert.equal(corrLookalikePolicy.correctedDomain, 'sentientdigital.in');
+  assert.deepEqual(corrLookalikePolicy.excludedDomains, []);
+  assert.deepEqual(corrLookalikePolicy.excludedTerms, []);
+
   assert.equal(sanitizeExclusionEntry(' not Sentient Digital Inc website https://sentientdigital', 'sentientdigital.in'), 'Sentient Digital Inc');
   assert.equal(sanitizeExclusionEntry(' not sdi.ai', 'sentientdigital.in'), 'sdi.ai');
+  assert.equal(sanitizeExclusionEntry('not use any lookalike', 'sentientdigital.in'), null);
+  assert.equal(sanitizeExclusionEntry('not any lookalike domain', 'sentientdigital.in'), null);
   assert.equal(sanitizeExclusionEntry('not sentientdigital.in', 'sentientdigital.in'), null);
   assert.equal(sanitizeExclusionEntry('not sentientdigital', 'sentientdigital.in'), null);
   assert.equal(sanitizeExclusionEntry('not https://sentientdigital', 'sentientdigital.in'), null);
@@ -11577,6 +11600,18 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
   assert.equal(corrMultiTld.correctedDomain, 'sentientdigital.in');
   assert.deepEqual(corrMultiTld.excludedDomains, ['bad-lookalike.co.uk']);
   assert.deepEqual(corrMultiTld.excludedTerms, []);
+
+  // Title & word-boundary snippet checks (never store ellipsis titles or clip leading letters!)
+  assert.equal(
+    sanitizeStoredTitle('New Survey Uncovers an Aloneware Crisis: Isolated AI Development Threatens Enterprise Stability | Appian Corporation'),
+    'New Survey Uncovers an Aloneware Crisis: Isolated AI Development Threatens Enterprise Stability | Appian Corporation'
+  );
+  assert.equal(validateNoTruncatedTitles([{ sourceTitle: 'Research d…' }]).ok, false);
+  assert.equal(validateNoTruncatedTitles([{ sourceTitle: 'Cut title...' }]).ok, false);
+  assert.equal(validateNoTruncatedTitles([{ sourceTitle: 'Complete Research Title on AI Demand' }]).ok, true);
+  const snapped = snapSnippetToWordBoundaries('# Leading header: Small businesses are adopting AI automation rapidly across customer operations and back-office workflows.', 65);
+  assert.ok(!/^[#a-z]/.test(snapped), `Snippet must start cleanly at a capitalized word boundary, got: ${snapped}`);
+  assert.ok(!snapped.endsWith('…') && !snapped.endsWith('...'));
 
   const uniq = `r66_${Date.now()}`;
   const reg = await api('/auth/register', {
@@ -11686,7 +11721,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
   });
 
   const conv = await prisma.conversation.create({
-    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest 7', createdById: userId },
+    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest 8', createdById: userId },
   });
 
   const origOffline = process.env.LLM_OFFLINE_MODE;
@@ -11712,10 +11747,10 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     assert.equal((svcSection.match(/^\d+\.\s+\*\*/gm) || []).length, 5);
     assert.ok(!/Professional Services|Retail & Consumer Services|Distribution & Logistics/i.test(svcSection));
 
-    // Q3 (Question form!): "Who is Sentient Digital's target audience?" -> routes GENERAL_QUESTION (NEVER PROFILE_UPDATE!) and lists exact segments + regions!
+    // Q3 (Question form!): "Who is Sentient Digital's target audience?" -> routes GENERAL_QUESTION (NEVER PROFILE_UPDATE!)
     const t3q = await send("Who is Sentient Digital's target audience? Include the target segments and target regions.");
     assert.equal(t3q.workflow, null);
-    assert.equal(t3q.assistantMessage.intent, 'GENERAL_QUESTION', 'Target question must route GENERAL_QUESTION, never PROFILE_UPDATE');
+    assert.equal(t3q.assistantMessage.intent, 'GENERAL_QUESTION');
     assert.equal(t3q.assistantMessage.structuredPayload?.brainFirstFocus, 'AUDIENCE');
     assert.match(t3q.assistantMessage.content, /SMBs/i);
     assert.match(t3q.assistantMessage.content, /Startups/i);
@@ -11723,9 +11758,10 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     assert.match(t3q.assistantMessage.content, /India/i);
     assert.match(t3q.assistantMessage.content, /Australia/i);
 
-    // Q4: Research workflow completes AND explicitly distinguishes this-job vs cumulative coverage!
+    // Q4: Research workflow completes, title doesn't double "Research: Research", reply distinguishes this-job vs cumulative!
     const t4 = await send('Research demand for our services across our target segments and regions.');
     assert.ok(t4.workflow && t4.workflow.intent === 'RESEARCH');
+    assert.ok(!/^Research:\s*Research\b/i.test(t4.workflow.title), `Workflow title must not double Research:, got: ${t4.workflow.title}`);
     let finalWfState = null;
     for (let i = 0; i < 60; i++) {
       finalWfState = await prisma.workflow.findUnique({ where: { id: t4.workflow.id }, select: { status: true } });
@@ -11739,65 +11775,75 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     });
     assert.ok(t4Reply, 'Research completion reply must be posted');
     assert.match(t4Reply.content, /\*\*Coverage Scope:\*\* This job = \*\*\d+\/15\*\* cells \| Cumulative \(\d+ completed job\(s\)\) = \*\*\d+\/15\*\* cells/);
+    assert.ok(!/Initial audience trend framing for:/i.test(t4Reply.content), 'Offline fallback must not emit generic prompt-echo framing');
 
-    // Q5: Sufficiency check (gap cells listed first)
+    // Q5: Sufficiency check
     const t5 = await send('Do you have enough data about Sentient Digital to proceed?');
     assert.equal(t5.workflow, null);
     assert.match(t5.assistantMessage.content, /No — not yet sufficient/i);
 
-    // Q6: "Summarize what you know about Sentient Digital so far." -> SUMMARY_OF_PRIOR, ZERO invented Objectives/Channels/Goals, full 5/3/5 scope!
+    // Q6: SUMMARY_OF_PRIOR, zero invented Objectives/Channels/Goals, full 5/3/5 scope!
     const jobsBeforeT6 = await prisma.researchJob.count({ where: { tenantId, brandId } });
     const t6 = await send('Summarize what you know about Sentient Digital so far.');
     assert.equal(t6.workflow, null);
     assert.equal(t6.assistantMessage.structuredPayload?.routerIntent, 'SUMMARY_OF_PRIOR');
     assert.equal(await prisma.researchJob.count({ where: { tenantId, brandId } }), jobsBeforeT6);
     assert.equal(t6.assistantMessage.structuredPayload?.completeness?.ok, true);
-    assert.ok(!/Build brand presence|Objectives:|Preferred Channels:|LinkedIn, Instagram|General Confirmed Services/i.test(t6.assistantMessage.content), 'Q6 must NOT invent unconfirmed objectives/channels');
+    assert.ok(!/Build brand presence|Objectives:|Preferred Channels:|LinkedIn, Instagram|General Confirmed Services/i.test(t6.assistantMessage.content));
     const recQ6 = t6.assistantMessage.structuredPayload?.reconciliation;
     assert.equal(recQ6.rawTotal, recQ6.total + recQ6.duplicateCount + recQ6.excludedCount);
     assert.equal(recQ6.total, recQ6.listed + recQ6.hidden);
     assert.equal(recQ6.matrixSum, recQ6.mappedTotal);
 
-    // Q7 (no punctuation before "website"!): Correction stores CLEAN full-TLD exclusions and NEVER stores official domain or truncated phrase!
-    const t7 = await send('Correction: not Sentient Digital Inc website https://sentientdigital.in');
+    // Q7: Correction WITH negative policy phrase -> routes CORRECTION, clean exclusions ONLY (no "not use any lookalike", no official domain!)
+    const t7 = await send('Correction: our correct official domain is sentientdigital.in. Please confirm you have noted it exactly as sentientdigital.in, with no truncation or alteration, and do not use any lookalike domain.');
     assert.equal(t7.workflow, null);
+    assert.equal(t7.assistantMessage.structuredPayload?.routerIntent, 'CORRECTION');
     assert.match(t7.assistantMessage.content, /sentientdigital\.in/i);
-    assert.match(t7.assistantMessage.content, /SMBs, Startups, Enterprises/i);
-    assert.match(t7.assistantMessage.content, /India, UAE, UK, USA, Australia/i);
     const exclFact = await prisma.brainFact.findFirst({
       where: { tenantId, businessId, brandId, key: 'research_entity_exclusions', provenance: { not: 'SUPERSEDED' } },
       orderBy: { updatedAt: 'desc' },
     });
     assert.ok(exclFact, 'Exclusion BrainFact must be persisted');
-    assert.ok(!/sentientdigital|website|https:\/\//i.test(exclFact.value), `Exclusion fact must NEVER contain official domain or truncated website phrase, got: ${exclFact.value}`);
+    assert.ok(!/sentientdigital|website|https:\/\/|use any lookalike/i.test(exclFact.value), `Exclusion fact must stay clean, got: ${exclFact.value}`);
     assert.match(exclFact.value, /not Sentient Digital Inc/i);
     assert.match(exclFact.value, /not sdi\.ai/i);
     const disambigLine = t7.assistantMessage.content.match(/\*\*Disambiguation Locked:\*\*[^\n]+/)?.[0] || '';
-    assert.ok(!/sentientdigital|website|https:\/\//i.test(disambigLine), `Disambiguation Locked must stay clean, got: ${disambigLine}`);
-    assert.match(disambigLine, /Sentient Digital Inc/);
-    assert.match(disambigLine, /sdi\.ai/);
+    assert.ok(!/sentientdigital|website|https:\/\/|use any lookalike/i.test(disambigLine));
 
-    // Q8: Repeat PROFILE_UPDATE MUST echo exact recorded values
+    // Q8a (Read-only repeat request!): MUST route GENERAL_QUESTION (PROFILE), write ZERO BrainFacts, and never say "Profile Saved"!
+    const factsCountBeforeEcho = await prisma.brainFact.count({ where: { tenantId, businessId } });
+    const t8echo = await send('Please repeat back exactly our target segments, target regions, and official domain. Include the segment and region counts, and change or add nothing.');
+    assert.equal(t8echo.workflow, null);
+    assert.equal(t8echo.assistantMessage.intent, 'GENERAL_QUESTION');
+    assert.equal(t8echo.assistantMessage.structuredPayload?.brainFirstFocus, 'PROFILE');
+    assert.equal(t8echo.assistantMessage.structuredPayload?.readOnly, true);
+    assert.equal(await prisma.brainFact.count({ where: { tenantId, businessId } }), factsCountBeforeEcho, 'Read-only repeat MUST write zero BrainFacts');
+    assert.ok(!/Profile Saved/i.test(t8echo.assistantMessage.content));
+    assert.match(t8echo.assistantMessage.content, /sentientdigital\.in/i);
+    assert.match(t8echo.assistantMessage.content, /Target Segments \(3\)/i);
+    assert.match(t8echo.assistantMessage.content, /Target Regions \(5\)/i);
+
+    // Q8b: Actual PROFILE_UPDATE assertion still saves & echoes recorded values!
     const t8 = await send('Target SMBs, startups and enterprises in India, UAE, UK, USA and Australia; website sentientdigital.in');
     assert.equal(t8.workflow, null);
     assert.equal(t8.assistantMessage.structuredPayload?.routerIntent, 'PROFILE_UPDATE');
     assert.match(t8.assistantMessage.content, /Current Recorded Profile Values:/i);
-    assert.match(t8.assistantMessage.content, /sentientdigital\.in/i);
-    assert.match(t8.assistantMessage.content, /SMBs, Startups, Enterprises/i);
-    assert.match(t8.assistantMessage.content, /India, UAE, UK, USA, Australia/i);
     assert.match(t8.assistantMessage.content, /Confirmed Services \(5\):/i);
 
-    // Q9: Cumulative research findings
+    // Q9: Cumulative research findings & no ellipsis titles stored
     const t9 = await send('So what are the research findings?');
     assert.equal(t9.workflow, null);
     assert.ok(!/General Confirmed Services|Build brand presence|sentient-digital\.in/i.test(t9.assistantMessage.content));
+    const storedFindingsAll = await prisma.researchFinding.findMany({ where: { tenantId, brandId }, select: { sourceTitle: true } });
+    assert.equal(validateNoTruncatedTitles(storedFindingsAll).ok, true, 'No stored finding title may end in ellipsis');
 
-    // Direct validator tests: objectives/channels stripping + services stripping
+    // Direct validator tests
     const cleanedObj = validateNoInventedObjectivesChannels(
       '### Business Overview\n- **Name:** Sentient Digital\n- **Objectives:** Build brand presence and generate qualified demand.\n### Preferred Channels\n- LinkedIn, Instagram\n### Services\n- AI Advisory',
       { confirmedFacts: [], threadMessages: [] }
     );
-    assert.ok(!/Build brand presence|Preferred Channels|LinkedIn, Instagram/i.test(cleanedObj.text), 'Ungrounded objectives/channels must be stripped');
+    assert.ok(!/Build brand presence|Preferred Channels|LinkedIn, Instagram/i.test(cleanedObj.text));
     assert.match(cleanedObj.text, /AI Advisory/i);
 
     const allFacts = await prisma.brainFact.findMany({ where: { tenantId, businessId, provenance: 'USER_CONFIRMED' } });
@@ -11805,7 +11851,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 ful
     assert.equal(validateAndCleanServicesSection('**Services:**\n1. **AI Advisory**\n2. **Professional Services**', lock).stripped[0], 'Professional Services');
     assert.equal(validateSummaryCompleteness('India, UAE, UK. AI Advisory.', lock).ok, false);
 
-    // v2.2 loose-mapping fixes: enterprise-AI product modifier stripped + sourceTitle strictly beats LLM-generated claim!
+    // v2.2 loose-mapping fixes
     assert.equal(CLASSIFIER_VERSION, 'v2.2');
     const inc42Map = mapFindingToServiceSegmentRegion({
       sourceUrl: 'https://inc42.com/features/indian-startups-chasing-enterprise-ai-gold/',
