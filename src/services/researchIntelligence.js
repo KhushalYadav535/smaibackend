@@ -310,14 +310,20 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
   const lower = raw.toLowerCase();
   if (!raw) return null;
 
-  // 1. META_SUFFICIENCY: questions about whether Brain/docs/profile/research/readiness are loaded or enough
+  // 1. META_SUFFICIENCY / DOCUMENTS: questions about documents/uploads OR whether Brain/profile/research/readiness are loaded/enough
+  const asksDocumentsList =
+    /\b(?:what\s+(?:docs?|documents?|uploads?|files?)\s+do\s+you\s+have|which\s+(?:docs?|documents?|uploads?|files?)|list\s+(?:each|all|every|the|our|my)?\s*(?:docs?|documents?|uploads?|files?)|(?:docs?|documents?|uploads?|files?)\s+(?:you\s+can\s+access|available|uploaded|in\s+(?:our\s+)?brain)|show\s+(?:me\s+)?(?:all\s+|our\s+|the\s+)?(?:docs?|documents?|uploads?|files?))\b/i.test(
+      raw
+    );
+  if (asksDocumentsList) return { kind: 'META_SUFFICIENCY', focus: 'DOCUMENTS' };
+
   const asksMetaSufficiency =
     /\b(?:have\s+you\s+(?:checked|read|reviewed|seen|loaded|looked\s+at)\s+(?:the\s+|our\s+|my\s+|all\s+)?(?:docs?|documents?|uploads?|files?|brain|brand\s+brain|profile)|did\s+you\s+(?:check|read|review|see|load)\s+(?:the\s+|our\s+|my\s+|all\s+)?(?:docs?|documents?|uploads?|files?|brain|profile)|do\s+you\s+have\s+(?:enough|all|the\s+updated|updated|our\s+updated)\s+(?:data|info|information|context|profile|facts?|details?|research)|are\s+you\s+satisfied|satisfied\s+with\s+(?:the\s+|our\s+)?(?:research|data|findings?|results?)|enough\s+(?:data|info|information|context|details?|research)\b|is\s+(?:that|this|our\s+brain|the\s+research)\s+enough|what(?:'s|\s+is)\s+(?:missing|in\s+(?:our|my)\s+(?:brand\s+)?brain)|are\s+we\s+ready\s+for\s+(?:strategy|campaign|content|research)|check\s+(?:our\s+)?(?:readiness|brain\s+status|documents?))\b/i.test(
       raw
     );
   if (asksMetaSufficiency) return { kind: 'META_SUFFICIENCY' };
 
-  // 2. SUMMARY_OF_PRIOR: synthesize stored findings ALWAYS unless user explicitly requests NEW/FRESH/AGAIN/GAP research
+  // 2. SUMMARY_OF_PRIOR: synthesize stored findings & conversation ALWAYS unless user explicitly requests NEW/FRESH/AGAIN/GAP research
   const explicitlyRequestsFreshResearch =
     /\b(?:(?:new|fresh|another|rerun|re-run|additional|more|targeted(?:\s+gap)?|gap)\s+(?:web\s+|live\s+|market\s+|cell\s+)?(?:research|reserach|resarch|resear)|run\s+(?:a\s+)?(?:new|fresh|targeted)\s+(?:research|search)|(?:research|search)\s+(?:this\s+|it\s+)?again|do\s+research\s+again)\b/i.test(
       raw
@@ -326,10 +332,10 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
   const asksSummaryOfPrior =
     !explicitlyRequestsFreshResearch &&
     (new RegExp(
-      `\\b(?:summari[sz]e|summrize|summery|summary\\s+of|recap|synthesi[sz]e|give\\s+(?:me\\s+)?(?:a\\s+)?(?:summary|recap|overview)\\s+of|share|show\\s+(?:me\\s+)?|list)\\s+${det}(?:research|findings?|outcomes?|results?|takeaways?|insights?|sources?|reports?)\\b`,
+      `\\b(?:summari[sz]e|summrize|summery|summary\\s+of|recap|synthesi[sz]e|give\\s+(?:me\\s+)?(?:a\\s+)?(?:summary|recap|overview)\\s+of|share|show\\s+(?:me\\s+)?|list)\\s+${det}(?:research|findings?|outcomes?|results?|takeaways?|insights?|sources?|reports?|what\\s+we(?:'ve|\\s+have)\\s+discussed|our\\s+discussion|this\\s+conversation|the\\s+conversation|this\\s+thread)\\b`,
       'i'
     ).test(raw) ||
-      /\b(?:what(?:'s|\s+are|\s+were)\s+(?:all\s+|the\s+|our\s+|your\s+|those\s+)*(?:research\s+)?(?:findings?|outcomes?|results?|takeaways?|conclusions?)|so\s+what\s+are\s+(?:all\s+|the\s+|our\s+)*(?:research\s+)?(?:findings?|outcomes?|results?)|research\s+(?:summary|recap|outcomes?|findings?)\b|what\s+did\s+(?:you|we|the\s+research)\s+find\b)/i.test(
+      /\b(?:what(?:'s|\s+are|\s+were)\s+(?:all\s+|the\s+|our\s+|your\s+|those\s+)*(?:research\s+)?(?:findings?|outcomes?|results?|takeaways?|conclusions?)|so\s+what\s+are\s+(?:all\s+|the\s+|our\s+)*(?:research\s+)?(?:findings?|outcomes?|results?)|research\s+(?:summary|recap|outcomes?|findings?)\b|what\s+did\s+(?:you|we|the\s+research)\s+find\b|what\s+have\s+we\s+discussed\s+and\s+found\b)/i.test(
         raw
       ));
   if (asksSummaryOfPrior) {
@@ -382,7 +388,7 @@ export function classifyPrimaryRouterIntent(messageText, { hasPriorResearch = fa
 
   // 6. Brain-first services/profile question -> GENERAL_QUESTION (never RESEARCH!)
   const asksAboutOwnBrandOrServices =
-    /\b(?:what\s+(?:are|is)\s+(?:our|my|the)\s+(?:services?|solutions?|products?|offerings?|brand\s+profile|target|segments?|website)|list\s+(?:our|my)\s+(?:services?|solutions?|products?|offerings?|facts?)|tell\s+me\s+(?:about\s+)?(?:our|my)\s+(?:brand|services?|solutions?|business)|services?\s+profile|our\s+services\??$)\b/i.test(
+    /\b(?:what\s+(?:are|is)\s+(?:our|my|the|[a-z0-9\s'&-]{1,40}'s)\s+(?:confirmed\s+)?(?:services?|solutions?|products?|offerings?|brand\s+profile|target|segments?|website)|what\s+services?\s+does\s+[^?]{1,50}\b(?:offer|provide|sell|have|deliver)\b|list\s+(?:only\s+)?(?:the\s+|our\s+|my\s+)?(?:confirmed\s+)?(?:services?|solutions?|products?|offerings?|facts?)|only\s+(?:the\s+)?confirmed\s+services?|tell\s+me\s+(?:about\s+)?(?:our|my)\s+(?:brand|services?|solutions?|business)|services?\s+profile|our\s+services\??$)\b/i.test(
       raw
     );
   if (asksAboutOwnBrandOrServices) {
@@ -1267,6 +1273,75 @@ export function buildCoverageMatrix({
  * total = mappedTotal (matrixSum) + unmappedTotal
  * mode: 'REPORT' | 'SUMMARY' | 'CUMULATIVE'
  */
+/**
+ * Output validator: ensures any Services list in an answer contains ONLY exact confirmed Brain
+ * service names — strips industry verticals (e.g. Professional Services, Retail & Consumer Services,
+ * Distribution & Logistics) or headings that an LLM might accidentally merge into Services.
+ */
+export function validateAndCleanServicesSection(text, entityLock = {}) {
+  const raw = String(text || '');
+  const allowedTitles = (entityLock.serviceTitles || [])
+    .map((s) => cleanFactLabel(s).toLowerCase())
+    .filter(Boolean);
+  const industrySet = new Set(
+    (entityLock.industries || []).map((s) => cleanFactLabel(s).toLowerCase()).filter(Boolean)
+  );
+  if (!raw || allowedTitles.length === 0) return { text: raw, stripped: [] };
+
+  const stripped = [];
+  const lines = raw.split('\n');
+  let inServicesSection = false;
+  const out = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:#{1,4}\s*|\*\*)?(?:confirmed\s+)?services?(?:\s+and\s+offers?)?(?:\s*\([^)]*\))?:?\s*(?:\*\*)?$/i.test(trimmed) ||
+        /\boffers?\s+the\s+following\s+confirmed\s+services?:?\s*$/i.test(trimmed)) {
+      inServicesSection = true;
+      out.push(line);
+      continue;
+    }
+    if (inServicesSection && (/^(?:#{1,4}\s+|\*\*[A-Z][^*\n]{2,50}:\*\*)/.test(trimmed) || /industries?\s*\/\s*solutions|recent\s+activities|next\s+steps?|pending\s+approvals|target\s+(?:audience|segments|regions)/i.test(trimmed))) {
+      inServicesSection = false;
+      out.push(line);
+      continue;
+    }
+    if (inServicesSection && /^(?:\d+\.|[-*•])\s+/.test(trimmed)) {
+      const itemLabel = cleanFactLabel(
+        trimmed
+          .replace(/^(?:\d+\.|[-*•])\s+/, '')
+          .replace(/\*\*/g, '')
+          .split(/[:—–]|(?:\s-\s)/)[0]
+      ).replace(/\.$/, '').trim();
+      const itemLow = itemLabel.toLowerCase();
+      const isIndustry = industrySet.has(itemLow) || INDUSTRY_VERTICAL_RE.test(itemLabel) || isSectionHeadingJunk(itemLabel);
+      const matchesAllowed = allowedTitles.some((t) => t === itemLow || (t.length >= 8 && (itemLow.includes(t) || t.includes(itemLow))));
+      if (isIndustry || !matchesAllowed) {
+        stripped.push(itemLabel);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return { text: out.join('\n').replace(/\n{3,}/g, '\n\n'), stripped };
+}
+
+/**
+ * Validator ensuring summaries never truncate Brain sets (all regions, all segments, all services present).
+ */
+export function validateSummaryCompleteness(text, entityLock = {}) {
+  const low = String(text || '').toLowerCase();
+  const missingRegions = (entityLock.regions || []).filter((r) => !low.includes(String(r).toLowerCase()));
+  const missingSegments = (entityLock.segments || []).filter((s) => !low.includes(String(s).toLowerCase().replace(/s$/, '')));
+  const missingServices = (entityLock.serviceTitles || []).filter((s) => !low.includes(String(s).toLowerCase()));
+  return {
+    ok: missingRegions.length === 0 && missingSegments.length === 0 && missingServices.length === 0,
+    missingRegions,
+    missingSegments,
+    missingServices,
+  };
+}
+
 export function formatResearchOutputContract({
   brandName,
   question,
@@ -1281,6 +1356,7 @@ export function formatResearchOutputContract({
   canonicalMappings = null,
   displayLimit = 10,
   sourceJobCount = null,
+  includeBrandScope = false,
 }) {
   const excludedReasons = {};
   const passedEntity = [];
@@ -1455,8 +1531,26 @@ export function formatResearchOutputContract({
       ? `\n*Note: Matrix sum = ${coverage.matrixSum} mapped source(s); ${coverage.unmappedTotal} verified source(s) did not explicitly state both a target region and segment and are intentionally excluded from cell counts (not forced into wrong cells).*`
       : `\n*Matrix sum = ${coverage.matrixSum} mapped source(s).*`;
 
+  const scopeBlock = includeBrandScope
+    ? [
+        `**Confirmed Brand Scope (exact — no truncation):**`,
+        `- **Official Website:** ${entityLock.officialDomain ? `\`${entityLock.officialDomain}\`` : 'Not confirmed yet'}`,
+        entityLock.regions?.length ? `- **Target Regions (${entityLock.regions.length}):** ${entityLock.regions.join(', ')}` : '',
+        entityLock.segments?.length ? `- **Target Segments (${entityLock.segments.length}):** ${entityLock.segments.join(', ')}` : '',
+        entityLock.services?.length
+          ? `- **Services (${entityLock.services.length} confirmed):**\n${entityLock.services.map((s, i) => `  ${i + 1}. ${s}`).join('\n')}`
+          : '',
+        entityLock.industries?.length
+          ? `- **Industries / Solutions Served (${entityLock.industries.length} — separate from Services):** ${entityLock.industries.join(', ')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+
   const sections = [
     `**Direct Answer:** ${lead}`,
+    scopeBlock,
     reconciliationLine,
     coverage.markdownTable ? `**Coverage Matrix (Region × Segment):**\n${coverage.markdownTable}${matrixNote}` : '',
     `**Key Findings & Claim-Level Citations (${displayedFindings.length} listed${hiddenCount > 0 ? `, ${hiddenCount} hidden` : ''}):**\n${findingsSectionBody}`,
