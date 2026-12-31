@@ -31,6 +31,7 @@ import {
   formatResearchOutputContract,
   isSectionHeadingJunk,
   parseNoEvidenceGaps,
+  sanitizeExclusionEntry,
   TYPO_TOLERANT_RESEARCH_RE,
   validateAndCleanServicesSection,
   validateNoInventedObjectivesChannels,
@@ -1250,11 +1251,15 @@ async function executeHandleAgencyConversationMessage({
         lines.push(`**Current Recorded Profile Values:**\n${echoLines.join('\n')}`);
       }
       const exList = Array.from(
-        new Set([
-          ...structuredWrite.extracted.excludedDomains,
-          ...structuredWrite.extracted.excludedTerms,
-          ...(isCorrection && /\bsentient\s+digital\b/i.test(ctx.brand.name || '') ? ['sdi.ai', 'Sentient Digital Inc'] : []),
-        ])
+        new Set(
+          [
+            ...structuredWrite.extracted.excludedDomains,
+            ...structuredWrite.extracted.excludedTerms,
+            ...(isCorrection && /\bsentient\s+digital\b/i.test(ctx.brand.name || '') ? ['sdi.ai', 'Sentient Digital Inc'] : []),
+          ]
+            .map((e) => sanitizeExclusionEntry(e, freshLock.officialDomain || structuredWrite.extracted.correctedDomain))
+            .filter(Boolean)
+        )
       );
       if (isCorrection && exList.length > 0) {
         lines.push(`**Disambiguation Locked:** I will permanently exclude **${exList.join(', ')}** from all future research and summaries.`);

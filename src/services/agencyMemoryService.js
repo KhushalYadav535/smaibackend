@@ -7,6 +7,8 @@ import {
   extractCorrectionsFromMessage,
   extractRegionsFromText,
   extractSegmentsFromText,
+  normalizeDomain,
+  sanitizeExclusionEntry,
 } from './researchIntelligence.js';
 
 export const PROMPT_SPEC_VERSION = '2.1.0';
@@ -976,7 +978,16 @@ export async function persistProfileUpdateOrCorrection({
     }
   }
 
-  // Excluded wrong-company domains/phrases stored as confirmed GUIDELINE constraints
+  // Excluded wrong-company domains/phrases stored as confirmed GUIDELINE constraints (sanitized — own official domain NEVER excluded!)
+  const latestWebsiteFact = await prisma.brainFact.findFirst({
+    where: { tenantId, businessId, brandId, key: 'official_website_domain', provenance: { not: 'SUPERSEDED' } },
+    orderBy: { updatedAt: 'desc' },
+  });
+  const officialDomainForGuard =
+    extracted.correctedDomain ||
+    (latestWebsiteFact?.value ? normalizeDomain(latestWebsiteFact.value) : null) ||
+    (brand.business?.websiteUrl ? normalizeDomain(brand.business.websiteUrl) : null);
+
   const autoExclDomains = [];
   const autoExclTerms = [];
   if (isCorrection && /\bsentient\s+digital\b/i.test(String(brand.name || ''))) {
@@ -994,22 +1005,33 @@ export async function persistProfileUpdateOrCorrection({
       orderBy: { updatedAt: 'desc' },
     });
     const prevParts = existingExcl?.value
-      ? existingExcl.value.split(/[;,|]+/).map((s) => s.trim()).filter(Boolean)
+      ? existingExcl.value
+          .split(/[;,|]+/)
+          .map((s) => sanitizeExclusionEntry(s, officialDomainForGuard))
+          .filter(Boolean)
+          .map((s) => `not ${s}`)
       : [];
     const newParts = [
-      ...extracted.excludedDomains.map((d) => `not ${d}`),
+      ...extracted.excludedDomains
+        .filter((d) => !officialDomainForGuard || d.replace(/-/g, '') !== officialDomainForGuard.replace(/-/g, ''))
+        .map((d) => `not ${d}`),
       ...autoExclDomains.map((d) => `not ${d}`),
-      ...extracted.excludedTerms.map((t) => `not ${t}`),
+      ...extracted.excludedTerms
+        .map((t) => sanitizeExclusionEntry(t, officialDomainForGuard))
+        .filter(Boolean)
+        .map((t) => `not ${t}`),
       ...autoExclTerms.map((t) => `not ${t}`),
     ];
     const combined = Array.from(new Set([...prevParts, ...newParts])).join('; ');
-    await upsertAndTrack({
-      category: 'GUIDELINES',
-      key: 'research_entity_exclusions',
-      title: 'Excluded Lookalike Companies & Domains',
-      value: combined,
-      forceOverwrite: true,
-    });
+    if (combined) {
+      await upsertAndTrack({
+        category: 'GUIDELINES',
+        key: 'research_entity_exclusions',
+        title: 'Excluded Lookalike Companies & Domains',
+        value: combined,
+        forceOverwrite: true,
+      });
+    }
   }
 
   return { savedFacts, conflicts, unchanged, extracted };

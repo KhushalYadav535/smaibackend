@@ -147,14 +147,20 @@ export function extractRegionsFromSource(source = {}) {
 
 const REGION_WORD_PATTERNS = KNOWN_REGION_PATTERNS;
 
-function stripSmeEnterpriseTerms(text) {
-  return String(text || '')
+function stripSmeEnterpriseTerms(text, { hasStartupOrSmbSubject = false } = {}) {
+  let out = String(text || '')
     // MSME / SME expansions map to SMBs, never Enterprises
     .replace(/\b(?:micro,?\s+)?small\s*(?:and|&|to)\s*medium(?:-sized)?\s+enterprises?\b/gi, 'small business')
     .replace(/\bmicro\s+enterprises?\b/gi, 'small business')
     // Comparative enterprise mentions ("faster than large enterprises", "vs enterprises") & adjective modifiers ("enterprise-wide")
     .replace(/\b(?:than|vs\.?|versus|compared\s+(?:to|with)|over|unlike|outpac(?:e|ing)|ahead\s+of)\s+(?:large\s+)?enterprises?\b/gi, '')
     .replace(/\benterprise[- ](?:wide|grade|ready|level|scale|class)\b/gi, '');
+  // When the headline subject is Startups or SMBs (e.g. "Indian Startups Chasing Enterprise AI Gold"),
+  // "enterprise AI" names the product category, NOT the buyer segment!
+  if (hasStartupOrSmbSubject) {
+    out = out.replace(/\benterprise\s+(?:ai|software|tech|solutions?|saas|market|tools?|sales|gold)\b/gi, '');
+  }
+  return out;
 }
 
 export function extractSegmentsFromText(text) {
@@ -255,47 +261,107 @@ function dedupeStrings(arr) {
 }
 
 /**
- * Extracts explicit user corrections (corrected website/domain, excluded wrong-company names/domains, target segments, regions).
+ * Strips any leaked positive-domain text (e.g. "website https://sentientdigital" truncated at dot)
+ * or the brand's own official domain from an exclusion term/domain string.
  */
-export function extractCorrectionsFromMessage(messageText) {
+export function sanitizeExclusionEntry(rawEntry, officialDomain = null) {
+  let clean = String(rawEntry || '').trim().replace(/^(?:not\s+)+/i, '').trim();
+  if (!clean) return null;
+  // Truncate cleanly before positive-domain assertion words or URLs appended without punctuation
+  clean = clean
+    .replace(/\s+(?:and\s+)?(?:our\s+|the\s+)?(?:official\s+|correct\s+|actual\s+)?(?:website|domain|site|url)\b.*$/i, '')
+    .replace(/\s+https?:\/\/.*$/i, '')
+    .replace(/\s*[—–-]\s*no\s+hyphen.*$/i, '')
+    .trim()
+    .replace(/[.,;:\s]+$/, '');
+  if (!clean || clean.length < 3) return null;
+  if (/^(?:our|the|this|that|a|an|my|it|they|we|just|only|yet|here|there|now|any\s+other\s+company|other\s+company|sdi)$/i.test(clean)) {
+    return null;
+  }
+  if (/https?:\/\//i.test(clean)) return null;
+  if (officialDomain) {
+    const offLow = String(officialDomain).toLowerCase().replace(/^www\./, '');
+    const offCompact = offLow.replace(/-/g, '');
+    const offRoot = offLow.split('.')[0].replace(/-/g, '');
+    const cleanCompact = clean.toLowerCase().replace(/^www\./, '').replace(/-/g, '');
+    const cleanLow = clean.toLowerCase();
+    // Never drop lookalike legal entity names like "Sentient Digital Inc" — only drop exact official domain,
+    // bare official root token (e.g. "sentientdigital"), or strings explicitly embedding the full official domain!
+    if (cleanCompact === offCompact || (offRoot.length >= 6 && cleanCompact === offRoot)) {
+      return null;
+    }
+    if (cleanLow.includes(offLow) || cleanCompact.includes(offCompact)) {
+      return null;
+    }
+    if (offRoot.length >= 6 && new RegExp(`\\b${offRoot}\\.`, 'i').test(cleanCompact)) {
+      return null;
+    }
+  }
+  return clean;
+}
+
+/**
+ * Extracts explicit user corrections (corrected website/domain, excluded wrong-company names/domains, target segments, regions).
+ * Full domains including TLD are parsed cleanly without ever truncating at ".", and own official domains are never added to exclusions.
+ */
+export function extractCorrectionsFromMessage(messageText, { officialDomain = null } = {}) {
   const raw = String(messageText || '').trim();
   const domains = [];
   const excludedDomains = [];
   const excludedTerms = [];
 
-  // Patterns like "not sdi.ai", "wrong company: sdi.ai", "ignore Sentient Digital Inc", "exclude undersea warfare"
-  for (const m of raw.matchAll(/\b(?:not|ignore|exclude|wrong(?:\s+company|\s+domain|\s+site)?[:\s]+|stop\s+citing|never\s+cite)\s+(?:https?:\/\/)?(?:www\.)?([a-z0-9-]+\.[a-z0-9.-]+)\b/gi)) {
+  // 1. Parse positive domain assertions FIRST so we know the authoritative domain before building exclusions
+  for (const m of raw.matchAll(/\b(?:correct\s+(?:website|domain|site|url)|official\s+(?:website|domain|site|url)|our\s+(?:website|domain|site|url)|website|domain|actually(?:\s+it'?s)?|use)\s*(?:is|:|=)?\s*(?:https?:\/\/)?(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})+)\b/gi)) {
+    const d = normalizeDomain(m[1]);
+    if (d) domains.push(d);
+  }
+
+  // 2. Parse explicitly excluded domains (full host including TLD — never truncated at dot!)
+  for (const m of raw.matchAll(/\b(?:not|ignore|exclude|wrong(?:\s+company|\s+domain|\s+site)?[:\s]+|stop\s+citing|never\s+cite)\s+(?:https?:\/\/)?(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{2,})+)\b/gi)) {
     const d = normalizeDomain(m[1]);
     if (d) excludedDomains.push(d);
   }
-  for (const m of raw.matchAll(/\b(?:not|ignore|exclude|wrong\s+company[:\s]+)\s+["']?([^.,;\n"']{3,60})["']?/gi)) {
-    const phrase = String(m[1] || '').trim();
-    if (phrase && !/^(?:our|the|this|that|a|an|my|it|they|we|just|only|yet|here|there|now)$/i.test(phrase)) {
-      if (/[a-z0-9-]+\.[a-z]{2,}/i.test(phrase)) {
-        const d = normalizeDomain(phrase);
-        if (d) excludedDomains.push(d);
-      } else {
-        excludedTerms.push(phrase);
-      }
+
+  // 3. Parse excluded entity names/phrases — split cleanly at clause boundaries & BEFORE "website / domain / site / url / https://"
+  const exclClauseRe =
+    /\b(?:not|ignore|exclude|wrong\s+company[:\s]+|stop\s+citing|never\s+cite)\s+["']?([^;\n"']+?)(?=\s*(?:[.,;]|(?:\s+(?:and\s+)?(?:our\s+|the\s+)?(?:official\s+|correct\s+|actual\s+)?(?:website|domain|site|url)\b)|\s+https?:\/\/|\s+[—–-]\s*no\s+hyphen|\s*$))/gi;
+  for (const m of raw.matchAll(exclClauseRe)) {
+    const afterMatch = raw.slice(m.index + m[0].length);
+    // If stopped at "." in the middle of a domain (e.g. "bad-lookalike.co.uk"), skip — step 2 already parsed full host+TLD!
+    if (/^\.[a-z0-9-]+/i.test(afterMatch)) continue;
+    const rawPhrase = String(m[1] || '').trim();
+    if (!rawPhrase) continue;
+    // Skip pure domain tokens already handled with full TLD above
+    if (/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+\.(?:[a-z0-9.-]{2,})$/i.test(rawPhrase)) {
+      const d = normalizeDomain(rawPhrase);
+      if (d) excludedDomains.push(d);
+      continue;
     }
+    const cleaned = sanitizeExclusionEntry(rawPhrase, domains[0] || officialDomain);
+    if (cleaned) excludedTerms.push(cleaned);
   }
 
-  // Positive domain assertions ("our website is sentientdigital.in", "correct domain is ...", "actually it's https://...")
-  for (const m of raw.matchAll(/\b(?:correct\s+(?:website|domain|site|url)|official\s+(?:website|domain|site|url)|our\s+(?:website|domain|site|url)|website|domain|actually(?:\s+it'?s)?|use)\s*(?:is|:|=)?\s*(?:https?:\/\/)?(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:in|com|ai|io|co|org|net|co\.uk|co\.in|ae|com\.au|app|dev|tech|agency|digital))\b/gi)) {
-    const d = normalizeDomain(m[1]);
-    if (d && !excludedDomains.includes(d)) domains.push(d);
-  }
   if (domains.length === 0) {
     for (const d of extractDomainsFromText(raw)) {
       if (!excludedDomains.includes(d)) domains.push(d);
     }
   }
+  const resolvedOfficial = domains[0] || officialDomain || null;
+  const offNoHyphen = resolvedOfficial ? String(resolvedOfficial).toLowerCase().replace(/^www\./, '').replace(/-/g, '') : null;
+
+  const cleanExcludedDomains = dedupeStrings(excludedDomains).filter((d) => {
+    const dNoHyphen = d.toLowerCase().replace(/^www\./, '').replace(/-/g, '');
+    return !offNoHyphen || dNoHyphen !== offNoHyphen;
+  });
+  const cleanExcludedTerms = dedupeStrings(
+    excludedTerms.map((t) => sanitizeExclusionEntry(t, resolvedOfficial)).filter(Boolean)
+  );
 
   return {
     correctedDomain: domains[0] || null,
     domains: dedupeStrings(domains),
-    excludedDomains: dedupeStrings(excludedDomains),
-    excludedTerms: dedupeStrings(excludedTerms),
+    excludedDomains: cleanExcludedDomains,
+    excludedTerms: cleanExcludedTerms,
     segments: extractSegmentsFromText(raw),
     regions: extractRegionsFromText(raw),
   };
@@ -542,17 +608,17 @@ export function extractBrandEntityLock({
       ''
   ).trim();
 
-  // Explicit exclusions from Brain GUIDELINES + thread corrections
+  // Explicit exclusions from Brain GUIDELINES + thread corrections (NEVER include own officialDomain!)
   const guidelineFacts = confirmedFacts.filter((f) => f.category === 'GUIDELINES' || /exclude|wrong_company|disambig/i.test(`${f.key || ''} ${f.title || ''}`));
   const excludedDomains = [];
   const excludedTerms = [];
   for (const gf of guidelineFacts) {
-    const corr = extractCorrectionsFromMessage(`${gf.title}: ${gf.value}`);
+    const corr = extractCorrectionsFromMessage(`${gf.title}: ${gf.value}`, { officialDomain });
     excludedDomains.push(...corr.excludedDomains);
     excludedTerms.push(...corr.excludedTerms);
   }
   for (const m of (threadMessages || []).filter((msg) => msg.role === 'USER')) {
-    const corr = extractCorrectionsFromMessage(m.content);
+    const corr = extractCorrectionsFromMessage(m.content, { officialDomain });
     excludedDomains.push(...corr.excludedDomains);
     excludedTerms.push(...corr.excludedTerms);
   }
@@ -576,8 +642,8 @@ export function extractBrandEntityLock({
     serviceTitles,
     segments,
     regions,
-    excludedDomains: dedupeStrings(excludedDomains).filter((d) => !officialDomain || d !== officialDomain),
-    excludedTerms: dedupeStrings(excludedTerms),
+    excludedDomains: dedupeStrings(excludedDomains).filter((d) => !officialDomain || d.replace(/-/g, '') !== officialDomain.replace(/-/g, '')),
+    excludedTerms: dedupeStrings(excludedTerms.map((t) => sanitizeExclusionEntry(t, officialDomain)).filter(Boolean)),
     allowedVerticalCorpus: ownCorpus,
     isDefenseOrAcousticsBrand,
   };
@@ -715,7 +781,7 @@ export function buildInheritedResearchBrief({ question, entityLock = {} }) {
   };
 }
 
-export const CLASSIFIER_VERSION = 'v2.1';
+export const CLASSIFIER_VERSION = 'v2.2';
 
 // Funding / VC listicle / press release / valuation headlines — never infer delivery-service demand from body mentions!
 const FUNDING_OR_GENERAL_NEWS_RE =
@@ -867,8 +933,9 @@ function scoreRegionMatches(source = {}) {
 }
 
 /**
- * Scores segments with strict TITLE/CLAIM precedence:
- * comparative URL slugs ("than-large-enterprises") or body mentions NEVER beat an explicit title segment!
+ * Scores segments with strict sourceTitle precedence over LLM-generated claim, URL path, and body:
+ * - "Australia's startups are building with AI" (sourceTitle) strictly beats LLM claim mentioning "SMEs".
+ * - "Indian Startups Chasing Enterprise AI Gold" strips "enterprise AI" product modifier so Startups wins cleanly!
  */
 function scoreSegmentMatches(source = {}) {
   const rawUrl = String(source.sourceUrl || source.source_url || source.url || '').trim();
@@ -878,36 +945,46 @@ function scoreSegmentMatches(source = {}) {
   } catch {
     pathname = '';
   }
-  const titleRaw = `${source.sourceTitle || source.source_title || source.title || ''} ${source.claim || ''}`;
-  const titleSanitized = stripSmeEnterpriseTerms(titleRaw);
+  const sourceTitleRaw = String(source.sourceTitle || source.source_title || source.title || '').trim();
+  const claimRaw = String(source.claim || '').trim();
+  const titleHasStartupOrSmb = /\b(?:start[- ]?ups?|smbs?|smes?|msmes?|small\s+business(?:es)?)\b/i.test(sourceTitleRaw);
+  const claimHasStartupOrSmb = /\b(?:start[- ]?ups?|smbs?|smes?|msmes?|small\s+business(?:es)?)\b/i.test(claimRaw);
+
+  const sourceTitleSanitized = stripSmeEnterpriseTerms(sourceTitleRaw, { hasStartupOrSmbSubject: titleHasStartupOrSmb });
+  const claimSanitized = stripSmeEnterpriseTerms(claimRaw, { hasStartupOrSmbSubject: claimHasStartupOrSmb || titleHasStartupOrSmb });
   const pathRaw = pathname.replace(/[/_-]+/g, ' ');
-  const pathSanitized = stripSmeEnterpriseTerms(pathRaw);
+  const pathSanitized = stripSmeEnterpriseTerms(pathRaw, { hasStartupOrSmbSubject: titleHasStartupOrSmb });
   const bodyRaw = `${source.summary || ''} ${source.excerpt || ''}`;
-  const bodySanitized = stripSmeEnterpriseTerms(bodyRaw);
+  const bodySanitized = stripSmeEnterpriseTerms(bodyRaw, { hasStartupOrSmbSubject: titleHasStartupOrSmb });
   const scored = [];
 
   for (const p of KNOWN_SEGMENT_PATTERNS) {
     if (!['SMBs', 'Startups', 'Enterprises', 'Mid-market', 'B2B', 'B2C', 'D2C', 'SaaS', 'E-commerce', 'Agencies', 'Founders'].includes(p.label)) continue;
     const isEnt = p.label === 'Enterprises';
-    const titleHit = p.re.test(isEnt ? titleSanitized : titleRaw);
+    const srcTitleHit = p.re.test(isEnt ? sourceTitleSanitized : sourceTitleRaw);
+    const claimHit = p.re.test(isEnt ? claimSanitized : claimRaw);
+    const titleHit = srcTitleHit || claimHit;
     const pathHit = p.re.test(isEnt ? pathSanitized : pathRaw);
     const bodyHit = p.re.test(isEnt ? bodySanitized : bodyRaw);
-    const score = (titleHit ? 6 : 0) + (pathHit ? 2 : 0) + (bodyHit ? 1 : 0);
+    const score = (srcTitleHit ? 10 : 0) + (claimHit ? 4 : 0) + (pathHit ? 2 : 0) + (bodyHit ? 1 : 0);
     if (score > 0) {
       scored.push({
         label: p.label,
         score,
+        srcTitleHit,
+        claimHit,
         titleHit,
         pathHit,
         bodyHit,
-        quote: extractEvidenceSnippet(titleHit ? titleRaw : pathHit ? pathRaw : bodyRaw, p.re),
+        quote: extractEvidenceSnippet(srcTitleHit ? sourceTitleRaw : claimHit ? claimRaw : pathHit ? pathRaw : bodyRaw, p.re),
       });
     }
   }
-  // Title/claim hit strictly beats path-only and body-only hits!
+  // Source title strictly beats LLM claim, path, and body!
   scored.sort(
     (a, b) =>
-      (b.titleHit ? 1 : 0) - (a.titleHit ? 1 : 0) ||
+      (b.srcTitleHit ? 1 : 0) - (a.srcTitleHit ? 1 : 0) ||
+      (b.claimHit ? 1 : 0) - (a.claimHit ? 1 : 0) ||
       b.score - a.score ||
       a.label.localeCompare(b.label)
   );
@@ -941,8 +1018,9 @@ export function mapFindingToServiceSegmentRegion(finding = {}, entityLock = {}, 
     ? segmentScores.filter((s) => targetSegmentSet.has(s.label.toLowerCase()))
     : segmentScores;
 
-  // Title-wins segment resolution; ambiguous tie with no title hit => null (LOW confidence)
-  const titleSegments = targetSegmentScores.filter((s) => s.titleHit);
+  // Source-title-wins segment resolution (beats LLM claim, URL path, and body); ambiguous ties => null (LOW confidence)
+  const srcTitleSegments = targetSegmentScores.filter((s) => s.srcTitleHit);
+  const titleSegments = srcTitleSegments.length > 0 ? srcTitleSegments : targetSegmentScores.filter((s) => s.titleHit);
   let computedSegment = null;
   let segmentConfidence = 'NONE';
   let segmentQuote = '';

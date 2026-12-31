@@ -11517,13 +11517,15 @@ test('65. Run 46 QA fixes: Z218 chat over-block quotes/do-not-invent while still
   assert.equal(fullBlockRes.reason, 'RESEARCH_PERMISSIONS_DISABLED');
 });
 
-test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFILE_UPDATE echoes values, target questions route GENERAL, no invented objectives/channels validator, v2.1 service demand mapping, services separation, Q1 docs, Q6 full scope, reconciliation, and domain lock', async () => {
+test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: Q7 full-TLD clean domain exclusions, Q4 job-vs-cumulative coverage scope, v2.2 sourceTitle-wins mapping, echo values, target questions, no invented objectives/channels, services separation, Q1 docs, Q6 full scope, reconciliation, and domain lock', async () => {
   const { handleAgencyConversationMessage } = await import('../src/services/agencyManagerService.js');
   const { backfillCanonicalSourceMappings, loadCanonicalSourceMappings, reclassifyCanonicalSource } = await import('../src/services/researchService.js');
   const {
     CLASSIFIER_VERSION,
     classifyPrimaryRouterIntent,
     extractBrandEntityLock,
+    extractCorrectionsFromMessage,
+    sanitizeExclusionEntry,
     buildCoverageMatrix,
     mapFindingToServiceSegmentRegion,
     parseNoEvidenceGaps,
@@ -11532,7 +11534,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     validateSummaryCompleteness,
   } = await import('../src/services/researchIntelligence.js');
 
-  // Router matrix checks including exact live 62bb5bf phrasings
+  // Router matrix checks including exact live phrasings
   assert.deepEqual(
     classifyPrimaryRouterIntent('What documents do you have for Sentient Digital? Please enumerate each document by name and state its status, based only on what is actually available.', { hasPriorResearch: true }),
     { kind: 'META_SUFFICIENCY', focus: 'DOCUMENTS' }
@@ -11557,6 +11559,24 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     classifyPrimaryRouterIntent('Research demand for our services across our target segments and regions.', { hasPriorResearch: true })?.kind,
     'RESEARCH_REQUEST'
   );
+
+  // Full-TLD domain parser & exclusion sanitizer checks (never truncate at "." and never exclude official domain!)
+  const corrNoPunct = extractCorrectionsFromMessage('Correction: not Sentient Digital Inc website https://sentientdigital.in');
+  assert.equal(corrNoPunct.correctedDomain, 'sentientdigital.in');
+  assert.deepEqual(corrNoPunct.excludedDomains, []);
+  assert.deepEqual(corrNoPunct.excludedTerms, ['Sentient Digital Inc']);
+  assert.equal(sanitizeExclusionEntry(' not Sentient Digital Inc website https://sentientdigital', 'sentientdigital.in'), 'Sentient Digital Inc');
+  assert.equal(sanitizeExclusionEntry(' not sdi.ai', 'sentientdigital.in'), 'sdi.ai');
+  assert.equal(sanitizeExclusionEntry('not sentientdigital.in', 'sentientdigital.in'), null);
+  assert.equal(sanitizeExclusionEntry('not sentientdigital', 'sentientdigital.in'), null);
+  assert.equal(sanitizeExclusionEntry('not https://sentientdigital', 'sentientdigital.in'), null);
+  assert.equal(sanitizeExclusionEntry('not any other company', 'sentientdigital.in'), null);
+  assert.equal(sanitizeExclusionEntry('not sdi', 'sentientdigital.in'), null);
+
+  const corrMultiTld = extractCorrectionsFromMessage('not bad-lookalike.co.uk; our website is https://sentientdigital.in');
+  assert.equal(corrMultiTld.correctedDomain, 'sentientdigital.in');
+  assert.deepEqual(corrMultiTld.excludedDomains, ['bad-lookalike.co.uk']);
+  assert.deepEqual(corrMultiTld.excludedTerms, []);
 
   const uniq = `r66_${Date.now()}`;
   const reg = await api('/auth/register', {
@@ -11666,7 +11686,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
   });
 
   const conv = await prisma.conversation.create({
-    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest 6', createdById: userId },
+    data: { tenantId, businessId, brandId, title: 'Agency Kickoff Retest 7', createdById: userId },
   });
 
   const origOffline = process.env.LLM_OFFLINE_MODE;
@@ -11703,7 +11723,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     assert.match(t3q.assistantMessage.content, /India/i);
     assert.match(t3q.assistantMessage.content, /Australia/i);
 
-    // Q4: Research workflow completes
+    // Q4: Research workflow completes AND explicitly distinguishes this-job vs cumulative coverage!
     const t4 = await send('Research demand for our services across our target segments and regions.');
     assert.ok(t4.workflow && t4.workflow.intent === 'RESEARCH');
     let finalWfState = null;
@@ -11713,8 +11733,14 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
       await new Promise((r) => setTimeout(r, 250));
     }
     assert.equal(finalWfState?.status, 'COMPLETED');
+    const t4Reply = await prisma.conversationMessage.findFirst({
+      where: { conversationId: conv.id, role: 'AGENCY_MANAGER', intent: 'RESEARCH' },
+      orderBy: { createdAt: 'desc' },
+    });
+    assert.ok(t4Reply, 'Research completion reply must be posted');
+    assert.match(t4Reply.content, /\*\*Coverage Scope:\*\* This job = \*\*\d+\/15\*\* cells \| Cumulative \(\d+ completed job\(s\)\) = \*\*\d+\/15\*\* cells/);
 
-    // Q5: Sufficiency check
+    // Q5: Sufficiency check (gap cells listed first)
     const t5 = await send('Do you have enough data about Sentient Digital to proceed?');
     assert.equal(t5.workflow, null);
     assert.match(t5.assistantMessage.content, /No — not yet sufficient/i);
@@ -11732,13 +11758,26 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     assert.equal(recQ6.total, recQ6.listed + recQ6.hidden);
     assert.equal(recQ6.matrixSum, recQ6.mappedTotal);
 
-    // Q7 & Q8: Correction & Repeat PROFILE_UPDATE MUST echo exact recorded segments + regions + domain + services!
-    const t7 = await send('Correction: not Sentient Digital Inc. Website is sentientdigital.in');
+    // Q7 (no punctuation before "website"!): Correction stores CLEAN full-TLD exclusions and NEVER stores official domain or truncated phrase!
+    const t7 = await send('Correction: not Sentient Digital Inc website https://sentientdigital.in');
     assert.equal(t7.workflow, null);
     assert.match(t7.assistantMessage.content, /sentientdigital\.in/i);
     assert.match(t7.assistantMessage.content, /SMBs, Startups, Enterprises/i);
     assert.match(t7.assistantMessage.content, /India, UAE, UK, USA, Australia/i);
+    const exclFact = await prisma.brainFact.findFirst({
+      where: { tenantId, businessId, brandId, key: 'research_entity_exclusions', provenance: { not: 'SUPERSEDED' } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    assert.ok(exclFact, 'Exclusion BrainFact must be persisted');
+    assert.ok(!/sentientdigital|website|https:\/\//i.test(exclFact.value), `Exclusion fact must NEVER contain official domain or truncated website phrase, got: ${exclFact.value}`);
+    assert.match(exclFact.value, /not Sentient Digital Inc/i);
+    assert.match(exclFact.value, /not sdi\.ai/i);
+    const disambigLine = t7.assistantMessage.content.match(/\*\*Disambiguation Locked:\*\*[^\n]+/)?.[0] || '';
+    assert.ok(!/sentientdigital|website|https:\/\//i.test(disambigLine), `Disambiguation Locked must stay clean, got: ${disambigLine}`);
+    assert.match(disambigLine, /Sentient Digital Inc/);
+    assert.match(disambigLine, /sdi\.ai/);
 
+    // Q8: Repeat PROFILE_UPDATE MUST echo exact recorded values
     const t8 = await send('Target SMBs, startups and enterprises in India, UAE, UK, USA and Australia; website sentientdigital.in');
     assert.equal(t8.workflow, null);
     assert.equal(t8.assistantMessage.structuredPayload?.routerIntent, 'PROFILE_UPDATE');
@@ -11753,7 +11792,7 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     assert.equal(t9.workflow, null);
     assert.ok(!/General Confirmed Services|Build brand presence|sentient-digital\.in/i.test(t9.assistantMessage.content));
 
-    // Direct validator tests: objectives/channels stripping + services stripping + v2.1 honest service mapping
+    // Direct validator tests: objectives/channels stripping + services stripping
     const cleanedObj = validateNoInventedObjectivesChannels(
       '### Business Overview\n- **Name:** Sentient Digital\n- **Objectives:** Build brand presence and generate qualified demand.\n### Preferred Channels\n- LinkedIn, Instagram\n### Services\n- AI Advisory',
       { confirmedFacts: [], threadMessages: [] }
@@ -11766,8 +11805,24 @@ test('66. Research Agent & Agency Manager 9-turn Sentient Digital replay: PROFIL
     assert.equal(validateAndCleanServicesSection('**Services:**\n1. **AI Advisory**\n2. **Professional Services**', lock).stripped[0], 'Professional Services');
     assert.equal(validateSummaryCompleteness('India, UAE, UK. AI Advisory.', lock).ok, false);
 
-    // v2.1 service mapping upgrades genuine demand evidence while leaving funding unmapped with reason!
-    assert.equal(CLASSIFIER_VERSION, 'v2.1');
+    // v2.2 loose-mapping fixes: enterprise-AI product modifier stripped + sourceTitle strictly beats LLM-generated claim!
+    assert.equal(CLASSIFIER_VERSION, 'v2.2');
+    const inc42Map = mapFindingToServiceSegmentRegion({
+      sourceUrl: 'https://inc42.com/features/indian-startups-chasing-enterprise-ai-gold/',
+      sourceTitle: 'Indian Startups Chasing Enterprise AI Gold',
+      claim: 'Indian startups are building enterprise AI solutions to win large enterprise deals.',
+    }, lock);
+    assert.equal(inc42Map.primaryRegion, 'India');
+    assert.equal(inc42Map.primarySegment, 'Startups');
+
+    const auGovMap = mapFindingToServiceSegmentRegion({
+      sourceUrl: 'https://www.ai.gov.au/news-and-insights/blog/australias-startups-are-building-ai-what-comes-next',
+      sourceTitle: 'Australia’s startups are building with AI. What comes next?',
+      claim: 'AI adoption is critical for the productivity of Australian SMEs.',
+    }, lock);
+    assert.equal(auGovMap.primaryRegion, 'Australia');
+    assert.equal(auGovMap.primarySegment, 'Startups');
+
     const pwcMap = mapFindingToServiceSegmentRegion({ sourceUrl: 'https://www.pwc.in/press-releases/2026/india-ai-maturity.html', sourceTitle: '86% of Indian enterprises surveyed are scaling AI, but only 13% have achieved advanced maturity: PwC India report', claim: '86% of Indian enterprises surveyed are scaling AI, but only 13% have achieved advanced maturity' }, lock);
     assert.equal(pwcMap.mappedService, 'AI Opportunity Assessment');
     const pax8Map = mapFindingToServiceSegmentRegion({ sourceUrl: 'https://pax8.com/en-us/news-post/pax8-research-finds-small-businesses-are-building-ai-faster-than-they-can-govern-it', sourceTitle: 'Pax8 Research Finds Small Businesses Are Building AI Faster Than They Can Govern It', claim: 'US SMBs building AI faster than they can govern it' }, lock);

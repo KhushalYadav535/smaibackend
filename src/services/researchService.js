@@ -817,10 +817,10 @@ export async function executePermittedResearch({
       return `${rotatedSvc} ${entityLock.industry || 'AI automation'} market demand ${cell.segment} ${cell.region} ${searchDateIso.slice(0, 4)}`.replace(/\s+/g, ' ').trim();
     });
 
-    // Second alternate-query pass for any cell still empty (e.g. UAE × Startups, USA × Enterprises)
+    // Second alternate-query pass for stubborn empty cells (up to 6 cells, parallel batches of 4)
     const afterPass1Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
     const afterPass1Coverage = buildCoverageMatrix({ entityLock, findings: afterPass1Filtered, question, canonicalMappings });
-    const stubbornCells = afterPass1Coverage.missingCells.slice(0, 4);
+    const stubbornCells = afterPass1Coverage.missingCells.slice(0, 6);
     if (stubbornCells.length > 0) {
       await runCellBatch(stubbornCells, (cell) => buildAltCellQuery(cell, svcHint));
     }
@@ -842,14 +842,29 @@ export async function executePermittedResearch({
     }
   }
   const usableSources = verifiedMarketSources;
-  // Cap prompt payload cleanly at 20 diverse verified sources (preferring cell-covering sources first)
+  // Prioritize 1 source per unique covered cell FIRST so the synthesis batch maximizes single-job cell coverage (up to 24 sources)
   const preCov = buildCoverageMatrix({
     entityLock,
     findings: usableSources.map((s) => ({ sourceUrl: s.url, sourceTitle: s.title, publisher: s.hostname, summary: s.excerpt, claim: s.title })),
     question,
+    canonicalMappings,
   });
   const prioritizedSources = [];
   const addedSrcUrls = new Set();
+  const coveredCellKeysPick = new Set();
+  for (const entry of preCov.annotatedFindings) {
+    if (entry.mapping.mappedToCell) {
+      const ck = `${entry.mapping.primaryRegion}::${entry.mapping.primarySegment}`;
+      if (!coveredCellKeysPick.has(ck)) {
+        const match = usableSources.find((s) => s.url === entry.finding.sourceUrl);
+        if (match && !addedSrcUrls.has(match.url)) {
+          coveredCellKeysPick.add(ck);
+          addedSrcUrls.add(match.url);
+          prioritizedSources.push(match);
+        }
+      }
+    }
+  }
   for (const entry of preCov.annotatedFindings) {
     if (entry.mapping.mappedToCell) {
       const match = usableSources.find((s) => s.url === entry.finding.sourceUrl);
@@ -865,9 +880,9 @@ export async function executePermittedResearch({
       prioritizedSources.push(s);
     }
   }
-  const sourcesForPrompt = prioritizedSources.slice(0, 20).map((s) => ({
+  const sourcesForPrompt = prioritizedSources.slice(0, 24).map((s) => ({
     ...s,
-    excerpt: String(s.excerpt || '').slice(0, prioritizedSources.length > 10 ? 700 : 1400),
+    excerpt: String(s.excerpt || '').slice(0, prioritizedSources.length > 12 ? 580 : 1200),
   }));
 
   const skillCode = category === 'COMPETITOR' ? 'competitor_analysis' : 'market_research_synthesis';
@@ -1072,7 +1087,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   }
 
   // Coverage safety-net: never lose a retrieved, verified cell-covering source just because LLM output stopped at 8-10 items
-  for (const src of prioritizedSources.slice(0, 20)) {
+  for (const src of prioritizedSources.slice(0, 24)) {
     const normUrl = String(src.url || '').trim().toLowerCase().replace(/\/+$/, '');
     if (!normUrl || emittedUrls.has(normUrl)) continue;
     const probeCov = buildCoverageMatrix({
@@ -1166,7 +1181,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
   ) {
     const unsearchedEmpty = prelimCoverage.missingCells.filter(
       (c) => !searchedCellMap.has(`${c.region.toLowerCase()}::${c.segment.toLowerCase()}`)
-    ).slice(0, 4);
+    ).slice(0, 8);
     if (unsearchedEmpty.length > 0) {
       const svcFallback = entityLock.serviceTitles?.[0] || entityLock.industry || 'AI agents automation';
       await runCellBatch(unsearchedEmpty, (cell) => buildAltCellQuery(cell, svcFallback));

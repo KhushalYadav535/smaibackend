@@ -801,7 +801,26 @@ export async function runWorkflow(workflowId, correlationId = null) {
               ? null
               : nextAction,
         });
-        summaryText = `${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
+        // Explicitly distinguish this-job coverage vs cumulative coverage across all completed jobs for this brand
+        const allBrandJobs = await prisma.researchJob.findMany({
+          where: { tenantId: wf.tenantId, brandId: wf.brandId, status: 'COMPLETED' },
+          include: { findings: true },
+          orderBy: { createdAt: 'desc' },
+          take: 25,
+        });
+        const cumContract = formatResearchOutputContract({
+          brandName: wf.brand.name,
+          question: wf.objective,
+          findings: allBrandJobs.flatMap((j) => j.findings || []),
+          entityLock,
+          noEvidenceCells: researchReport.deliverable?.noEvidenceCells || [],
+          canonicalMappings: researchReport.deliverable?.canonicalMappings || null,
+        });
+        const covScopeLine =
+          contract.coverage.totalCells > 0
+            ? `**Coverage Scope:** This job = **${contract.coverage.coveredCells.length}/${contract.coverage.totalCells}** cells | Cumulative (${allBrandJobs.length} completed job(s)) = **${cumContract.coverage.coveredCells.length}/${cumContract.coverage.totalCells}** cells\n\n`
+            : '';
+        summaryText = `${covScopeLine}${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
         if (contract.evidenceLines.length > 0) effectiveEvidence = contract.evidenceLines;
         structuredFindings = contract.validFindings;
         pushDeliverableLink('Open Brand Brain Research', '/brands?tab=research', researchReport.deliverable?.researchJobId || wf.id);
