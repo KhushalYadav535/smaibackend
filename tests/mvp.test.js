@@ -11688,10 +11688,16 @@ test('66. Research Agent & Agency Manager architectural gate: deterministic READ
       await new Promise((r) => setTimeout(r, 250));
     }
     assert.equal(finalWf?.status, 'FAILED', '0-source research workflow must end FAILED, never COMPLETED');
-    const t4Reply = await prisma.conversationMessage.findFirst({
-      where: { conversationId: conv.id, role: 'AGENCY_MANAGER', intent: 'RESEARCH' },
-      orderBy: { createdAt: 'desc' },
-    });
+    let t4Reply = null;
+    for (let i = 0; i < 20; i++) {
+      t4Reply = await prisma.conversationMessage.findFirst({
+        where: { conversationId: conv.id, role: 'AGENCY_MANAGER', intent: 'RESEARCH', content: { contains: 'FAILED' } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (t4Reply) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.ok(t4Reply, 'Workflow FAILED summary message must be posted');
     assert.match(t4Reply.content, /FAILED/i);
     assert.match(t4Reply.content, /Job Sources:.*0 new verified/i);
 
@@ -11718,6 +11724,7 @@ test('66. Research Agent & Agency Manager architectural gate: deterministic READ
     assert.equal(t8.assistantMessage.intent, 'READ_ONLY_ECHO');
     assert.equal(t8.assistantMessage.structuredPayload?.readOnly, true);
     assert.equal(await prisma.brainFact.count({ where: { tenantId, businessId } }), beforeEcho);
+    assert.ok(!/\*\*(?:Confirmed\s+)?Services|\*\*Next Step:/i.test(t8.assistantMessage.content), `Q8 READ_ONLY_ECHO must not leak extra sections: ${t8.assistantMessage.content}`);
 
     // Q9 research findings summary
     const t9 = await send('What are your research findings?');

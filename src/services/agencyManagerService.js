@@ -8,6 +8,7 @@ import { getOrCreateResearchPermission, loadCanonicalSourceMappings, searchPermi
 import { computeBrandReadiness } from './onboardingGateService.js';
 import { recordAudit } from './auditService.js';
 import {
+  extractRequestedEchoFields,
   isGarbageFallbackClaim,
   LLM_ROUTER_CONFIDENCE_THRESHOLD,
   renderDocumentsSection,
@@ -958,10 +959,12 @@ async function executeHandleAgencyConversationMessage({
       where: { tenantId, brandId: conversation.brandId },
     });
     const primaryIntent = routeResearchChatDeterministically(messageText, { hasPriorResearch: priorFindingsCount > 0 });
-    const gateDeterministicReply = async (rawText, { intentLabel, coverage = null, reconciliation = null, findings = null, fallbackText = null }) =>
+    const gateDeterministicReply = async (rawText, { intentLabel, mode = null, requestedEchoFields = null, coverage = null, reconciliation = null, findings = null, fallbackText = null }) =>
       runOutputValidatorGate({
         initialText: rawText,
         validateParams: {
+          mode,
+          requestedEchoFields,
           entityLock,
           reconciliation,
           coverage,
@@ -1086,7 +1089,7 @@ async function executeHandleAgencyConversationMessage({
       const nextStepParts = [];
       if (missingCellLabels.length > 0) {
         nextStepParts.push(
-          `1) Run targeted gap research for the **${missingCellLabels.length} empty cell(s): ${missingCellLabels.join(', ')}** (reply *"run targeted research for ${missingCellLabels.map((l) => l.replace(' × ', ' ')).join(' and ')}"* to fill them or log searched-no-evidence)`
+          `1) Run targeted gap research for the **${missingCellLabels.length} empty cell(s): ${missingCellLabels.join(', ')}** (reply "run targeted research for ${missingCellLabels.map((l) => l.replace(' × ', ' ')).join(' and ')}" to fill them or log searched-no-evidence)`
         );
       }
       if (missingLines.length > 0) {
@@ -1333,7 +1336,7 @@ async function executeHandleAgencyConversationMessage({
           ? `**Correction Applied for ${ctx.brand.name}** (no new research job was launched):`
           : `**Profile Saved to Brand Brain for ${ctx.brand.name}** (no research job was launched):`,
         ...lines,
-        `**Next Step:** Say *"research demand for our services across our target segments and regions"* whenever you want a fresh entity-locked market-demand report, or ask to check readiness.`,
+        `**Next Step:** Say "research demand for our services across our target segments and regions" whenever you want a fresh entity-locked market-demand report, or ask to check readiness.`,
       ].join('\n\n');
 
       const assistantMsg = await prisma.conversationMessage.create({
@@ -1359,13 +1362,16 @@ async function executeHandleAgencyConversationMessage({
 
     if (primaryIntent?.kind === ROUTER_INTENTS.READ_ONLY_ECHO || (primaryIntent?.kind === ROUTER_INTENTS.GENERAL_QUESTION && ['AUDIENCE', 'PROFILE'].includes(primaryIntent.brainFirstFocus))) {
       const isEcho = primaryIntent.kind === ROUTER_INTENTS.READ_ONLY_ECHO;
-      const isProfileRead = isEcho || primaryIntent.brainFirstFocus === 'PROFILE';
+      const requestedEchoFields = isEcho ? extractRequestedEchoFields(messageText) : null;
       const replyRaw = renderProfileEchoSection(ctx.brand.name, entityLock, {
-        readOnly: isProfileRead,
-        includeServices: isProfileRead,
+        readOnly: isEcho,
+        includeServices: false,
+        requestedFields: requestedEchoFields,
       });
       const gatedEcho = await gateDeterministicReply(replyRaw, {
         intentLabel: isEcho ? ROUTER_INTENTS.READ_ONLY_ECHO : ROUTER_INTENTS.GENERAL_QUESTION,
+        mode: isEcho ? ROUTER_INTENTS.READ_ONLY_ECHO : null,
+        requestedEchoFields,
         fallbackText: replyRaw,
       });
 
@@ -1382,9 +1388,10 @@ async function executeHandleAgencyConversationMessage({
             routerIntent: isEcho ? ROUTER_INTENTS.READ_ONLY_ECHO : ROUTER_INTENTS.GENERAL_QUESTION,
             brainFirstFocus: primaryIntent.brainFirstFocus,
             readOnly: true,
+            ...(requestedEchoFields ? { requestedEchoFields } : {}),
             validatorStatus: gatedEcho.validatorStatus,
             validatorViolations: gatedEcho.violations,
-            links: [{ label: 'Open Brand Brain', path: '/brands' }],
+            links: isEcho ? [] : [{ label: 'Open Brand Brain', path: '/brands' }],
           },
           correlationId,
         },

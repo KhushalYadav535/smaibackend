@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { prisma } from '../config/db.js';
-import { generateStructured, searchWebWithOpenRouter } from './llmGateway.js';
+import { generateStructured, searchWebWithOpenRouter, searchWebWithOpenRouterDetailed } from './llmGateway.js';
 import { recordAudit } from './auditService.js';
 import { validateSafePublicUrl } from '../utils/crypto.js';
 import { resolveActiveSkillInstructions } from './skillRuntimeService.js';
@@ -425,22 +425,28 @@ function sourceMatchesTokens(source, tokens) {
   return hits.length >= 1;
 }
 
-export async function searchPermittedWeb({
+export async function searchPermittedWebDetailed({
   query,
   brandContext = '',
   allowedDomains = [],
   specifiedWebsitesOnly = false,
   maxResults = 4,
   timeoutMs = null,
+  skipOpenRouter = false,
 }) {
-  if (process.env.LLM_OFFLINE_MODE === 'true') return [];
+  if (process.env.LLM_OFFLINE_MODE === 'true') {
+    return { sources: [], providerErrors: [], fatalAuthOrBilling: false, transientFailure: false };
+  }
   const rawQuery = String(query || '').trim();
   const opaqueQuery = isOpaqueBareTokenQuery(rawQuery);
   const queryTokens = extractDistinctiveQueryTokens(rawQuery);
+  const providerErrors = [];
+  let fatalAuthOrBilling = false;
+  let transientFailure = false;
 
-  // Z28: Never pad opaque bare-token queries with unrelated brandContext keywords
   if (opaqueQuery) {
-    const exactSources = await searchWebWithOpenRouter({
+    if (skipOpenRouter) return { sources: [], providerErrors, fatalAuthOrBilling: true, transientFailure: false };
+    const exactRes = await searchWebWithOpenRouterDetailed({
       query: rawQuery.slice(0, 160),
       brandContext: '',
       allowedDomains,
@@ -448,7 +454,13 @@ export async function searchPermittedWeb({
       maxResults,
       timeoutMs,
     });
-    return exactSources.filter((s) => sourceMatchesTokens(s, queryTokens));
+    if (exactRes.error) providerErrors.push(exactRes.error);
+    return {
+      sources: exactRes.sources.filter((s) => sourceMatchesTokens(s, queryTokens)),
+      providerErrors,
+      fatalAuthOrBilling: exactRes.fatalAuthOrBilling,
+      transientFailure: exactRes.transientFailure,
+    };
   }
 
   const strippedQuery = rawQuery
@@ -462,42 +474,56 @@ export async function searchPermittedWeb({
     .trim()
     .slice(0, 140);
   const combinedQuery = [strippedQuery || rawQuery, domainKeywords].filter(Boolean).join(' — ').slice(0, 220);
-  if (!combinedQuery) return [];
+  if (!combinedQuery) return { sources: [], providerErrors, fatalAuthOrBilling: false, transientFailure: false };
 
-  // Primary live web search via OpenRouter native web search plugin (avoids cloud IP scraping CAPTCHAs)
-  const aiWebSources = await searchWebWithOpenRouter({
-    query: combinedQuery,
-    brandContext: domainKeywords,
-    allowedDomains,
-    specifiedWebsitesOnly,
-    maxResults,
-    timeoutMs,
-  });
-  if (aiWebSources.length > 0) {
-    return aiWebSources;
-  }
-
-  // Retry unstripped query if token removal narrowed away too much context
-  if (rawQuery && rawQuery.toLowerCase() !== combinedQuery.toLowerCase()) {
-    const unstrippedRetry = await searchWebWithOpenRouter({
-      query: rawQuery.slice(0, 220),
+  if (!skipOpenRouter) {
+    const aiRes = await searchWebWithOpenRouterDetailed({
+      query: combinedQuery,
       brandContext: domainKeywords,
       allowedDomains,
       specifiedWebsitesOnly,
       maxResults,
       timeoutMs,
     });
-    if (unstrippedRetry.length > 0) {
-      return unstrippedRetry;
+    if (aiRes.error) providerErrors.push(aiRes.error);
+    fatalAuthOrBilling = aiRes.fatalAuthOrBilling;
+    transientFailure = aiRes.transientFailure;
+    if (aiRes.sources.length > 0) {
+      return { sources: aiRes.sources, providerErrors, fatalAuthOrBilling: false, transientFailure: false };
+    }
+    if (!fatalAuthOrBilling && rawQuery && rawQuery.toLowerCase() !== combinedQuery.toLowerCase()) {
+      const retryRes = await searchWebWithOpenRouterDetailed({
+        query: rawQuery.slice(0, 220),
+        brandContext: domainKeywords,
+        allowedDomains,
+        specifiedWebsitesOnly,
+        maxResults,
+        timeoutMs,
+      });
+      if (retryRes.error) providerErrors.push(retryRes.error);
+      fatalAuthOrBilling = retryRes.fatalAuthOrBilling;
+      transientFailure = transientFailure || retryRes.transientFailure;
+      if (retryRes.sources.length > 0) {
+        return { sources: retryRes.sources, providerErrors, fatalAuthOrBilling: false, transientFailure: false };
+      }
     }
   }
 
-  // Secondary public DuckDuckGo HTML fallback (validated strictly via validateSafePublicUrl & fetched live)
-  return fetchDuckDuckGoPublicFallback(
+  // Secondary alternate search provider fallback (DuckDuckGo HTML, safe-URL verified)
+  const ddgSources = await fetchDuckDuckGoPublicFallback(
     strippedQuery || rawQuery,
     allowedDomains,
     specifiedWebsitesOnly
   );
+  if (ddgSources.length > 0) {
+    return { sources: ddgSources, providerErrors, fatalAuthOrBilling, transientFailure: false };
+  }
+  return { sources: [], providerErrors, fatalAuthOrBilling, transientFailure };
+}
+
+export async function searchPermittedWeb(params) {
+  const res = await searchPermittedWebDetailed(params);
+  return res.sources;
 }
 
 /**
@@ -768,31 +794,69 @@ export async function executePermittedResearch({
     searchedCellMap.set(key, prev);
   };
 
+  const providerErrorsSet = new Set();
+  let openRouterBillingBlocked = false;
   const runCellBatch = async (cells, queryBuilder) => {
-    const BATCH_SIZE = 3;
+    const BATCH_SIZE = 2;
+    const retryQueue = [];
     for (let i = 0; i < cells.length; i += BATCH_SIZE) {
       const batch = cells.slice(i, i + BATCH_SIZE);
       const results = await Promise.allSettled(
         batch.map((cell, offset) => {
           const cellQuery = queryBuilder(cell, i + offset);
           recordSearchedCell(cell, cellQuery);
-          return searchPermittedWeb({
+          return searchPermittedWebDetailed({
             query: cellQuery,
             brandContext: `${cell.region} ${cell.segment}`.slice(0, 140),
             allowedDomains,
             specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
             maxResults: 3,
             timeoutMs: 20000,
-          }).then((items) => ({ cell, items }));
+            skipOpenRouter: openRouterBillingBlocked,
+          }).then((res) => ({ cell, cellQuery, ...res }));
         })
       );
       for (const r of results) {
         if (r.status === 'fulfilled') {
-          for (const s of r.value.items || []) {
+          for (const pe of r.value.providerErrors || []) providerErrorsSet.add(pe);
+          if (r.value.fatalAuthOrBilling) openRouterBillingBlocked = true;
+          if (r.value.transientFailure && (r.value.sources || []).length === 0) {
+            retryQueue.push({ cell: r.value.cell, cellQuery: r.value.cellQuery });
+          }
+          for (const s of r.value.sources || []) {
             if (s?.url && !seenSourceUrls.has(s.url)) {
               seenSourceUrls.add(s.url);
               fetchedSources.push(s);
             }
+          }
+        }
+      }
+      if (i + BATCH_SIZE < cells.length && process.env.LLM_OFFLINE_MODE !== 'true') {
+        await new Promise((res) => setTimeout(res, 250));
+      }
+    }
+
+    // Per-cell sequential retry queue for transient 429/5xx/timeouts (skipped if billing/auth blocked)
+    if (!openRouterBillingBlocked && retryQueue.length > 0 && process.env.LLM_OFFLINE_MODE !== 'true') {
+      for (const queued of retryQueue.slice(0, 4)) {
+        await new Promise((res) => setTimeout(res, 900 + Math.floor(Math.random() * 400)));
+        const retried = await searchPermittedWebDetailed({
+          query: queued.cellQuery,
+          brandContext: `${queued.cell.region} ${queued.cell.segment}`.slice(0, 140),
+          allowedDomains,
+          specifiedWebsitesOnly: perm.specifiedWebsitesOnly,
+          maxResults: 3,
+          timeoutMs: 22000,
+        });
+        for (const pe of retried.providerErrors || []) providerErrorsSet.add(pe);
+        if (retried.fatalAuthOrBilling) {
+          openRouterBillingBlocked = true;
+          break;
+        }
+        for (const s of retried.sources || []) {
+          if (s?.url && !seenSourceUrls.has(s.url)) {
+            seenSourceUrls.add(s.url);
+            fetchedSources.push(s);
           }
         }
       }
@@ -825,7 +889,7 @@ export async function executePermittedResearch({
     const afterPass1Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
     const afterPass1Coverage = buildCoverageMatrix({ entityLock, findings: afterPass1Filtered, question, canonicalMappings });
     const stubbornCells = afterPass1Coverage.missingCells.slice(0, 12);
-    if (stubbornCells.length > 0) {
+    if (!openRouterBillingBlocked && stubbornCells.length > 0) {
       await runCellBatch(stubbornCells, (cell) => buildAltCellQuery(cell, svcHint));
     }
 
@@ -833,7 +897,7 @@ export async function executePermittedResearch({
     const afterPass2Filtered = fetchedSources.filter((src) => verifySourceEntityMatch(src, entityLock, { allowOwnProfile: false }).ok);
     const afterPass2Coverage = buildCoverageMatrix({ entityLock, findings: afterPass2Filtered, question, canonicalMappings });
     const stillEmptyCells = afterPass2Coverage.missingCells.slice(0, 6);
-    if (stillEmptyCells.length > 0) {
+    if (!openRouterBillingBlocked && stillEmptyCells.length > 0) {
       await runCellBatch(stillEmptyCells, (cell) => {
         const segTerm = /startup/i.test(cell.segment) ? 'startups' : /enterprise/i.test(cell.segment) ? 'enterprises' : 'SMEs small business';
         return `${cell.region} ${segTerm} AI survey statistics ${searchDateIso.slice(0, 4)}`;
@@ -1312,12 +1376,15 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     else newSourcesCount += 1;
   }
 
-  // Research job contract: 0 verified sources => FAILED with explicit reason, NEVER COMPLETED!
+  // Research job contract: 0 verified sources => FAILED with exact provider error reason, NEVER COMPLETED!
+  const providerErrors = Array.from(providerErrorsSet);
   const isZeroSourceFailure = createdFindings.length === 0;
   const failureReason = isZeroSourceFailure
-    ? searchedCellMap.size > 0
-      ? `0 verified external sources matched entity lock across ${searchedCellMap.size} searched cell(s) (check web-search rate limits/429 or broaden queries).`
-      : '0 verified external sources were retrieved for this research request.'
+    ? providerErrors.length > 0
+      ? `0 verified external sources returned — provider error: ${providerErrors[0]}`
+      : searchedCellMap.size > 0
+        ? `0 verified external sources matched entity lock across ${searchedCellMap.size} searched cell(s).`
+        : '0 verified external sources were retrieved for this research request.'
     : null;
 
   const completedGaps = Array.from(
@@ -1359,6 +1426,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       confirmedBrandFactCount,
       coveredCells: finalCoverage.coveredCells.length,
       totalCells: finalCoverage.totalCells,
+      ...(providerErrors.length ? { providerErrors } : {}),
       ...(failureReason ? { failureReason } : {}),
     },
     correlationId,
@@ -1373,6 +1441,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     findings: createdFindings,
     newSourcesCount,
     duplicateSourcesCount,
+    providerErrors,
     confirmedBrandFactCount,
     entityLock,
     noEvidenceCells,

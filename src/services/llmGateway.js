@@ -273,11 +273,36 @@ export async function generateText({
   throw new Error('AI text generation failed across configured models.');
 }
 
+const webSearchCache = new Map();
+const WEB_SEARCH_CACHE_TTL_MS = 10 * 60_000;
+const WEB_SEARCH_CACHE_MAX = 200;
+
+function getCachedWebSearch(cacheKey) {
+  const hit = webSearchCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > WEB_SEARCH_CACHE_TTL_MS) {
+    webSearchCache.delete(cacheKey);
+    return null;
+  }
+  return hit.value;
+}
+
+function setCachedWebSearch(cacheKey, value) {
+  if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX) {
+    const oldestKey = webSearchCache.keys().next().value;
+    if (oldestKey) webSearchCache.delete(oldestKey);
+  }
+  webSearchCache.set(cacheKey, { ts: Date.now(), value });
+}
+
 /**
- * Uses OpenRouter's native web search plugin (`plugins: [{ id: 'web' }]`) to retrieve live cited
- * public URLs and excerpts without brittle HTML scraping or anti-bot challenges.
+ * Detailed OpenRouter web search returning `{ sources, statusCode, error, fatalAuthOrBilling, transientFailure, cached }`.
+ * - In-memory query cache (10-min TTL)
+ * - Exponential backoff + jitter on HTTP 429 / 5xx (respects Retry-After)
+ * - Immediate stop (zero wasted retries) on HTTP 401/402/403 (auth/credits)
+ * - Logs exact HTTP status codes and provider errors
  */
-export async function searchWebWithOpenRouter({
+export async function searchWebWithOpenRouterDetailed({
   query,
   brandContext = '',
   allowedDomains = [],
@@ -286,11 +311,24 @@ export async function searchWebWithOpenRouter({
   timeoutMs = null,
 }) {
   if (process.env.LLM_OFFLINE_MODE === 'true' || !env.openrouter.apiKey) {
-    return [];
+    return {
+      sources: [],
+      statusCode: null,
+      error: process.env.LLM_OFFLINE_MODE === 'true' ? 'LLM_OFFLINE_MODE enabled' : 'OPENROUTER_API_KEY not configured',
+      fatalAuthOrBilling: false,
+      transientFailure: false,
+      cached: false,
+    };
   }
 
   const cleanQuery = String(query || '').trim().slice(0, 220);
-  if (!cleanQuery) return [];
+  if (!cleanQuery) return { sources: [], statusCode: null, error: 'Empty query', fatalAuthOrBilling: false, transientFailure: false, cached: false };
+
+  const cacheKey = `${cleanQuery.toLowerCase()}|${specifiedWebsitesOnly ? allowedDomains.join(',') : '*'}|${maxResults}`;
+  const cached = getCachedWebSearch(cacheKey);
+  if (cached) {
+    return { ...cached, cached: true };
+  }
 
   const cleanContext = String(brandContext || '').trim().slice(0, 200);
   const domainHint =
@@ -305,96 +343,151 @@ export async function searchWebWithOpenRouter({
   const todayReadable = now.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
   const todayIso = now.toISOString().slice(0, 10);
 
-  const controller = new AbortController();
   const effectiveTimeout = timeoutMs ? Number(timeoutMs) : Math.max(env.openrouter.timeoutMs || 30000, 35000);
-  const timer = setTimeout(() => controller.abort(), effectiveTimeout);
-
-  try {
-    let response = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.openrouter.apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': env.frontendUrl,
-          'X-Title': 'SM Management Research Gateway',
-        },
-        body: JSON.stringify({
-          model: env.openrouter.defaultModel || 'openai/gpt-4o-mini',
-          plugins: [{ id: 'web', max_results: maxResults }],
-          messages: [
-            {
-              role: 'user',
-              content: `Current date: ${todayReadable} (${todayIso}). Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
-Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points. Never cite obsolete 2020–2024 knowledge cutoffs.`,
-            },
-          ],
-          max_tokens: 900,
-        }),
-        signal: controller.signal,
-      });
-      if (response.ok) break;
-      console.warn(`[web-search] HTTP ${response.status} on attempt ${attempt + 1} for query="${cleanQuery.slice(0, 80)}"`);
-      if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
-        await new Promise((r) => setTimeout(r, response.status === 429 ? 900 : 450));
-        continue;
-      }
-      break;
-    }
-
-    if (!response || !response.ok) return [];
-    const data = await response.json().catch(() => ({}));
-    const rawContent = String(data?.choices?.[0]?.message?.content || '');
-    const annotations = data?.choices?.[0]?.message?.annotations || [];
-    const seen = new Set();
-    const sources = [];
-
-    const pushValidUrl = (rawUrl, title, excerptText) => {
-      if (!rawUrl || seen.has(rawUrl)) return;
-      try {
-        const cleanedUrl = String(rawUrl).replace(/[),.;]+$/, '');
-        const parsed = new URL(cleanedUrl);
-        if (!['http:', 'https:'].includes(parsed.protocol)) return;
-        const host = parsed.hostname.toLowerCase();
-        if (specifiedWebsitesOnly && allowedDomains.length > 0) {
-          const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
-          if (!permitted) return;
-        }
-        seen.add(cleanedUrl);
-        sources.push({
-          url: cleanedUrl,
-          hostname: host,
-          title: String(title || host).replace(/\s+/g, ' ').replace(/(?:\.\.\.|…)+$/g, '').trim(),
-          excerpt: String(excerptText || rawContent || '').slice(0, 2200),
-        });
-      } catch {
-        // Ignore malformed URL
-      }
-    };
-
-    for (const ann of annotations) {
-      if (ann?.type !== 'url_citation' || !ann?.url_citation?.url) continue;
-      pushValidUrl(ann.url_citation.url, ann.url_citation.title, ann.url_citation.content || rawContent);
-    }
-
-    // Fallback: parse markdown links or direct URLs emitted in content if annotations list omitted any
-    if (sources.length < maxResults && rawContent) {
-      const mdMatches = [...rawContent.matchAll(/\[([^\]]{3,200})\]\((https?:\/\/[^\s)]+)\)/g)];
-      for (const m of mdMatches) {
-        pushValidUrl(m[2], m[1], rawContent);
-      }
-      const bareMatches = rawContent.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/g) || [];
-      for (const u of bareMatches) {
-        pushValidUrl(u, null, rawContent);
-      }
-    }
-
-    return sources.slice(0, maxResults);
-  } catch (err) {
-    console.warn(`[web-search] Error for query="${cleanQuery.slice(0, 80)}": ${err?.name || 'Error'} ${err?.message || ''}`);
-    return [];
-  } finally {
-    clearTimeout(timer);
+  const modelsToTry = [env.openrouter.defaultModel || 'openai/gpt-4o-mini'];
+  if (env.openrouter.fallbackModel && env.openrouter.fallbackModel !== modelsToTry[0]) {
+    modelsToTry.push(env.openrouter.fallbackModel);
   }
+
+  let lastStatus = null;
+  let lastError = null;
+  let fatalAuthOrBilling = false;
+  let transientFailure = false;
+
+  for (const model of modelsToTry) {
+    if (fatalAuthOrBilling) break;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+      try {
+        const response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${env.openrouter.apiKey}`,
+            'Content-Type': 'application/json',
+            'HTTP-Referer': env.frontendUrl,
+            'X-Title': 'SM Management Research Gateway',
+          },
+          body: JSON.stringify({
+            model,
+            plugins: [{ id: 'web', max_results: maxResults }],
+            messages: [
+              {
+                role: 'user',
+                content: `Current date: ${todayReadable} (${todayIso}). Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
+Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points. Never cite obsolete 2020–2024 knowledge cutoffs.`,
+              },
+            ],
+            max_tokens: 900,
+          }),
+          signal: controller.signal,
+        });
+        lastStatus = response.status;
+
+        if (!response.ok) {
+          const errBody = await response.json().catch(() => ({}));
+          const providerMsg = errBody?.error?.message || response.statusText || 'Request failed';
+          lastError = `OpenRouter HTTP ${response.status}: ${providerMsg}`;
+          console.warn(`[web-search] model=${model} attempt=${attempt + 1} ${lastError} query="${cleanQuery.slice(0, 70)}"`);
+
+          if ([401, 402, 403].includes(response.status)) {
+            fatalAuthOrBilling = true;
+            break;
+          }
+          if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+            transientFailure = true;
+            const retryAfterSec = Number(response.headers?.get?.('retry-after') || 0);
+            const baseMs = retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 5000) : Math.round(1000 * Math.pow(2.2, attempt));
+            const jitterMs = Math.floor(Math.random() * 450);
+            await new Promise((r) => setTimeout(r, baseMs + jitterMs));
+            continue;
+          }
+          transientFailure = response.status === 429 || response.status >= 500;
+          break;
+        }
+
+        const data = await response.json().catch(() => ({}));
+        const rawContent = String(data?.choices?.[0]?.message?.content || '');
+        const annotations = data?.choices?.[0]?.message?.annotations || [];
+        const seen = new Set();
+        const sources = [];
+
+        const pushValidUrl = (rawUrl, title, excerptText) => {
+          if (!rawUrl || seen.has(rawUrl)) return;
+          try {
+            const cleanedUrl = String(rawUrl).replace(/[),.;]+$/, '');
+            const parsed = new URL(cleanedUrl);
+            if (!['http:', 'https:'].includes(parsed.protocol)) return;
+            const host = parsed.hostname.toLowerCase();
+            if (specifiedWebsitesOnly && allowedDomains.length > 0) {
+              const permitted = allowedDomains.some((d) => host === d || host.endsWith(`.${d}`));
+              if (!permitted) return;
+            }
+            seen.add(cleanedUrl);
+            sources.push({
+              url: cleanedUrl,
+              hostname: host,
+              title: String(title || host).replace(/\s+/g, ' ').replace(/(?:\.\.\.|…)+$/g, '').trim(),
+              excerpt: String(excerptText || rawContent || '').slice(0, 2200),
+            });
+          } catch {
+            // Ignore malformed URL
+          }
+        };
+
+        for (const ann of annotations) {
+          if (ann?.type !== 'url_citation' || !ann?.url_citation?.url) continue;
+          pushValidUrl(ann.url_citation.url, ann.url_citation.title, ann.url_citation.content || rawContent);
+        }
+        if (sources.length < maxResults && rawContent) {
+          const mdMatches = [...rawContent.matchAll(/\[([^\]]{3,200})\]\((https?:\/\/[^\s)]+)\)/g)];
+          for (const m of mdMatches) {
+            pushValidUrl(m[2], m[1], rawContent);
+          }
+          const bareMatches = rawContent.match(/https?:\/\/[^\s<>"{}|\\^`[\]]+/g) || [];
+          for (const u of bareMatches) {
+            pushValidUrl(u, null, rawContent);
+          }
+        }
+
+        const out = {
+          sources: sources.slice(0, maxResults),
+          statusCode: response.status,
+          error: null,
+          fatalAuthOrBilling: false,
+          transientFailure: false,
+          cached: false,
+        };
+        if (out.sources.length > 0) setCachedWebSearch(cacheKey, out);
+        return out;
+      } catch (err) {
+        lastError = `OpenRouter error: ${err?.name || 'Error'} ${err?.message || ''}`.trim();
+        transientFailure = true;
+        console.warn(`[web-search] model=${model} attempt=${attempt + 1} ${lastError} query="${cleanQuery.slice(0, 70)}"`);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, Math.round(900 * Math.pow(2, attempt)) + Math.floor(Math.random() * 400)));
+          continue;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  return {
+    sources: [],
+    statusCode: lastStatus,
+    error: lastError,
+    fatalAuthOrBilling,
+    transientFailure,
+    cached: false,
+  };
+}
+
+/**
+ * Backwards-compatible wrapper returning only the verified sources array.
+ */
+export async function searchWebWithOpenRouter(params) {
+  const res = await searchWebWithOpenRouterDetailed(params);
+  return res.sources;
 }

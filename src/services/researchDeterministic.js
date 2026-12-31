@@ -271,9 +271,73 @@ export function renderServicesAndIndustriesSection(brandName, entityLock = {}, p
 }
 
 /**
- * Deterministic read-only echo / audience block (zero DB writes, exact values + counts).
+ * Parses exactly which profile fields a READ_ONLY_ECHO turn asked to repeat back.
+ * Never appends unrequested sections (no Services, no Industries, no Documents, no Next Step).
  */
-export function renderProfileEchoSection(brandName, entityLock = {}, { readOnly = true, includeServices = true } = {}) {
+export function extractRequestedEchoFields(messageText) {
+  const raw = String(messageText || '');
+  const fields = {
+    officialDomain: /\b(?:domain|website|site|url)\b/i.test(raw),
+    segments: /\b(?:segments?|audience|customers?|smbs?|startups?|enterprises?)\b/i.test(raw),
+    regions: /\b(?:regions?|markets?|geograph(?:y|ies)|countr(?:y|ies)|india|uae|uk|usa|australia)\b/i.test(raw),
+    services: /\b(?:services?|offerings?|solutions?)\b/i.test(raw),
+    industries: /\b(?:industries?|verticals?|sectors?)\b/i.test(raw),
+    documents: /\b(?:docs?|documents?|uploads?|files?)\b/i.test(raw),
+  };
+  const anyNamed = Object.values(fields).some(Boolean);
+  if (!anyNamed) {
+    return { officialDomain: true, segments: true, regions: true, services: false, industries: false, documents: false };
+  }
+  return fields;
+}
+
+/**
+ * Deterministic read-only echo / audience block (zero DB writes, exact values + counts).
+ * When readOnly=true and requestedFields is given, returns ONLY requested fields — NO Services, NO Next Step!
+ */
+export function renderProfileEchoSection(
+  brandName,
+  entityLock = {},
+  { readOnly = true, includeServices = false, requestedFields = null } = {}
+) {
+  if (readOnly && requestedFields) {
+    const parts = [
+      `Exact recorded values in **${brandName}**'s Brand Brain (read-only — no changes were saved):`,
+    ];
+    if (requestedFields.officialDomain) {
+      parts.push(entityLock.officialDomain ? `**Official Website:** \`${entityLock.officialDomain}\`` : '**Official Website:** Not confirmed yet.');
+    }
+    if (requestedFields.segments) {
+      parts.push(
+        entityLock.segments?.length
+          ? `**Target Segments (${entityLock.segments.length}):**\n${entityLock.segments.map((s, i) => `${i + 1}. **${s}**`).join('\n')}`
+          : '**Target Segments (0):** None confirmed yet.'
+      );
+    }
+    if (requestedFields.regions) {
+      parts.push(
+        entityLock.regions?.length
+          ? `**Target Regions (${entityLock.regions.length}):**\n${entityLock.regions.map((r, i) => `${i + 1}. **${r}**`).join('\n')}`
+          : '**Target Regions (0):** None confirmed yet.'
+      );
+    }
+    if (requestedFields.services) {
+      parts.push(
+        entityLock.services?.length
+          ? `**Confirmed Services (${entityLock.services.length}):**\n${entityLock.services.map((s, i) => `${i + 1}. **${s}**`).join('\n')}`
+          : '**Confirmed Services (0):** None confirmed yet.'
+      );
+    }
+    if (requestedFields.industries) {
+      parts.push(
+        entityLock.industries?.length
+          ? `**Industries / Solutions Served (${entityLock.industries.length}):**\n${entityLock.industries.map((ind) => `- ${ind}`).join('\n')}`
+          : '**Industries / Solutions Served (0):** None confirmed yet.'
+      );
+    }
+    return parts.join('\n\n');
+  }
+
   const parts = [
     readOnly
       ? `Here is the exact recorded profile in **${brandName}**'s Brand Brain (read-only — no changes were saved):`
@@ -289,7 +353,9 @@ export function renderProfileEchoSection(brandName, entityLock = {}, { readOnly 
   if (includeServices && entityLock.serviceTitles?.length) {
     parts.push(`**Confirmed Services (${entityLock.serviceTitles.length}):** ${entityLock.serviceTitles.join(', ')}`);
   }
-  parts.push(`**Next Step:** Say *"research demand for our services across our target segments and regions"* to check demand across these exact segments and regions.`);
+  if (!readOnly) {
+    parts.push(`**Next Step:** Say "research demand for our services across our target segments and regions" to check demand across these exact segments and regions.`);
+  }
   return parts.join('\n\n');
 }
 
@@ -329,6 +395,8 @@ export function renderCoverageScopeHeader({
  */
 export function validateAgencyOutput({
   text,
+  mode = null,
+  requestedEchoFields = null,
   entityLock = {},
   reconciliation = null,
   coverage = null,
@@ -338,6 +406,22 @@ export function validateAgencyOutput({
 }) {
   const raw = String(text || '');
   const violations = [];
+
+  // 0. Strict READ_ONLY_ECHO section whitelist (no Services, Industries, Documents, or Next Step unless explicitly asked!)
+  if (mode === ROUTER_INTENTS.READ_ONLY_ECHO) {
+    if (/\*\*Next Step:\*\*/i.test(raw)) {
+      violations.push({ code: 'ECHO_EXTRA_SECTIONS', detail: 'READ_ONLY_ECHO must not include Next Step' });
+    }
+    if (!requestedEchoFields?.services && /\*\*(?:Confirmed\s+)?Services\b/i.test(raw)) {
+      violations.push({ code: 'ECHO_EXTRA_SECTIONS', detail: 'READ_ONLY_ECHO must not include unrequested Services section' });
+    }
+    if (!requestedEchoFields?.industries && /\*\*Industries\b/i.test(raw)) {
+      violations.push({ code: 'ECHO_EXTRA_SECTIONS', detail: 'READ_ONLY_ECHO must not include unrequested Industries section' });
+    }
+    if (!requestedEchoFields?.documents && /\*\*Documents\b/i.test(raw)) {
+      violations.push({ code: 'ECHO_EXTRA_SECTIONS', detail: 'READ_ONLY_ECHO must not include unrequested Documents section' });
+    }
+  }
 
   // 1. Domain exactness (no truncated root or altered hyphenated domain when officialDomain is known)
   if (entityLock.officialDomain) {
@@ -405,9 +489,16 @@ export function validateAgencyOutput({
     violations.push({ code: 'TRUNCATED_CITATION_TITLE', detail: 'Citation link text ends in ellipsis' });
   }
 
-  // 6. No raw markdown fragments in body (ATX headers leaked from scraped summaries or unbalanced bold tokens)
+  // 6. No raw markdown fragments in body (ATX headers, malformed table pipes, nested *"..."* asterisks, or unbalanced **)
   if (/(?:^|\n)\s*-\s+#{1,4}\s+|:\s+#{1,4}\s+/.test(raw) || /Published On [A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}\s+at\s+\d{1,2}:\d{2}/i.test(raw)) {
     violations.push({ code: 'RAW_MARKDOWN_FRAGMENT', detail: 'Detected raw scraped heading or publish-date prefix in output' });
+  }
+  const tableLines = raw.split('\n').filter((l) => /^\s*\|.*\|\s*$/.test(l));
+  if (tableLines.length > 0 && !raw.split('\n').some((l) => /^\s*\|[\s:-]+\|/.test(l))) {
+    violations.push({ code: 'MALFORMED_TABLE_PIPES', detail: 'Table pipe rows detected without valid GFM separator line' });
+  }
+  if (/\*"[^"]*"\*/.test(raw)) {
+    violations.push({ code: 'RAW_MARKDOWN_STARS', detail: 'Detected literal *"..."* markup leaking into prose' });
   }
   const boldCount = (raw.match(/\*\*/g) || []).length;
   if (boldCount % 2 !== 0) {

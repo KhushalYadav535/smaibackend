@@ -117,14 +117,25 @@ function runRouterAndValidatorUnits() {
   assert.ok(renderProfileEchoSection('Sentient Digital', lockMock).includes('read-only'));
   assert.ok(renderCoverageScopeHeader({ jobCoveredCells: 0, totalCells: 15, cumCoveredCells: 14, completedJobCount: 15, newSourcesCount: 0, duplicateSourcesCount: 0, failedReason: '0 sources' }).includes('FAILED'));
 
-  // Output validator catches bad domain, services pollution, truncated citation, raw markdown, unbalanced bold, invented objectives
+  // Output validator catches bad domain, services pollution, truncated citation, raw *", malformed table pipes, echo extra sections
   const badCheck = validateAgencyOutput({
-    text: 'Check https://sentient-digital.in and **Services (2):**\n1. **AI Advisory**\n2. **Healthcare & Life Sciences**\n- **Objectives:** Invented goal.\n- [Cut…](https://example.com)',
+    text: 'Check https://sentient-digital.in and **Services (2):**\n1. **AI Advisory**\n2. **Healthcare & Life Sciences**\n- **Objectives:** Invented goal.\n- [Cut…](https://example.com)\nSay *"research demand"*',
     entityLock: lockMock,
   });
   assert.equal(badCheck.ok, false);
   const codes = new Set(badCheck.violations.map((v) => v.code));
-  assert.ok(codes.has('DOMAIN_ALTERED') && codes.has('SERVICES_POLLUTION') && codes.has('TRUNCATED_CITATION_TITLE') && codes.has('INVENTED_OBJECTIVES_OR_CHANNELS'));
+  assert.ok(codes.has('DOMAIN_ALTERED') && codes.has('SERVICES_POLLUTION') && codes.has('TRUNCATED_CITATION_TITLE') && codes.has('INVENTED_OBJECTIVES_OR_CHANNELS') && codes.has('RAW_MARKDOWN_STARS'));
+
+  const badTableCheck = validateAgencyOutput({ text: '| Region | SMBs |\n| India | Covered (6) |', entityLock: lockMock });
+  assert.ok(badTableCheck.violations.some((v) => v.code === 'MALFORMED_TABLE_PIPES'));
+
+  const badEchoCheck = validateAgencyOutput({
+    text: '**Official Website:** `sentientdigital.in`\n\n**Confirmed Services (5):** AI Advisory\n\n**Next Step:** Do more',
+    mode: ROUTER_INTENTS.READ_ONLY_ECHO,
+    requestedEchoFields: { officialDomain: true, segments: true, regions: true, services: false, industries: false, documents: false },
+    entityLock: lockMock,
+  });
+  assert.ok(badEchoCheck.violations.filter((v) => v.code === 'ECHO_EXTRA_SECTIONS').length >= 2);
 
   // Classifier v2.2 checks
   assert.equal(CLASSIFIER_VERSION, 'v2.2');
@@ -290,14 +301,22 @@ async function runFreshNineQuestionReplay(runNumber) {
       assert.equal(q8.assistantMessage.structuredPayload?.routerIntent, ROUTER_INTENTS.READ_ONLY_ECHO);
       assert.equal(q8.assistantMessage.structuredPayload?.readOnly, true);
       assert.equal(await prisma.brainFact.count({ where: { tenantId: tenant.id, businessId: business.id } }), beforeEchoCount);
+      assert.ok(!/\*\*Confirmed Services|\*\*Services|\*\*Next Step:/i.test(q8.assistantMessage.content), `Q8 echo leaked extra section: ${q8.assistantMessage.content}`);
+      assert.match(q8.assistantMessage.content, /sentientdigital\.in/);
+      assert.match(q8.assistantMessage.content, /Target Segments \(3\)/);
+      assert.match(q8.assistantMessage.content, /Target Regions \(5\)/);
 
       // Q9: Research findings summary — clean titles, exact domain, no invented objectives
       const q9 = await send('What are your research findings?');
       assert.equal(q9.workflow, null);
       assert.equal(q9.assistantMessage.structuredPayload?.routerIntent, ROUTER_INTENTS.SUMMARY_OF_PRIOR);
       assert.match(q9.assistantMessage.content, /sentientdigital\.in/);
-      assert.ok(!/sentient-digital\.in|Initial audience trend framing/i.test(q9.assistantMessage.content));
+      assert.ok(!/sentient-digital\.in|Initial audience trend framing|\*"[^"]*"\*/i.test(q9.assistantMessage.content));
       assert.equal(validateNoTruncatedTitles(q9.assistantMessage.structuredPayload?.researchFindings || []).ok, true);
+      const tblLines = q9.assistantMessage.content.split('\n').filter((l) => /^\s*\|.*\|\s*$/.test(l));
+      if (tblLines.length > 0) {
+        assert.ok(q9.assistantMessage.content.split('\n').some((l) => /^\s*\|[\s:-]+\|/.test(l)), 'GFM table separator missing');
+      }
 
       // Verify output validator gate regen + safe fallback + violation callback
       let loggedCount = 0;

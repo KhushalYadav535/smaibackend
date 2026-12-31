@@ -249,7 +249,7 @@ export function checkGuidelineViolationRequest({ requestText = '', brand = null,
   const refusalMessage =
     `I cannot fulfill that request because it conflicts with **${brandName}**'s Brand Brain guideline(s): **${guidelineSummary}**.\n\n` +
     `Specifically flagged: **${uniqueTerms.join(', ')}** (${violatedCategories.join('; ')}).\n\n` +
-    `**Compliant alternative:** I can draft clear, grounded copy focused on verified brand details instead — for example: *"${brandName}: ${String(confirmedHint).trim().slice(0, 180)}"*. Would you like me to write a post or reply using that compliant framing?`;
+    `**Compliant alternative:** I can draft clear, grounded copy focused on verified brand details instead — for example: "${brandName}: ${String(confirmedHint).trim().slice(0, 180)}". Would you like me to write a post or reply using that compliant framing?`;
 
   return {
     blocked: true,
