@@ -1486,6 +1486,7 @@ export function validateAndCleanServicesSection(text, entityLock = {}) {
   for (const line of lines) {
     const trimmed = line.trim();
     if (/^(?:#{1,4}\s*|\*\*)?(?:confirmed\s+)?services?(?:\s+and\s+offers?)?(?:\s*\([^)]*\))?:?\s*(?:\*\*)?$/i.test(trimmed) ||
+        /\*\*Services\s*(?:\([^)]*\))?:\*\*\s*$/i.test(trimmed) ||
         /\boffers?\s+the\s+following\s+confirmed\s+services?:?\s*$/i.test(trimmed)) {
       inServicesSection = true;
       out.push(line);
@@ -1673,12 +1674,16 @@ export function formatResearchOutputContract({
       ? `${validFindings.length} verified unique source(s) (${displayedFindings.length} listed, ${hiddenCount} hidden)`
       : `${validFindings.length} verified unique source(s) (${displayedFindings.length} listed)`;
 
+  // Pick strongest non-fallback demand signal (never quote legacy "Initial ... framing for:" prompt-echo claims)
+  const leadFinding =
+    displayedFindings.find((f) => !/^(?:Initial\s+.+\s+framing\s+for:|Observed\s+source\s+material\s+from\s+)/i.test(String(f.claim || '').trim())) ||
+    displayedFindings[0];
   const lead =
     directAnswer ||
     (displayedFindings.length > 0
       ? mode === 'CUMULATIVE'
         ? `Cumulative synthesis across **${countPhrase}**${sourceJobCount ? ` pooled from ${sourceJobCount} completed job(s)` : ''} for **${brandName}**${entityLock.officialDomain ? ` (${entityLock.officialDomain})` : ''}: demand centers on AI agents/automation, advisory readiness, and customer operations.${coverageQualifier}`
-        : `Based on **${countPhrase}** for **${brandName}**${entityLock.officialDomain ? ` (${entityLock.officialDomain})` : ''}, the strongest demand signal is: ${displayedFindings[0].claim}.${coverageQualifier}`
+        : `Based on **${countPhrase}** for **${brandName}**${entityLock.officialDomain ? ` (${entityLock.officialDomain})` : ''}, the strongest demand signal is: ${leadFinding.claim}.${coverageQualifier}`
       : `No verified external market-demand sources matched **${brandName}**'s entity lock${entityLock.officialDomain ? ` (${entityLock.officialDomain})` : ''} for "${question}". Wrong-company lookalikes and own-profile pages were excluded.${coverageQualifier}`);
 
   const excludedSummary = Object.entries(excludedReasons)

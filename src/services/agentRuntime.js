@@ -294,6 +294,35 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       });
     }
 
+    if (res.failed || res.job.status === 'FAILED') {
+      const reason = res.failureReason || (res.job.gaps || []).find((g) => /^FAILED:/i.test(g)) || '0 verified external sources returned.';
+      return buildOutputEnvelope({
+        task,
+        agentVersion,
+        status: 'FAILED',
+        deliverableType: 'RESEARCH_FAILED',
+        deliverable: {
+          researchJobId: res.job.id,
+          failureReason: reason,
+          findingsCount: res.findings.length,
+          newSourcesCount: res.newSourcesCount ?? 0,
+          duplicateSourcesCount: res.duplicateSourcesCount ?? 0,
+          gaps: res.job.gaps,
+          entityLock: res.entityLock || ctx.entityLock || null,
+          noEvidenceCells: res.noEvidenceCells || [],
+          canonicalMappings: res.canonicalMappingsObj || null,
+        },
+        rationale: reason,
+        assumptions: res.job.gaps || [],
+        limitations: [reason],
+        qualityChecks: [
+          { check: 'research_permission_enforced', status: 'PASS', detail: 'Permission verified prior to research execution.' },
+          { check: 'zero_source_job_contract', status: 'FAIL', detail: reason },
+        ],
+        downstreamHandoff: [],
+      });
+    }
+
     const topClaim = res.findings[0]?.claim || 'No verified third-party market-demand findings matched the brand entity lock.';
     return buildOutputEnvelope({
       task,
@@ -303,6 +332,8 @@ export async function executeSpecialistTask({ task, workflow, upstreamOutputs = 
       deliverable: {
         researchJobId: res.job.id,
         findingsCount: res.findings.length,
+        newSourcesCount: res.newSourcesCount ?? res.findings.length,
+        duplicateSourcesCount: res.duplicateSourcesCount ?? 0,
         findings: res.findings,
         gaps: res.job.gaps,
         recommendations: res.job.recommendations,

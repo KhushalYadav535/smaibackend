@@ -3,6 +3,7 @@ import { executeSpecialistTask } from './agentRuntime.js';
 import { createNotification, recordAudit } from './auditService.js';
 import { checkStageOnboardingGate } from './onboardingGateService.js';
 import { extractBrandEntityLock, formatResearchOutputContract } from './researchIntelligence.js';
+import { renderCoverageScopeHeader, runOutputValidatorGate } from './researchDeterministic.js';
 
 const activeWorkflowIds = new Set();
 let workerTimer = null;
@@ -658,6 +659,72 @@ export async function runWorkflow(workflowId, correlationId = null) {
         return prisma.workflow.findUnique({ where: { id: wf.id }, include: { tasks: true } });
       }
 
+      // Research job contract: 0-source job MUST fail the workflow explicitly with reason & searched-no-evidence cells
+      if (envelope.status === 'FAILED' && envelope.deliverable_type === 'RESEARCH_FAILED') {
+        const failReason = envelope.deliverable?.failureReason || '0 verified external sources returned.';
+        await prisma.workflowTask.update({
+          where: { id: task.id },
+          data: { status: 'FAILED', outputEnvelope: envelope, errorMessage: failReason, completedAt: new Date() },
+        });
+        await prisma.workflowStep.updateMany({
+          where: { workflowId: wf.id, stepNumber: task.stepOrder },
+          data: { status: 'FAILED', finishedAt: new Date() },
+        });
+        await prisma.workflow.update({
+          where: { id: wf.id },
+          data: {
+            status: 'FAILED',
+            currentStep: `Failed: ${failReason.slice(0, 120)}`,
+            nextAction: 'Retry research when web search is available, or review searched-no-evidence cells.',
+            completedAt: new Date(),
+          },
+        });
+        if (wf.conversationId) {
+          const allBrandJobs = await prisma.researchJob.findMany({
+            where: { tenantId: wf.tenantId, brandId: wf.brandId, status: 'COMPLETED' },
+            include: { findings: true },
+            orderBy: { createdAt: 'desc' },
+            take: 25,
+          });
+          const entityLockFail = envelope.deliverable?.entityLock || extractBrandEntityLock({ brand: wf.brand, business: wf.business || {}, confirmedFacts: [] });
+          const cumFail = formatResearchOutputContract({
+            brandName: wf.brand.name,
+            question: wf.objective,
+            findings: allBrandJobs.flatMap((j) => j.findings || []),
+            entityLock: entityLockFail,
+            canonicalMappings: envelope.deliverable?.canonicalMappings || null,
+          });
+          const header = renderCoverageScopeHeader({
+            jobCoveredCells: 0,
+            totalCells: cumFail.coverage.totalCells,
+            cumCoveredCells: cumFail.coverage.coveredCells.length,
+            completedJobCount: allBrandJobs.length,
+            newSourcesCount: envelope.deliverable?.newSourcesCount ?? 0,
+            duplicateSourcesCount: envelope.deliverable?.duplicateSourcesCount ?? 0,
+            failedReason: failReason,
+          });
+          const gapLines = (envelope.deliverable?.gaps || []).map((g) => `- ${g}`).join('\n');
+          await prisma.conversationMessage.create({
+            data: {
+              tenantId: wf.tenantId,
+              conversationId: wf.conversationId,
+              role: 'AGENCY_MANAGER',
+              content: `${header}\n\n**Research Job Failed (NOT marked COMPLETED):** ${failReason}${gapLines ? `\n\n**Cell Search Log & Gaps:**\n${gapLines}` : ''}\n\n**Next Step:** Retry this research turn or ask for a cumulative summary of prior completed jobs.`,
+              intent: wf.intent,
+              riskClass: 'INFORMATIONAL',
+              structuredPayload: {
+                type: 'WORKFLOW_FAILED',
+                workflowId: wf.id,
+                researchJobId: envelope.deliverable?.researchJobId,
+                links: [{ label: 'Open Agency Activities', path: '/activities', id: wf.id }],
+              },
+              correlationId,
+            },
+          }).catch(() => {});
+        }
+        return prisma.workflow.findUnique({ where: { id: wf.id }, include: { tasks: true } });
+      }
+
       // Persist validated output envelope
       task.status = 'SUCCEEDED';
       task.outputEnvelope = envelope;
@@ -816,11 +883,40 @@ export async function runWorkflow(workflowId, correlationId = null) {
           noEvidenceCells: researchReport.deliverable?.noEvidenceCells || [],
           canonicalMappings: researchReport.deliverable?.canonicalMappings || null,
         });
-        const covScopeLine =
-          contract.coverage.totalCells > 0
-            ? `**Coverage Scope:** This job = **${contract.coverage.coveredCells.length}/${contract.coverage.totalCells}** cells | Cumulative (${allBrandJobs.length} completed job(s)) = **${cumContract.coverage.coveredCells.length}/${cumContract.coverage.totalCells}** cells\n\n`
-            : '';
-        summaryText = `${covScopeLine}${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
+        const scopeHeader = renderCoverageScopeHeader({
+          jobCoveredCells: contract.coverage.coveredCells.length,
+          totalCells: contract.coverage.totalCells,
+          cumCoveredCells: cumContract.coverage.coveredCells.length,
+          completedJobCount: allBrandJobs.length,
+          newSourcesCount: researchReport.deliverable?.newSourcesCount ?? contract.validFindings.length,
+          duplicateSourcesCount: researchReport.deliverable?.duplicateSourcesCount ?? 0,
+        });
+        const candidateText = `${scopeHeader ? `${scopeHeader}\n\n` : ''}${contract.text}${blockedReason ? `\n\nNote: ${blockedReason}` : ''}`;
+        const gated = await runOutputValidatorGate({
+          initialText: candidateText,
+          validateParams: {
+            entityLock,
+            reconciliation: contract.reconciliation,
+            coverage: contract.coverage,
+            findings: contract.validFindings,
+          },
+          onViolation: async ({ attempt, violations }) => {
+            await recordAudit({
+              tenantId: wf.tenantId,
+              businessId: wf.businessId,
+              brandId: wf.brandId,
+              actorType: 'AGENT',
+              action: 'OUTPUT_VALIDATOR_FAILED',
+              objectType: 'CONVERSATION_MESSAGE',
+              objectId: wf.id,
+              outcome: 'FAILED',
+              details: { attempt, intent: 'RESEARCH', violations },
+              correlationId,
+            }).catch(() => {});
+          },
+          fallbackFn: () => `${scopeHeader ? `${scopeHeader}\n\n` : ''}**Direct Answer:** Verified **${contract.validFindings.length}** unique finding(s) for **${wf.brand.name}**${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}. Output validator fell back to deterministic summary; open Brand Brain Research for full source records.`,
+        });
+        summaryText = gated.text;
         if (contract.evidenceLines.length > 0) effectiveEvidence = contract.evidenceLines;
         structuredFindings = contract.validFindings;
         pushDeliverableLink('Open Brand Brain Research', '/brands?tab=research', researchReport.deliverable?.researchJobId || wf.id);

@@ -6,6 +6,18 @@ import { loadImagePartsForAssets } from './assetService.js';
 import { createAndStartWorkflow } from './workflowEngine.js';
 import { getOrCreateResearchPermission, loadCanonicalSourceMappings, searchPermittedWeb } from './researchService.js';
 import { computeBrandReadiness } from './onboardingGateService.js';
+import { recordAudit } from './auditService.js';
+import {
+  isGarbageFallbackClaim,
+  LLM_ROUTER_CONFIDENCE_THRESHOLD,
+  renderDocumentsSection,
+  renderProfileEchoSection,
+  renderServicesAndIndustriesSection,
+  ROUTER_INTENTS,
+  routeResearchChatDeterministically,
+  runOutputValidatorGate,
+  stripRawMarkdownFragments,
+} from './researchDeterministic.js';
 import {
   checkGuidelineViolationRequest,
   extractBrainProhibitedContentFlags,
@@ -63,6 +75,7 @@ const IntentAnalysisSchema = z.object({
     'EXTERNAL_ACTION',
   ]),
   needsClarification: z.boolean(),
+  confidence: z.number().min(0).max(1).optional(),
   clarificationQuestion: z
     .object({
       field: z.string(),
@@ -944,9 +957,39 @@ async function executeHandleAgencyConversationMessage({
     const priorFindingsCount = await prisma.researchFinding.count({
       where: { tenantId, brandId: conversation.brandId },
     });
-    const primaryIntent = classifyPrimaryRouterIntent(messageText, { hasPriorResearch: priorFindingsCount > 0 });
+    const primaryIntent = routeResearchChatDeterministically(messageText, { hasPriorResearch: priorFindingsCount > 0 });
+    const gateDeterministicReply = async (rawText, { intentLabel, coverage = null, reconciliation = null, findings = null, fallbackText = null }) =>
+      runOutputValidatorGate({
+        initialText: rawText,
+        validateParams: {
+          entityLock,
+          reconciliation,
+          coverage,
+          findings,
+          confirmedFacts: ctx.confirmedFacts || [],
+          threadMessages: conversation.messages || [],
+        },
+        onViolation: async ({ attempt, violations }) => {
+          await recordAudit({
+            tenantId,
+            businessId: conversation.businessId,
+            brandId: conversation.brandId,
+            actorId: userId,
+            actorType: 'AGENT',
+            action: 'OUTPUT_VALIDATOR_FAILED',
+            objectType: 'CONVERSATION_MESSAGE',
+            objectId: conversation.id,
+            outcome: 'FAILED',
+            details: { attempt, intent: intentLabel, violations },
+            correlationId,
+          }).catch(() => {});
+        },
+        fallbackFn: () =>
+          fallbackText ||
+          renderProfileEchoSection(ctx.brand.name, entityLock, { readOnly: true, includeServices: true }),
+      });
 
-    if (primaryIntent?.kind === 'META_SUFFICIENCY') {
+    if (primaryIntent?.kind === ROUTER_INTENTS.META_SUFFICIENCY) {
       const [allDocs, storedJobs, canonicalMappings] = await Promise.all([
         prisma.knowledgeDocument.findMany({
           where: { tenantId, businessId: conversation.businessId, brandId: conversation.brandId },
@@ -1052,22 +1095,23 @@ async function executeHandleAgencyConversationMessage({
         );
       }
 
+      const docsRendered = renderDocumentsSection(ctx.brand.name, allDocs);
       const verdictLead =
         primaryIntent.focus === 'DOCUMENTS'
-          ? `**Direct Answer:** I have access to **${allDocs.length} document(s)** for **${ctx.brand.name}** (**${confirmedDocs.length} CONFIRMED**, **${extractedDocs.length} EXTRACTED**).`
+          ? docsRendered.summary
           : isResearchSufficient
             ? `**Direct Answer:** Yes — both Brand Brain readiness gates and research coverage across target regions/segments are satisfied (**${validStored.length} verified unique source(s)**; matrix sum ${coverage.matrixSum} mapped + ${coverage.unmappedTotal} unmapped = ${validStored.length}).`
             : `**Direct Answer:** **No — not yet sufficient**${asksSatisfaction ? ' to finalize strategy without filling explicit gaps' : ''} (Brain fact count alone does not mean research coverage is complete). You have **${validStored.length} verified unique source(s)** (${coverage.matrixSum} mapped to target region×segment cells, ${coverage.unmappedTotal} unmapped; ${excludedCount} excluded separately, ${duplicateCount} duplicate(s) removed across ${storedJobs.length} completed job(s)), **${ctx.confirmedFacts.length} confirmed Brain fact(s)**, and **${allDocs.length} document(s)** (**${confirmedDocs.length} CONFIRMED**, **${extractedDocs.length} EXTRACTED**).`;
 
-      const replyText = [
+      const replyTextRaw = [
         verdictLead,
-        primaryIntent.focus === 'DOCUMENTS' ? `**Documents (${allDocs.length} total — ${confirmedDocs.length} CONFIRMED, ${extractedDocs.length} EXTRACTED):**\n${docListBlock}` : '',
+        primaryIntent.focus === 'DOCUMENTS' ? docsRendered.block : '',
         coverage.markdownTable ? `**Research Coverage Matrix (Region × Segment):**\n${coverage.markdownTable}` : '',
         researchGapLines.length ? `**Research Evidence Gaps:**\n${researchGapLines.join('\n')}` : '',
         `**Brand Identity & Official Website:** ${entityLock.brandName}${entityLock.officialDomain ? ` — \`${entityLock.officialDomain}\`` : ' (website domain not yet confirmed)'}${entityLock.segments.length ? ` | **Segments (${entityLock.segments.length}):** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? ` | **Regions (${entityLock.regions.length}):** ${entityLock.regions.join(', ')}` : ''}`,
         `**Services (${entityLock.services.length} confirmed):**\n${serviceList}${industryList ? `\n\n**Industries / Solutions Served (${entityLock.industries.length} — separate from Services):**\n${industryList}` : ''}`,
         primaryIntent.focus !== 'DOCUMENTS'
-          ? `**Documents (${allDocs.length} total — ${confirmedDocs.length} CONFIRMED, ${extractedDocs.length} EXTRACTED):**\n${docListBlock}\n\n**Fact Titles:**\n- **Confirmed facts:** ${confirmedFactTitles.slice(0, 12).join(', ') || 'None'}${pendingFactTitles.length ? `\n- **EXTRACTED (not yet confirmed):** ${pendingFactTitles.slice(0, 8).join(', ')}` : ''}`
+          ? `${docsRendered.block}\n\n**Fact Titles:**\n- **Confirmed facts:** ${confirmedFactTitles.slice(0, 12).join(', ') || 'None'}${pendingFactTitles.length ? `\n- **EXTRACTED (not yet confirmed):** ${pendingFactTitles.slice(0, 8).join(', ')}` : ''}`
           : '',
         `**Readiness Gates:**\n- **Ready:** ${readyGates.join(', ') || 'None yet'}\n${missingLines.length ? missingLines.join('\n') : '- All onboarding readiness gates are satisfied.'}`,
         `**Next Step:** ${
@@ -1076,18 +1120,26 @@ async function executeHandleAgencyConversationMessage({
             : 'Everything is covered — proceed to generate your Marketing Strategy or Campaign Brief.'
         }`,
       ].filter(Boolean).join('\n\n');
+      const gatedMeta = await gateDeterministicReply(replyTextRaw, {
+        intentLabel: ROUTER_INTENTS.META_SUFFICIENCY,
+        coverage,
+        findings: validStored,
+        fallbackText: `${verdictLead}\n\n${docsRendered.block}`,
+      });
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
           tenantId,
           conversationId: conversation.id,
           role: 'AGENCY_MANAGER',
-          content: replyText,
+          content: gatedMeta.text,
           intent: 'GENERAL_QUESTION',
           riskClass: 'INFORMATIONAL',
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
-            routerIntent: 'META_SUFFICIENCY',
+            routerIntent: ROUTER_INTENTS.META_SUFFICIENCY,
+            validatorStatus: gatedMeta.validatorStatus,
+            validatorViolations: gatedMeta.violations,
             coverage,
             links: [
               { label: 'Open Brand Brain', path: '/brands' },
@@ -1110,7 +1162,11 @@ async function executeHandleAgencyConversationMessage({
         }),
         loadCanonicalSourceMappings({ tenantId, brandId: conversation.brandId }),
       ]);
-      const allStoredFindings = storedJobs.flatMap((j) => j.findings || []);
+      const allStoredFindingsRaw = storedJobs.flatMap((j) => j.findings || []);
+      // Filter legacy prompt-echo fallback claims and strip raw scraped markdown fragments before deterministic rendering
+      const allStoredFindings = allStoredFindingsRaw
+        .filter((f) => !isGarbageFallbackClaim(f.claim))
+        .map((f) => ({ ...f, summary: stripRawMarkdownFragments(f.summary || '', 320) }));
       const allRecs = storedJobs.flatMap((j) => (Array.isArray(j.recommendations) ? j.recommendations : []));
       const parsedNoEvidence = parseNoEvidenceGaps(storedJobs.flatMap((j) => (Array.isArray(j.gaps) ? j.gaps : [])));
 
@@ -1145,19 +1201,27 @@ async function executeHandleAgencyConversationMessage({
         confirmedFacts: ctx.confirmedFacts || [],
         threadMessages: conversation.messages || [],
       });
-      const validatedSummaryText = objChanGuard.text;
+      const gatedSummary = await gateDeterministicReply(objChanGuard.text, {
+        intentLabel: ROUTER_INTENTS.SUMMARY_OF_PRIOR,
+        coverage: contract.coverage,
+        reconciliation: contract.reconciliation,
+        findings: contract.validFindings,
+        fallbackText: `${renderProfileEchoSection(ctx.brand.name, entityLock, { readOnly: true, includeServices: true })}\n\n**Source Count Reconciliation:** ${contract.reconciliation.total} verified unique = ${contract.reconciliation.listed} listed + ${contract.reconciliation.hidden} hidden | Matrix sum: ${contract.reconciliation.matrixSum} mapped + ${contract.reconciliation.unmappedTotal} unmapped = ${contract.reconciliation.total} | Excluded separately: ${contract.reconciliation.excludedCount} | Duplicates removed: ${contract.reconciliation.duplicateCount}`,
+      });
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
           tenantId,
           conversationId: conversation.id,
           role: 'AGENCY_MANAGER',
-          content: validatedSummaryText,
+          content: gatedSummary.text,
           intent: 'GENERAL_QUESTION',
           riskClass: 'INFORMATIONAL',
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
-            routerIntent: 'SUMMARY_OF_PRIOR',
+            routerIntent: ROUTER_INTENTS.SUMMARY_OF_PRIOR,
+            validatorStatus: gatedSummary.validatorStatus,
+            validatorViolations: gatedSummary.violations,
             completeness: completenessCheck,
             researchFindings: contract.validFindings.map((f) => ({
               claim: f.claim,
@@ -1293,38 +1357,33 @@ async function executeHandleAgencyConversationMessage({
       return { userMessage, assistantMessage: assistantMsg, workflow: null };
     }
 
-    if (primaryIntent?.kind === 'GENERAL_QUESTION' && ['AUDIENCE', 'PROFILE'].includes(primaryIntent.brainFirstFocus)) {
-      const isProfileRead = primaryIntent.brainFirstFocus === 'PROFILE';
-      const replyText = [
-        isProfileRead
-          ? `Here is the exact recorded profile in **${ctx.brand.name}**'s Brand Brain (read-only — no changes were saved):`
-          : `Here is the confirmed target audience recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:`,
-        entityLock.officialDomain ? `**Official Website:** \`${entityLock.officialDomain}\`` : '',
-        entityLock.segments.length
-          ? `**Target Segments (${entityLock.segments.length}):**\n${entityLock.segments.map((s, i) => `${i + 1}. **${s}**`).join('\n')}`
-          : '**Target Segments:** None confirmed yet.',
-        entityLock.regions.length
-          ? `**Target Regions (${entityLock.regions.length}):**\n${entityLock.regions.map((r, i) => `${i + 1}. **${r}**`).join('\n')}`
-          : '**Target Regions:** None confirmed yet.',
-        isProfileRead && entityLock.serviceTitles.length
-          ? `**Confirmed Services (${entityLock.serviceTitles.length}):** ${entityLock.serviceTitles.join(', ')}`
-          : '',
-        `**Next Step:** Say *"research demand for our services across our target segments and regions"* to check demand across these exact segments and regions.`,
-      ].filter(Boolean).join('\n\n');
+    if (primaryIntent?.kind === ROUTER_INTENTS.READ_ONLY_ECHO || (primaryIntent?.kind === ROUTER_INTENTS.GENERAL_QUESTION && ['AUDIENCE', 'PROFILE'].includes(primaryIntent.brainFirstFocus))) {
+      const isEcho = primaryIntent.kind === ROUTER_INTENTS.READ_ONLY_ECHO;
+      const isProfileRead = isEcho || primaryIntent.brainFirstFocus === 'PROFILE';
+      const replyRaw = renderProfileEchoSection(ctx.brand.name, entityLock, {
+        readOnly: isProfileRead,
+        includeServices: isProfileRead,
+      });
+      const gatedEcho = await gateDeterministicReply(replyRaw, {
+        intentLabel: isEcho ? ROUTER_INTENTS.READ_ONLY_ECHO : ROUTER_INTENTS.GENERAL_QUESTION,
+        fallbackText: replyRaw,
+      });
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
           tenantId,
           conversationId: conversation.id,
           role: 'AGENCY_MANAGER',
-          content: replyText,
-          intent: 'GENERAL_QUESTION',
+          content: gatedEcho.text,
+          intent: isEcho ? 'READ_ONLY_ECHO' : 'GENERAL_QUESTION',
           riskClass: 'INFORMATIONAL',
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
-            routerIntent: 'GENERAL_QUESTION',
+            routerIntent: isEcho ? ROUTER_INTENTS.READ_ONLY_ECHO : ROUTER_INTENTS.GENERAL_QUESTION,
             brainFirstFocus: primaryIntent.brainFirstFocus,
             readOnly: true,
+            validatorStatus: gatedEcho.validatorStatus,
+            validatorViolations: gatedEcho.violations,
             links: [{ label: 'Open Brand Brain', path: '/brands' }],
           },
           correlationId,
@@ -1333,36 +1392,27 @@ async function executeHandleAgencyConversationMessage({
       return { userMessage, assistantMessage: assistantMsg, workflow: null };
     }
 
-    if (primaryIntent?.kind === 'GENERAL_QUESTION' && primaryIntent.brainFirstFocus === 'SERVICES') {
-      const confirmedServices = entityLock.services;
-      const confirmedIndustries = entityLock.industries || [];
-      const pendingServices = (ctx.pendingFacts || [])
-        .map((f) => ({ title: cleanFactLabel(f.title), value: cleanFactLabel(f.value) }))
-        .filter((f) => f.title && f.value && !(isSectionHeadingJunk(f.title) && isSectionHeadingJunk(f.value)) && !isSectionHeadingJunk(f.value))
-        .slice(0, 6)
-        .map((f) => (isSectionHeadingJunk(f.title) ? f.value : `${f.title}: ${f.value}`));
-      const serviceText = confirmedServices.length
-        ? confirmedServices.map((s, i) => `${i + 1}. **${s}**`).join('\n')
-        : 'No confirmed services are recorded separately in Brand Brain yet.';
-      const industryText = confirmedIndustries.length
-        ? `\n\n**Industries / Solutions Served (${confirmedIndustries.length} — separate from Services):**\n${confirmedIndustries.map((ind) => `- ${ind}`).join('\n')}`
-        : '';
-      const pendingNote = pendingServices.length
-        ? `\n\n**EXTRACTED (not yet confirmed):**\n${pendingServices.map((s) => `- ${s}`).join('\n')}`
-        : '';
-      const replyText = `Here are the confirmed services recorded in **${ctx.brand.name}**'s Brand Brain${entityLock.officialDomain ? ` (\`${entityLock.officialDomain}\`)` : ''}:\n\n**Services (${confirmedServices.length} confirmed):**\n${serviceText}${industryText}${pendingNote}${entityLock.segments.length ? `\n\n**Target Segments (${entityLock.segments.length}):** ${entityLock.segments.join(', ')}` : ''}${entityLock.regions.length ? `\n**Target Regions (${entityLock.regions.length}):** ${entityLock.regions.join(', ')}` : ''}\n\n**Next Step:** Ask to research demand mapped to these services, or let me know if any service or industry needs updating.`;
+    if (primaryIntent?.kind === ROUTER_INTENTS.GENERAL_QUESTION && primaryIntent.brainFirstFocus === 'SERVICES') {
+      const replyRaw = renderServicesAndIndustriesSection(ctx.brand.name, entityLock, ctx.pendingFacts || []);
+      const gatedServices = await gateDeterministicReply(replyRaw, {
+        intentLabel: ROUTER_INTENTS.GENERAL_QUESTION,
+        fallbackText: replyRaw,
+      });
 
       const assistantMsg = await prisma.conversationMessage.create({
         data: {
           tenantId,
           conversationId: conversation.id,
           role: 'AGENCY_MANAGER',
-          content: replyText,
+          content: gatedServices.text,
           intent: 'GENERAL_QUESTION',
           riskClass: 'INFORMATIONAL',
           structuredPayload: {
             type: 'CONSULTATIVE_REPLY',
-            routerIntent: 'GENERAL_QUESTION',
+            routerIntent: ROUTER_INTENTS.GENERAL_QUESTION,
+            brainFirstFocus: 'SERVICES',
+            validatorStatus: gatedServices.validatorStatus,
+            validatorViolations: gatedServices.violations,
             links: [{ label: 'Open Brand Brain', path: '/brands' }],
           },
           correlationId,
@@ -1429,6 +1479,17 @@ ROUTING RULES (Progressive Discovery v2.0 + Consultative Mode):
       });
 
   let analysis = analysisRes.data;
+  // Deterministic confidence threshold + question/echo guard on LLM fallback classifier:
+  // LLM fallback may NEVER route questions, read-only requests, or low-confidence guesses into PROFILE_UPDATE!
+  if (!regenerateReply && analysis.intent === 'PROFILE_UPDATE') {
+    const lowConf = analysis.confidence !== undefined && analysis.confidence < LLM_ROUTER_CONFIDENCE_THRESHOLD;
+    const looksQuestionOrEcho =
+      /\?|\b(?:repeat|read\s+back|echo|change\s+(?:or\s+add\s+)?nothing|do\s+not\s+(?:change|add|save|update))\b/i.test(messageText) ||
+      /^(?:who|what|which|where|when|how|list|show|tell\s+me)\b/i.test(String(messageText || '').trim());
+    if (lowConf || looksQuestionOrEcho) {
+      analysis = { ...analysis, intent: 'GENERAL_QUESTION', riskClass: 'INFORMATIONAL', needsClarification: false, clarificationQuestion: null };
+    }
+  }
   if (skipClarification && analysis.needsClarification) {
     analysis = { ...analysis, needsClarification: false, clarificationQuestion: null };
   }

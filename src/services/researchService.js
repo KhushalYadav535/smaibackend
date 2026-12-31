@@ -18,6 +18,7 @@ import {
   validateNoTruncatedTitles,
   verifySourceEntityMatch,
 } from './researchIntelligence.js';
+import { stripRawMarkdownFragments } from './researchDeterministic.js';
 
 /**
  * Loads durable canonical source mappings keyed by brandId + normalizedUrl from AuditLog.
@@ -768,7 +769,7 @@ export async function executePermittedResearch({
   };
 
   const runCellBatch = async (cells, queryBuilder) => {
-    const BATCH_SIZE = 4;
+    const BATCH_SIZE = 3;
     for (let i = 0; i < cells.length; i += BATCH_SIZE) {
       const batch = cells.slice(i, i + BATCH_SIZE);
       const results = await Promise.allSettled(
@@ -969,7 +970,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           ? prioritizedSources.slice(0, 30).map((src) => ({
               claim: sanitizeStoredTitle(src.title, src.hostname),
               summary:
-                snapSnippetToWordBoundaries(src.excerpt || '', 320) ||
+                stripRawMarkdownFragments(src.excerpt || '', 320) ||
                 `Verified external source retrieved from ${src.hostname}.`,
               source_url: src.url,
               source_title: sanitizeStoredTitle(src.title, src.hostname),
@@ -977,26 +978,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
               confidence: 'MEDIUM',
               limitations: ['Excerpt captured directly from verified web search result (word-boundary normalized).'],
             }))
-          : [
-              {
-                claim: `Directional ${category.toLowerCase().replace('_', ' ')} summary from Brand Brain`,
-                summary:
-                  confirmedBrandFacts.length > 0
-                    ? `No live third-party market-demand sources matched entity lock; grounded in confirmed Brand Brain facts (${snapSnippetToWordBoundaries(confirmedBrandFacts.map((f) => `${f.title}: ${f.value}`).join('; '), 260)}).`
-                    : `No live external URLs were provided; synthesized directional insights from confirmed brand context only.`,
-                source_url: confirmedBrandFacts.length > 0 ? 'internal://brand-brain' : 'internal://brain-and-domain-synthesis',
-                source_title: confirmedBrandFacts.length > 0 ? 'Confirmed Brand Brain Facts' : 'Confirmed Brand Brain Context',
-                publisher:
-                  confirmedBrandFacts.length > 0
-                    ? 'Verified Internal Brand Brain (No external web source)'
-                    : 'Agency Domain Synthesis (No live web fetch)',
-                confidence: 'LOW',
-                limitations:
-                  confirmedBrandFactCount > 0
-                    ? [`Live external web search returned no verified third-party sources matching entity lock; directional context used ${confirmedBrandFactCount} confirmed Brand Brain fact(s).`]
-                    : ['Live external web search returned no verified sources and 0 confirmed Brand Brain facts exist for this brand.'],
-              },
-            ],
+          : [],
       gaps:
         usableSources.length === 0
           ? confirmedBrandFactCount > 0
@@ -1085,7 +1067,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       ? ['Low topical overlap with the exact query terms; verify relevance before citing.']
       : [];
     const cleanTitle = sanitizeStoredTitle(f.source_title, matchedSrc?.title || f.publisher || 'Source');
-    const cleanSummary = snapSnippetToWordBoundaries(f.summary, 420) || f.summary;
+    const cleanSummary = stripRawMarkdownFragments(f.summary, 420) || snapSnippetToWordBoundaries(f.summary, 420);
     const titleCheck = validateNoTruncatedTitles([{ sourceTitle: cleanTitle }]);
     if (!titleCheck.ok) continue;
     const created = await prisma.researchFinding.create({
@@ -1125,7 +1107,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
           researchJobId: job.id,
           brandId,
           claim: fullTitle,
-          summary: snapSnippetToWordBoundaries(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
+          summary: stripRawMarkdownFragments(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
           sourceUrl: src.url,
           sourceTitle: fullTitle,
           publisher: src.hostname || src.url,
@@ -1226,7 +1208,7 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
               researchJobId: job.id,
               brandId,
               claim: fullTitle,
-              summary: snapSnippetToWordBoundaries(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
+              summary: stripRawMarkdownFragments(src.excerpt || '', 320) || `Verified external source retrieved from ${src.hostname}.`,
               sourceUrl: src.url,
               sourceTitle: fullTitle,
               publisher: src.hostname || src.url,
@@ -1307,18 +1289,51 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
       coverageGapLines.push(`No verified market-demand evidence found yet for segment(s): ${finalCoverage.missingSegments.join(', ')}.`);
     }
   }
+  // Compute new vs duplicate counts against previously stored external sources for this brand
+  const existingStoredRows = await prisma.researchFinding.findMany({
+    where: {
+      tenantId,
+      brandId,
+      researchJobId: { not: job.id },
+      sourceUrl: { startsWith: 'http' },
+    },
+    select: { sourceUrl: true },
+  });
+  const storedUrlSet = new Set(existingStoredRows.map((r) => normalizeCanonicalUrl(r.sourceUrl)).filter(Boolean));
+  let newSourcesCount = 0;
+  let duplicateSourcesCount = 0;
+  const seenJobNorm = new Set();
+  for (const cf of createdFindings) {
+    if (!/^https?:\/\//i.test(String(cf.sourceUrl || ''))) continue;
+    const norm = normalizeCanonicalUrl(cf.sourceUrl);
+    if (!norm || seenJobNorm.has(norm)) continue;
+    seenJobNorm.add(norm);
+    if (storedUrlSet.has(norm)) duplicateSourcesCount += 1;
+    else newSourcesCount += 1;
+  }
+
+  // Research job contract: 0 verified sources => FAILED with explicit reason, NEVER COMPLETED!
+  const isZeroSourceFailure = createdFindings.length === 0;
+  const failureReason = isZeroSourceFailure
+    ? searchedCellMap.size > 0
+      ? `0 verified external sources matched entity lock across ${searchedCellMap.size} searched cell(s) (check web-search rate limits/429 or broaden queries).`
+      : '0 verified external sources were retrieved for this research request.'
+    : null;
+
   const completedGaps = Array.from(
     new Set([
+      ...(failureReason ? [`FAILED: ${failureReason}`] : []),
       ...partialErrorGaps,
       ...coverageGapLines,
       ...(brainFactGap ? [brainFactGap] : []),
       ...(disambigGap ? [disambigGap] : []),
     ])
   );
+  const finalStatus = isZeroSourceFailure ? 'FAILED' : 'COMPLETED';
   const completedJob = await prisma.researchJob.update({
     where: { id: job.id },
     data: {
-      status: 'COMPLETED',
+      status: finalStatus,
       gaps: completedGaps,
       recommendations: (result.data.recommendations || []).map(sanitizeCutoffDates),
       completedAt: new Date(),
@@ -1332,18 +1347,32 @@ ${activeSkill?.instructions ? `\nActive Skill (${activeSkill.code} v${activeSkil
     brandId,
     actorId: userId,
     actorType: userId ? 'USER' : 'AGENT',
-    action: 'RESEARCH_JOB_EXECUTED',
+    action: isZeroSourceFailure ? 'RESEARCH_JOB_FAILED' : 'RESEARCH_JOB_EXECUTED',
     objectType: 'RESEARCH_JOB',
     objectId: completedJob.id,
-    details: { category, findingsCount: createdFindings.length, confirmedBrandFactCount, coveredCells: finalCoverage.coveredCells.length, totalCells: finalCoverage.totalCells },
+    outcome: isZeroSourceFailure ? 'FAILED' : 'SUCCEEDED',
+    details: {
+      category,
+      findingsCount: createdFindings.length,
+      newSourcesCount,
+      duplicateSourcesCount,
+      confirmedBrandFactCount,
+      coveredCells: finalCoverage.coveredCells.length,
+      totalCells: finalCoverage.totalCells,
+      ...(failureReason ? { failureReason } : {}),
+    },
     correlationId,
   });
 
   const canonicalMappingsObj = Object.fromEntries(canonicalMappings.entries());
   return {
     allowed: true,
+    failed: isZeroSourceFailure,
+    failureReason,
     job: completedJob,
     findings: createdFindings,
+    newSourcesCount,
+    duplicateSourcesCount,
     confirmedBrandFactCount,
     entityLock,
     noEvidenceCells,

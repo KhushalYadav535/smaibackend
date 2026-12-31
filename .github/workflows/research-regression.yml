@@ -1,0 +1,37 @@
+name: Research Regression Deploy Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  regression-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npx prisma generate
+      - name: Syntax check core research & orchestration modules
+        run: |
+          node --check src/services/researchDeterministic.js
+          node --check src/services/researchIntelligence.js
+          node --check src/services/researchService.js
+          node --check src/services/agencyManagerService.js
+          node --check src/services/agentRuntime.js
+          node --check src/services/workflowEngine.js
+          node --check src/services/llmGateway.js
+          node --check scripts/research-regression-gate.mjs
+      - name: Deterministic router, sanitizer & validator unit matrix
+        run: npm run test:regression:unit
+      - name: Full 2x fresh-conversation 9Q deploy gate (requires DATABASE_URL secret)
+        if: ${{ secrets.DATABASE_URL != '' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          LLM_OFFLINE_MODE: 'true'
+        run: npm run test:regression

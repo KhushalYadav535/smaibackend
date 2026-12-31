@@ -15,7 +15,9 @@
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
     "db:seed": "node prisma/seed.js",
-    "test": "node --test --test-concurrency=1 tests/*.test.js"
+    "test": "node --test --test-concurrency=1 tests/*.test.js",
+    "test:regression": "node scripts/research-regression-gate.mjs",
+    "test:regression:unit": "node scripts/research-regression-gate.mjs --unit-only"
   },
   "dependencies": {
     "@prisma/client": "6.19.3",

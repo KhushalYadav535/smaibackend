@@ -310,30 +310,40 @@ export async function searchWebWithOpenRouter({
   const timer = setTimeout(() => controller.abort(), effectiveTimeout);
 
   try {
-    const response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${env.openrouter.apiKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': env.frontendUrl,
-        'X-Title': 'SM Management Research Gateway',
-      },
-      body: JSON.stringify({
-        model: env.openrouter.defaultModel || 'openai/gpt-4o-mini',
-        plugins: [{ id: 'web', max_results: maxResults }],
-        messages: [
-          {
-            role: 'user',
-            content: `Current date: ${todayReadable} (${todayIso}). Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
+    let response = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      response = await fetch(`${env.openrouter.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${env.openrouter.apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': env.frontendUrl,
+          'X-Title': 'SM Management Research Gateway',
+        },
+        body: JSON.stringify({
+          model: env.openrouter.defaultModel || 'openai/gpt-4o-mini',
+          plugins: [{ id: 'web', max_results: maxResults }],
+          messages: [
+            {
+              role: 'user',
+              content: `Current date: ${todayReadable} (${todayIso}). Search current authoritative public web sources for: ${cleanQuery}.${domainHint}${groundingHint}
 Always search the live web plugin even for broad news, headline, date, or market trend requests, and cite 2 to ${maxResults} real accessible source URLs inline alongside key factual points. Never cite obsolete 2020–2024 knowledge cutoffs.`,
-          },
-        ],
-        max_tokens: 900,
-      }),
-      signal: controller.signal,
-    });
+            },
+          ],
+          max_tokens: 900,
+        }),
+        signal: controller.signal,
+      });
+      if (response.ok) break;
+      console.warn(`[web-search] HTTP ${response.status} on attempt ${attempt + 1} for query="${cleanQuery.slice(0, 80)}"`);
+      if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
+        await new Promise((r) => setTimeout(r, response.status === 429 ? 900 : 450));
+        continue;
+      }
+      break;
+    }
 
-    if (!response.ok) return [];
+    if (!response || !response.ok) return [];
     const data = await response.json().catch(() => ({}));
     const rawContent = String(data?.choices?.[0]?.message?.content || '');
     const annotations = data?.choices?.[0]?.message?.annotations || [];
@@ -355,7 +365,7 @@ Always search the live web plugin even for broad news, headline, date, or market
         sources.push({
           url: cleanedUrl,
           hostname: host,
-          title: String(title || host).slice(0, 140),
+          title: String(title || host).replace(/\s+/g, ' ').replace(/(?:\.\.\.|…)+$/g, '').trim(),
           excerpt: String(excerptText || rawContent || '').slice(0, 2200),
         });
       } catch {
@@ -370,7 +380,7 @@ Always search the live web plugin even for broad news, headline, date, or market
 
     // Fallback: parse markdown links or direct URLs emitted in content if annotations list omitted any
     if (sources.length < maxResults && rawContent) {
-      const mdMatches = [...rawContent.matchAll(/\[([^\]]{3,120})\]\((https?:\/\/[^\s)]+)\)/g)];
+      const mdMatches = [...rawContent.matchAll(/\[([^\]]{3,200})\]\((https?:\/\/[^\s)]+)\)/g)];
       for (const m of mdMatches) {
         pushValidUrl(m[2], m[1], rawContent);
       }
@@ -381,7 +391,8 @@ Always search the live web plugin even for broad news, headline, date, or market
     }
 
     return sources.slice(0, maxResults);
-  } catch {
+  } catch (err) {
+    console.warn(`[web-search] Error for query="${cleanQuery.slice(0, 80)}": ${err?.name || 'Error'} ${err?.message || ''}`);
     return [];
   } finally {
     clearTimeout(timer);
